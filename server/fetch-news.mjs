@@ -49,20 +49,19 @@ if (!GEMINI_API_KEY) {
   console.error("ERROR: GEMINI_API_KEY is missing. Add it to GitHub Secrets.");
   process.exit(1);
 }
-if (!FIREBASE_SERVICE_ACCOUNT) {
-  console.error("ERROR: FIREBASE_SERVICE_ACCOUNT is missing. Add it to GitHub Secrets.");
-  process.exit(1);
+let app;
+if (FIREBASE_SERVICE_ACCOUNT) {
+  let serviceAccountObj;
+  try {
+    serviceAccountObj = JSON.parse(FIREBASE_SERVICE_ACCOUNT);
+  } catch (err) {
+    console.error("ERROR: FIREBASE_SERVICE_ACCOUNT is not valid JSON:", err.message);
+    process.exit(1);
+  }
+  app = initializeApp({ credential: cert(serviceAccountObj) });
+} else {
+  app = initializeApp({ projectId: "gen-lang-client-0655823956" });
 }
-
-let serviceAccountObj;
-try {
-  serviceAccountObj = JSON.parse(FIREBASE_SERVICE_ACCOUNT);
-} catch (err) {
-  console.error("ERROR: FIREBASE_SERVICE_ACCOUNT is not valid JSON:", err.message);
-  process.exit(1);
-}
-
-const app = initializeApp({ credential: cert(serviceAccountObj) });
 const db = getFirestore(app, DATABASE_ID);
 const messaging = getMessaging(app);
 
