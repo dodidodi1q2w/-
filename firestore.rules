@@ -14,6 +14,12 @@ service cloud.firestore {
       return isSignedIn() && request.auth.uid == userId;
     }
 
+    function isAdmin() {
+      return isSignedIn() &&
+             request.auth.token.email == 'd0527102665@gmail.com' &&
+             request.auth.token.email_verified == true;
+    }
+
     function isValidId(id) {
       return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
     }
@@ -34,6 +40,18 @@ service cloud.firestore {
       return sources is list &&
              sources.size() <= 15 &&
              (sources.size() == 0 || (sources[0] is string && sources[0].size() <= 1000));
+    }
+
+    function isValidUserProfile(data, userId) {
+      return data.uid is string &&
+             data.uid == userId &&
+             data.email is string && data.email.size() >= 3 && data.email.size() <= 200 &&
+             (!('displayName' in data) || (data.displayName is string && data.displayName.size() <= 120)) &&
+             (!('photoUrl' in data) || (data.photoUrl is string && data.photoUrl.size() <= 1000)) &&
+             (!('deviceModel' in data) || (data.deviceModel is string && data.deviceModel.size() <= 120)) &&
+             (!('appVersion' in data) || (data.appVersion is string && data.appVersion.size() <= 40)) &&
+             isValidTimestamp(data.firstSeen) &&
+             isValidTimestamp(data.lastSeen);
     }
 
     function isValidFavoriteItem(data, userId) {
@@ -88,12 +106,32 @@ service cloud.firestore {
              isValidTimestamp(data.updatedAt);
     }
 
-    // Shared newsroom articles written ONLY by GitHub Actions (Service Account / Admin SDK).
-    // Signed-in users can read articles in real time; clients can never create, edit, or delete.
+    // Shared newsroom articles written ONLY by GitHub Actions (Service Account / OIDC).
+    // Signed-in users can read articles; clients can never create, edit, or delete.
     match /articles/{articleId} {
       allow list: if isSignedIn();
       allow get: if isSignedIn() && isValidId(articleId);
       allow create, update, delete: if false;
+    }
+
+    // User profile records (no passwords, no location).
+    // Only admin (d0527102665@gmail.com, verified) can list all users or read others.
+    // Each user can read and write ONLY their own document.
+    match /users/{userId} {
+      allow list: if isAdmin();
+      allow get: if isOwner(userId) || isAdmin();
+      allow create: if isOwner(userId) &&
+                       isValidId(userId) &&
+                       incoming().keys().hasAll(['uid', 'email', 'firstSeen', 'lastSeen']) &&
+                       incoming().keys().hasOnly(['uid', 'displayName', 'email', 'photoUrl', 'firstSeen', 'lastSeen', 'deviceModel', 'appVersion']) &&
+                       isValidUserProfile(incoming(), userId);
+      allow update: if isOwner(userId) &&
+                       isValidId(userId) &&
+                       isValidUserProfile(incoming(), userId) &&
+                       incoming().uid == existing().uid &&
+                       incoming().firstSeen == existing().firstSeen &&
+                       incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'email', 'photoUrl', 'lastSeen', 'deviceModel', 'appVersion']);
+      allow delete: if false;
     }
 
     match /users/{userId}/favorites/{favoriteId} {

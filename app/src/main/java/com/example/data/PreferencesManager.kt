@@ -97,6 +97,8 @@ class PreferencesManager(private val context: Context) {
     private val readWeekKey = stringPreferencesKey("read_week_key")
     private val readThisWeekIdsKey = stringSetPreferencesKey("read_this_week_ids")
     private val savedScrollEntriesKey = stringSetPreferencesKey("article_scroll_entries")
+    private val lastSeenSyncMsKey = androidx.datastore.preferences.core.longPreferencesKey("last_seen_sync_ms")
+    private val lastFeedFetchMsKey = androidx.datastore.preferences.core.longPreferencesKey("last_feed_fetch_ms")
 
     private fun todayKey(): String = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
 
@@ -325,5 +327,25 @@ class PreferencesManager(private val context: Context) {
             )
         }
         return result
+    }
+
+    suspend fun readLastSeenSyncMs(): Long {
+        var ts = 0L
+        context.aiPulseDataStore.edit { prefs -> ts = prefs[lastSeenSyncMsKey] ?: 0L }
+        return ts
+    }
+
+    suspend fun markLastSeenSynced(nowMs: Long = System.currentTimeMillis()) {
+        context.aiPulseDataStore.edit { it[lastSeenSyncMsKey] = nowMs }
+    }
+
+    suspend fun readLastFeedFetchMs(): Long {
+        var ts = 0L
+        context.aiPulseDataStore.edit { prefs -> ts = prefs[lastFeedFetchMsKey] ?: 0L }
+        return ts
+    }
+
+    suspend fun markFeedFetched(nowMs: Long = System.currentTimeMillis()) {
+        context.aiPulseDataStore.edit { it[lastFeedFetchMsKey] = nowMs }
     }
 }

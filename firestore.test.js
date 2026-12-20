@@ -282,3 +282,74 @@ test("Shared /articles collection is read-only for signed-in users and closed to
   );
   await assertFails(dudiDb.collection("articles").doc("art_rss_001").delete());
 });
+
+test("User profiles allow owner write/read and admin-only list", async () => {
+  const past = new Date(Date.now() - 5000);
+  const nowish = new Date(Date.now() - 1000);
+  const ADMIN_UID = "admin_uid_001";
+  const ADMIN_EMAIL = "d0527102665@gmail.com";
+
+  const userDb = testEnv.authenticatedContext(DUDI_UID, {
+    email: "reader@example.com",
+    email_verified: true,
+  }).firestore();
+  const otherDb = testEnv.authenticatedContext(OTHER_UID, {
+    email: "other@example.com",
+    email_verified: true,
+  }).firestore();
+  const unverifiedAdminDb = testEnv.authenticatedContext(ADMIN_UID, {
+    email: ADMIN_EMAIL,
+    email_verified: false,
+  }).firestore();
+  const adminDb = testEnv.authenticatedContext(ADMIN_UID, {
+    email: ADMIN_EMAIL,
+    email_verified: true,
+  }).firestore();
+
+  // Owner can create their own profile
+  await assertSucceeds(
+    userDb.collection("users").doc(DUDI_UID).set({
+      uid: DUDI_UID,
+      displayName: "דודי",
+      email: "reader@example.com",
+      photoUrl: "https://lh3.googleusercontent.com/avatar.jpg",
+      firstSeen: past,
+      lastSeen: past,
+      deviceModel: "Samsung SM-X800",
+      appVersion: "1.0",
+    })
+  );
+
+  // Owner can update lastSeen without mutating firstSeen
+  await assertSucceeds(
+    userDb.collection("users").doc(DUDI_UID).update({
+      lastSeen: nowish,
+      displayName: "דודי לוי",
+    })
+  );
+
+  // Owner CANNOT mutate firstSeen
+  await assertFails(
+    userDb.collection("users").doc(DUDI_UID).update({
+      firstSeen: nowish,
+      lastSeen: nowish,
+    })
+  );
+
+  // Regular user cannot list /users or read another user
+  await assertFails(userDb.collection("users").get());
+  await assertFails(otherDb.collection("users").doc(DUDI_UID).get());
+  await assertFails(otherDb.collection("users").get());
+
+  // Unverified admin email cannot list /users
+  await assertFails(unverifiedAdminDb.collection("users").get());
+
+  // Verified admin CAN list /users and get any user
+  await assertSucceeds(adminDb.collection("users").get());
+  await assertSucceeds(adminDb.collection("users").doc(DUDI_UID).get());
+
+  // Clients cannot delete profiles
+  await assertFails(userDb.collection("users").doc(DUDI_UID).delete());
+  await assertFails(adminDb.collection("users").doc(DUDI_UID).delete());
+});
+

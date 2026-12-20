@@ -17,3 +17,16 @@ data class FavoriteItem(
     val createdAt: Timestamp? = null,
     val updatedAt: Timestamp? = null,
 )
+
+@Keep
+@IgnoreExtraProperties
+data class UserProfile(
+    val uid: String = "",
+    val displayName: String = "",
+    val email: String = "",
+    val photoUrl: String = "",
+    val firstSeen: Timestamp? = null,
+    val lastSeen: Timestamp? = null,
+    val deviceModel: String = "",
+    val appVersion: String = "",
+)

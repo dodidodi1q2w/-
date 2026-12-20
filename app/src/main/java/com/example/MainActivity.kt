@@ -23,10 +23,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.BookmarkBorder
-import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.rounded.Bookmark
 import androidx.compose.material.icons.rounded.MenuBook
-import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -39,8 +37,10 @@ import androidx.compose.material3.NavigationRail
 import androidx.compose.material3.NavigationRailItem
 import androidx.compose.material3.NavigationRailItemDefaults
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.VerticalDivider
@@ -69,11 +69,13 @@ import androidx.credentials.CredentialManager
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.auth.signOutUser
+import com.example.data.ADMIN_EMAIL
 import com.example.data.ThemeMode
 import com.example.notifications.EXTRA_TARGET_ARTICLE_ID
 import com.example.notifications.sendTestNotification
 import com.example.notifications.syncFcmTopics
 import com.example.ui.components.HairlineRule
+import com.example.ui.screens.AdminUsersScreen
 import com.example.ui.screens.ArticleReaderScreen
 import com.example.ui.screens.AuthScreen
 import com.example.ui.screens.FavoritesScreen
@@ -86,6 +88,7 @@ import com.google.firebase.Firebase
 import com.google.firebase.auth.auth
 import kotlinx.coroutines.launch
 
+// No prominent Settings button — Settings/Notifications/Admin live inside the Gmail-style account circle menu!
 enum class AppTab(
     val route: String,
     val labelRes: Int,
@@ -94,7 +97,12 @@ enum class AppTab(
 ) {
     READ("read", R.string.nav_news, Icons.Rounded.MenuBook, Icons.Rounded.MenuBook),
     SAVED("saved", R.string.nav_saved, Icons.Rounded.Bookmark, Icons.Outlined.BookmarkBorder),
-    SETTINGS("settings", R.string.nav_settings, Icons.Rounded.Settings, Icons.Outlined.Settings),
+}
+
+enum class OverlayScreen {
+    NONE,
+    SETTINGS,
+    ADMIN_USERS,
 }
 
 class MainActivity : ComponentActivity() {
@@ -156,6 +164,7 @@ private fun AiPulseRoot(
 
     var isSignedIn by remember { mutableStateOf(Firebase.auth.currentUser != null) }
     var activeTab by rememberSaveable { mutableStateOf(AppTab.READ) }
+    var overlayScreen by rememberSaveable { mutableStateOf(OverlayScreen.NONE) }
     var showPermissionDialog by remember { mutableStateOf(false) }
     val snackbarHostState = remember { SnackbarHostState() }
 
@@ -170,13 +179,19 @@ private fun AiPulseRoot(
     val breakingHeadlines by viewModel.breakingHeadlines.collectAsStateWithLifecycle()
     val mostReadArticles by viewModel.mostReadArticles.collectAsStateWithLifecycle()
     val longReadArticles by viewModel.longReadArticles.collectAsStateWithLifecycle()
-    val morningDigestArticles by viewModel.morningDigestArticles.collectAsStateWithLifecycle()
     val glossaryTerms by viewModel.glossaryTerms.collectAsStateWithLifecycle()
     val selectedCategory by viewModel.selectedCategory.collectAsStateWithLifecycle()
     val selectedArticle by viewModel.selectedArticle.collectAsStateWithLifecycle()
     val favoritesState by viewModel.favoritesState.collectAsStateWithLifecycle()
+    val adminUsersState by viewModel.adminUsersState.collectAsStateWithLifecycle()
+    val lastUpdatedLabel by viewModel.lastUpdatedLabel.collectAsStateWithLifecycle()
     val isRefreshing by viewModel.isRefreshing.collectAsStateWithLifecycle()
+    val isLoadingMore by viewModel.isLoadingMore.collectAsStateWithLifecycle()
+    val hasMoreArticles by viewModel.hasMoreArticles.collectAsStateWithLifecycle()
     val statusBanner by viewModel.statusBanner.collectAsStateWithLifecycle()
+    val lastHiddenArticleId by viewModel.lastHiddenArticleId.collectAsStateWithLifecycle()
+
+    val currentUser = Firebase.auth.currentUser
 
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -207,12 +222,14 @@ private fun AiPulseRoot(
                 }
             }
         } else {
+            overlayScreen = OverlayScreen.NONE
             viewModel.detachUserSession()
         }
     }
 
     LaunchedEffect(pendingArticleId, isSignedIn) {
         if (isSignedIn && !pendingArticleId.isNullOrBlank()) {
+            overlayScreen = OverlayScreen.NONE
             viewModel.openArticleById(pendingArticleId)
             onConsumePendingArticle()
         }
@@ -224,47 +241,179 @@ private fun AiPulseRoot(
         viewModel.clearStatusBanner()
     }
 
+    // Undo snackbar after device-only article removal
+    LaunchedEffect(lastHiddenArticleId) {
+        if (lastHiddenArticleId == null) return@LaunchedEffect
+        val result = snackbarHostState.showSnackbar(
+            message = "הכתבה הוסרה מהמכשיר בלבד.",
+            actionLabel = "ביטול",
+            duration = SnackbarDuration.Short,
+        )
+        if (result == SnackbarResult.ActionPerformed) {
+            viewModel.undoHideLastArticle()
+        } else {
+            viewModel.clearLastHiddenMarker()
+        }
+    }
+
     if (!isSignedIn) {
         AuthScreen(onAuthSuccess = { isSignedIn = true })
         return
     }
 
-    if (selectedArticle != null) {
-        val article = selectedArticle!!
-        val savedScroll = readingProgress.scrollFractionById[article.id] ?: 0f
-        Scaffold(
-            snackbarHost = { SnackbarHost(snackbarHostState) },
-            containerColor = MaterialTheme.colorScheme.background,
-        ) { innerPadding ->
-            Box(modifier = Modifier.padding(innerPadding)) {
-                ArticleReaderScreen(
-                    article = article,
-                    isSaved = viewModel.isArticleSaved(article),
-                    initialScrollFraction = savedScroll,
-                    onSaveScrollFraction = { frac -> viewModel.saveScrollProgress(article.id, frac) },
-                    onBack = { viewModel.closeArticle() },
-                    onSave = { viewModel.saveArticle(article) },
-                )
-            }
+    val doSignOut: () -> Unit = {
+        signOutUser(credentialManager, scope) {
+            isSignedIn = false
         }
-    } else {
-        BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
-            val useRail = maxWidth >= 720.dp
+    }
 
+    when {
+        selectedArticle != null -> {
+            val article = selectedArticle!!
+            val savedScroll = readingProgress.scrollFractionById[article.id] ?: 0f
             Scaffold(
                 snackbarHost = { SnackbarHost(snackbarHostState) },
                 containerColor = MaterialTheme.colorScheme.background,
-                bottomBar = {
-                    if (!useRail) {
-                        Column {
-                            HairlineRule()
-                            NavigationBar(
-                                containerColor = MaterialTheme.colorScheme.background,
-                                tonalElevation = 0.dp,
+            ) { innerPadding ->
+                Box(modifier = Modifier.padding(innerPadding)) {
+                    ArticleReaderScreen(
+                        article = article,
+                        isSaved = viewModel.isArticleSaved(article),
+                        initialScrollFraction = savedScroll,
+                        onSaveScrollFraction = { frac -> viewModel.saveScrollProgress(article.id, frac) },
+                        onBack = { viewModel.closeArticle() },
+                        onSave = { viewModel.saveArticle(article) },
+                    )
+                }
+            }
+        }
+
+        overlayScreen == OverlayScreen.ADMIN_USERS &&
+            currentUser?.email?.equals(ADMIN_EMAIL, ignoreCase = true) == true -> {
+            Scaffold(
+                snackbarHost = { SnackbarHost(snackbarHostState) },
+                containerColor = MaterialTheme.colorScheme.background,
+            ) { innerPadding ->
+                Box(modifier = Modifier.padding(innerPadding)) {
+                    AdminUsersScreen(
+                        usersState = adminUsersState,
+                        onRefresh = viewModel::loadAdminUsers,
+                        onBack = { overlayScreen = OverlayScreen.NONE },
+                    )
+                }
+            }
+        }
+
+        overlayScreen == OverlayScreen.SETTINGS -> {
+            Scaffold(
+                snackbarHost = { SnackbarHost(snackbarHostState) },
+                containerColor = MaterialTheme.colorScheme.background,
+            ) { innerPadding ->
+                Box(modifier = Modifier.padding(innerPadding)) {
+                    NotificationSettingsScreen(
+                        settings = notificationSettings,
+                        themeMode = themeMode,
+                        textScale = textScale,
+                        selectedInterests = selectedInterests,
+                        userEmail = currentUser?.email,
+                        onSetThemeMode = viewModel::setThemeMode,
+                        onSetTextScale = viewModel::setTextScale,
+                        onToggleInterest = viewModel::toggleInterest,
+                        onSetNewsTopic = viewModel::setNewsTopicEnabled,
+                        onSetMorningDigest = viewModel::setMorningDigestEnabled,
+                        onSetWonderTopic = viewModel::setWonderTopicEnabled,
+                        onSetDailyLimit = viewModel::setDailyLimit,
+                        onSetQuietHoursEnabled = viewModel::setQuietHoursEnabled,
+                        onSetQuietStart = viewModel::setQuietStartTime,
+                        onSetQuietEnd = viewModel::setQuietEndTime,
+                        onSetShabbatQuiet = viewModel::setShabbatQuietEnabled,
+                        onSendTestNotification = {
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                                ContextCompat.checkSelfPermission(
+                                    context,
+                                    Manifest.permission.POST_NOTIFICATIONS
+                                ) != PackageManager.PERMISSION_GRANTED
                             ) {
+                                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                            } else {
+                                val ok = sendTestNotification(context)
+                                scope.launch {
+                                    snackbarHostState.showSnackbar(
+                                        if (ok) "נשלחה התראת ניסיון."
+                                        else context.getString(R.string.reminder_permission_denied)
+                                    )
+                                }
+                            }
+                        },
+                        onSignOut = doSignOut,
+                        onBack = { overlayScreen = OverlayScreen.NONE },
+                    )
+                }
+            }
+        }
+
+        else -> {
+            BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+                val useRail = maxWidth >= 720.dp
+
+                Scaffold(
+                    snackbarHost = { SnackbarHost(snackbarHostState) },
+                    containerColor = MaterialTheme.colorScheme.background,
+                    bottomBar = {
+                        if (!useRail) {
+                            Column {
+                                HairlineRule()
+                                NavigationBar(
+                                    containerColor = MaterialTheme.colorScheme.background,
+                                    tonalElevation = 0.dp,
+                                ) {
+                                    AppTab.entries.forEach { tab ->
+                                        val selected = tab == activeTab
+                                        NavigationBarItem(
+                                            selected = selected,
+                                            onClick = { activeTab = tab },
+                                            icon = {
+                                                Icon(
+                                                    imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
+                                                    contentDescription = stringResource(tab.labelRes),
+                                                )
+                                            },
+                                            label = {
+                                                Text(
+                                                    text = stringResource(tab.labelRes),
+                                                    style = MaterialTheme.typography.labelMedium,
+                                                )
+                                            },
+                                            colors = NavigationBarItemDefaults.colors(
+                                                selectedIconColor = MaterialTheme.colorScheme.primary,
+                                                selectedTextColor = MaterialTheme.colorScheme.onBackground,
+                                                indicatorColor = Color.Transparent,
+                                                unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            ),
+                                            modifier = Modifier.testTag("nav_tab_${tab.route}"),
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    },
+                ) { innerPadding ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(innerPadding)
+                            .background(MaterialTheme.colorScheme.background),
+                    ) {
+                        if (useRail) {
+                            NavigationRail(
+                                containerColor = MaterialTheme.colorScheme.background,
+                                modifier = Modifier.fillMaxHeight(),
+                            ) {
+                                Spacer(Modifier.width(12.dp))
                                 AppTab.entries.forEach { tab ->
                                     val selected = tab == activeTab
-                                    NavigationBarItem(
+                                    NavigationRailItem(
                                         selected = selected,
                                         onClick = { activeTab = tab },
                                         icon = {
@@ -279,137 +428,61 @@ private fun AiPulseRoot(
                                                 style = MaterialTheme.typography.labelMedium,
                                             )
                                         },
-                                        colors = NavigationBarItemDefaults.colors(
+                                        colors = NavigationRailItemDefaults.colors(
                                             selectedIconColor = MaterialTheme.colorScheme.primary,
                                             selectedTextColor = MaterialTheme.colorScheme.onBackground,
                                             indicatorColor = Color.Transparent,
                                             unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
                                             unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant,
                                         ),
-                                        modifier = Modifier.testTag("nav_tab_${tab.route}"),
+                                        modifier = Modifier.testTag("rail_tab_${tab.route}"),
                                     )
                                 }
                             }
+                            VerticalDivider(thickness = 1.dp, color = MaterialTheme.colorScheme.outline)
                         }
-                    }
-                },
-            ) { innerPadding ->
-                Row(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(innerPadding)
-                        .background(MaterialTheme.colorScheme.background),
-                ) {
-                    if (useRail) {
-                        NavigationRail(
-                            containerColor = MaterialTheme.colorScheme.background,
-                            modifier = Modifier.fillMaxHeight(),
-                        ) {
-                            Spacer(Modifier.width(12.dp))
-                            AppTab.entries.forEach { tab ->
-                                val selected = tab == activeTab
-                                NavigationRailItem(
-                                    selected = selected,
-                                    onClick = { activeTab = tab },
-                                    icon = {
-                                        Icon(
-                                            imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
-                                            contentDescription = stringResource(tab.labelRes),
-                                        )
-                                    },
-                                    label = {
-                                        Text(
-                                            text = stringResource(tab.labelRes),
-                                            style = MaterialTheme.typography.labelMedium,
-                                        )
-                                    },
-                                    colors = NavigationRailItemDefaults.colors(
-                                        selectedIconColor = MaterialTheme.colorScheme.primary,
-                                        selectedTextColor = MaterialTheme.colorScheme.onBackground,
-                                        indicatorColor = Color.Transparent,
-                                        unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    ),
-                                    modifier = Modifier.testTag("rail_tab_${tab.route}"),
+
+                        Box(modifier = Modifier.weight(1f)) {
+                            when (activeTab) {
+                                AppTab.READ -> NewsFeedScreen(
+                                    currentUser = currentUser,
+                                    articlesState = articlesState,
+                                    filteredArticles = filteredArticles,
+                                    breakingHeadlines = breakingHeadlines,
+                                    mostReadArticles = mostReadArticles,
+                                    longReadArticles = longReadArticles,
+                                    glossaryTerms = glossaryTerms,
+                                    selectedCategory = selectedCategory,
+                                    selectedInterests = selectedInterests,
+                                    onboardingDone = onboardingDone,
+                                    readingProgress = readingProgress,
+                                    lastUpdatedLabel = lastUpdatedLabel,
+                                    isRefreshing = isRefreshing,
+                                    isLoadingMore = isLoadingMore,
+                                    hasMoreArticles = hasMoreArticles,
+                                    darkMode = resolvedDark,
+                                    isArticleSaved = { viewModel.isArticleSaved(it) },
+                                    onSelectCategory = viewModel::selectCategory,
+                                    onToggleInterest = viewModel::toggleInterest,
+                                    onCompleteOnboarding = viewModel::completeInterestOnboarding,
+                                    onArticleClick = viewModel::openArticle,
+                                    onResumeArticle = viewModel::openArticleById,
+                                    onSaveClick = viewModel::saveArticle,
+                                    onHideArticle = { article -> viewModel.hideArticleFromDevice(article.id) },
+                                    onRefresh = viewModel::refreshArticles,
+                                    onLoadMore = viewModel::loadMoreArticles,
+                                    onOpenSettings = { overlayScreen = OverlayScreen.SETTINGS },
+                                    onOpenNotifications = { overlayScreen = OverlayScreen.SETTINGS },
+                                    onClearDeviceCache = viewModel::clearAllDeviceArticles,
+                                    onOpenAdminUsers = { overlayScreen = OverlayScreen.ADMIN_USERS },
+                                    onSignOut = doSignOut,
+                                )
+                                AppTab.SAVED -> FavoritesScreen(
+                                    favoritesState = favoritesState,
+                                    onDeleteFavorite = viewModel::deleteFavorite,
+                                    onBack = { activeTab = AppTab.READ },
                                 )
                             }
-                        }
-                        VerticalDivider(thickness = 1.dp, color = MaterialTheme.colorScheme.outline)
-                    }
-
-                    Box(modifier = Modifier.weight(1f)) {
-                        when (activeTab) {
-                            AppTab.READ -> NewsFeedScreen(
-                                articlesState = articlesState,
-                                filteredArticles = filteredArticles,
-                                breakingHeadlines = breakingHeadlines,
-                                mostReadArticles = mostReadArticles,
-                                longReadArticles = longReadArticles,
-                                morningDigestArticles = morningDigestArticles,
-                                glossaryTerms = glossaryTerms,
-                                selectedCategory = selectedCategory,
-                                selectedInterests = selectedInterests,
-                                onboardingDone = onboardingDone,
-                                readingProgress = readingProgress,
-                                isRefreshing = isRefreshing,
-                                darkMode = resolvedDark,
-                                isArticleSaved = { viewModel.isArticleSaved(it) },
-                                onSelectCategory = viewModel::selectCategory,
-                                onToggleInterest = viewModel::toggleInterest,
-                                onCompleteOnboarding = viewModel::completeInterestOnboarding,
-                                onArticleClick = viewModel::openArticle,
-                                onResumeArticle = viewModel::openArticleById,
-                                onSaveClick = viewModel::saveArticle,
-                                onRefresh = viewModel::refreshArticles,
-                                onOpenSettings = { activeTab = AppTab.SETTINGS },
-                            )
-                            AppTab.SAVED -> FavoritesScreen(
-                                favoritesState = favoritesState,
-                                onDeleteFavorite = viewModel::deleteFavorite,
-                                onBack = { activeTab = AppTab.READ },
-                            )
-                            AppTab.SETTINGS -> NotificationSettingsScreen(
-                                settings = notificationSettings,
-                                themeMode = themeMode,
-                                textScale = textScale,
-                                selectedInterests = selectedInterests,
-                                userEmail = Firebase.auth.currentUser?.email,
-                                onSetThemeMode = viewModel::setThemeMode,
-                                onSetTextScale = viewModel::setTextScale,
-                                onToggleInterest = viewModel::toggleInterest,
-                                onSetNewsTopic = viewModel::setNewsTopicEnabled,
-                                onSetMorningDigest = viewModel::setMorningDigestEnabled,
-                                onSetWonderTopic = viewModel::setWonderTopicEnabled,
-                                onSetDailyLimit = viewModel::setDailyLimit,
-                                onSetQuietHoursEnabled = viewModel::setQuietHoursEnabled,
-                                onSetQuietStart = viewModel::setQuietStartTime,
-                                onSetQuietEnd = viewModel::setQuietEndTime,
-                                onSetShabbatQuiet = viewModel::setShabbatQuietEnabled,
-                                onSendTestNotification = {
-                                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-                                        ContextCompat.checkSelfPermission(
-                                            context,
-                                            Manifest.permission.POST_NOTIFICATIONS
-                                        ) != PackageManager.PERMISSION_GRANTED
-                                    ) {
-                                        notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-                                    } else {
-                                        val ok = sendTestNotification(context)
-                                        scope.launch {
-                                            snackbarHostState.showSnackbar(
-                                                if (ok) "נשלחה התראת ניסיון."
-                                                else context.getString(R.string.reminder_permission_denied)
-                                            )
-                                        }
-                                    }
-                                },
-                                onSignOut = {
-                                    signOutUser(credentialManager, scope) {
-                                        isSignedIn = false
-                                    }
-                                },
-                                onBack = { activeTab = AppTab.READ },
-                            )
                         }
                     }
                 }

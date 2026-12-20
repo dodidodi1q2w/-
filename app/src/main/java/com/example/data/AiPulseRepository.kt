@@ -1,10 +1,13 @@
 package com.example.data
 
 import android.content.Context
+import android.os.Build
+import com.example.BuildConfig
 import com.example.R
 import com.google.firebase.Firebase
 import com.google.firebase.Timestamp
 import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.auth.FirebaseUser
 import com.google.firebase.auth.auth
 import com.google.firebase.firestore.DocumentSnapshot
 import com.google.firebase.firestore.FieldValue
@@ -20,12 +23,23 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.tasks.await
 
+const val ADMIN_EMAIL = "d0527102665@gmail.com"
+const val ARTICLES_PAGE_SIZE = 20
+
+data class ArticlesPageResult(
+    val articles: List<NewsArticle>,
+    val lastPublishedAtMs: Long?,
+    val hasMore: Boolean,
+)
+
 /**
- * Cloud repository backed exclusively by the provisioned named Firestore database
- * (100% Firebase Spark free tier).
+ * Cloud repository backed by the provisioned named Firestore database (Spark free tier).
  *
- * - Reads shared `/articles` populated by GitHub Actions RSS server.
- * - Reads & writes per-user `/users/{uid}/favorites`.
+ * Cost-optimized for 200+ users:
+ * - Loads articles in pages of 20 with `startAfter(publishedAtMs)`.
+ * - NEVER loads all historical articles at once.
+ * - Client never creates/modifies/deletes `/articles`.
+ * - User profiles stored in `/users/{uid}` (no passwords, no location); list is admin-only.
  */
 class AiPulseRepository(
     private val db: FirebaseFirestore,
@@ -39,7 +53,7 @@ class AiPulseRepository(
 
     private fun requireUserId(expectedUserId: String? = null): String {
         val uid = auth.currentUser?.uid
-            ?: throw IllegalStateException("יש להתחבר עם Google כדי לשמור כתבות.")
+            ?: throw IllegalStateException("יש להתחבר עם Google כדי להמשיך.")
         if (expectedUserId != null) {
             check(uid == expectedUserId) { "המשתמש המחובר השתנה; הפעולה בוטלה." }
         }
@@ -49,25 +63,64 @@ class AiPulseRepository(
     private fun sanitizeSources(sources: List<String>): List<String> =
         sources.map { it.trim().take(1000) }.filter { it.startsWith("https://", ignoreCase = true) }.distinct().take(15)
 
-    // ---- Shared Newsroom Articles (Real-time read-only from Firestore) ----
+    // ---- Shared Newsroom Articles (Paginated 20 at a time, read-only) ----
 
-    fun observeArticles(limit: Int = 80): Flow<List<NewsArticle>> = flow {
+    suspend fun fetchLatestArticlesPage(pageSize: Int = ARTICLES_PAGE_SIZE): Result<ArticlesPageResult> {
         val path = "articles"
-        val uid = auth.currentUser?.uid.orEmpty()
-        emitAll(
-            db.collection(path)
+        return try {
+            val snap = db.collection(path)
                 .orderBy("publishedAtMs", Query.Direction.DESCENDING)
-                .limit(limit.toLong())
-                .snapshots()
-                .map { snapshot ->
-                    snapshot.toObjects(NewsArticle::class.java)
-                        .filter { it.title.isNotBlank() && it.hasValidSourceUrl }
-                }
-                .catch { error ->
-                    logFlowError(error, OperationType.LIST, path, uid)
-                    throw error
-                }
-        )
+                .limit(pageSize.toLong())
+                .get()
+                .await()
+            val list = snap.toObjects(NewsArticle::class.java)
+                .filter { it.title.isNotBlank() && it.hasValidSourceUrl }
+            val lastMs = snap.documents.lastOrNull()?.getLong("publishedAtMs")
+                ?: list.lastOrNull()?.publishedAtMs
+            Result.success(
+                ArticlesPageResult(
+                    articles = list,
+                    lastPublishedAtMs = lastMs,
+                    hasMore = snap.documents.size >= pageSize,
+                )
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.LIST, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun fetchOlderArticlesPage(
+        startAfterMs: Long,
+        pageSize: Int = ARTICLES_PAGE_SIZE,
+    ): Result<ArticlesPageResult> {
+        val path = "articles"
+        return try {
+            val snap = db.collection(path)
+                .orderBy("publishedAtMs", Query.Direction.DESCENDING)
+                .startAfter(startAfterMs)
+                .limit(pageSize.toLong())
+                .get()
+                .await()
+            val list = snap.toObjects(NewsArticle::class.java)
+                .filter { it.title.isNotBlank() && it.hasValidSourceUrl }
+            val lastMs = snap.documents.lastOrNull()?.getLong("publishedAtMs")
+                ?: list.lastOrNull()?.publishedAtMs
+            Result.success(
+                ArticlesPageResult(
+                    articles = list,
+                    lastPublishedAtMs = lastMs,
+                    hasMore = snap.documents.size >= pageSize,
+                )
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.LIST, path)
+            Result.failure(e)
+        }
     }
 
     suspend fun fetchArticleById(articleId: String): Result<NewsArticle?> {
@@ -80,6 +133,81 @@ class AiPulseRepository(
             throw e
         } catch (e: Exception) {
             handleFirestoreError(e, OperationType.GET, docPath)
+            Result.failure(e)
+        }
+    }
+
+    // ---- User Profiles & Admin Directory (no passwords, no location) ----
+
+    suspend fun upsertUserProfile(user: FirebaseUser): Result<Unit> {
+        val uid = user.uid
+        val docPath = "users/$uid"
+        return try {
+            val email = user.email?.trim().orEmpty()
+            if (email.isBlank()) return Result.success(Unit)
+
+            val docRef = db.collection("users").document(uid)
+            val existingSnap = docRef.get().await()
+            val deviceModel = "${Build.MANUFACTURER} ${Build.MODEL}".trim().take(120)
+            val appVersion = BuildConfig.VERSION_NAME.take(40)
+            val displayName = user.displayName?.trim().orEmpty().take(120)
+            val photoUrl = user.photoUrl?.toString()?.trim().orEmpty().take(1000)
+
+            if (existingSnap.exists()) {
+                docRef.update(
+                    mapOf(
+                        "displayName" to displayName,
+                        "email" to email,
+                        "photoUrl" to photoUrl,
+                        "lastSeen" to FieldValue.serverTimestamp(),
+                        "deviceModel" to deviceModel,
+                        "appVersion" to appVersion,
+                    )
+                ).await()
+            } else {
+                docRef.set(
+                    mapOf(
+                        "uid" to uid,
+                        "displayName" to displayName,
+                        "email" to email,
+                        "photoUrl" to photoUrl,
+                        "firstSeen" to FieldValue.serverTimestamp(),
+                        "lastSeen" to FieldValue.serverTimestamp(),
+                        "deviceModel" to deviceModel,
+                        "appVersion" to appVersion,
+                    )
+                ).await()
+            }
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.WRITE, docPath)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun fetchAllUsersForAdmin(): Result<List<UserProfile>> {
+        val path = "users"
+        return try {
+            val currentEmail = auth.currentUser?.email
+            if (!currentEmail.equals(ADMIN_EMAIL, ignoreCase = true)) {
+                return Result.failure(SecurityException("אין הרשאת מנהל לצפייה ברשימת המשתמשים."))
+            }
+            val snap = db.collection(path)
+                .orderBy("lastSeen", Query.Direction.DESCENDING)
+                .limit(500)
+                .get()
+                .await()
+            val users = snap.toObjects(
+                UserProfile::class.java,
+                DocumentSnapshot.ServerTimestampBehavior.ESTIMATE,
+            )
+            Result.success(users)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.LIST, path)
             Result.failure(e)
         }
     }

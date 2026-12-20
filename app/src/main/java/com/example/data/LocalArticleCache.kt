@@ -1,0 +1,182 @@
+package com.example.data
+
+import android.content.Context
+import android.util.Log
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+
+const val MAX_CACHED_ARTICLES = 300
+const val CACHE_RETENTION_DAYS = 30L
+const val CACHE_RETENTION_MS = CACHE_RETENTION_DAYS * 24L * 60L * 60L * 1000L
+
+data class CachedFeedSnapshot(
+    val articles: List<NewsArticle>,
+    val hiddenIds: Set<String>,
+    val lastSyncedAtMs: Long,
+    val prunedCount: Int = 0,
+)
+
+/**
+ * Device-local JSON cache for AI Pulse articles.
+ * - Never deletes or modifies Firestore documents.
+ * - Auto-prunes cached entries older than 30 days or above 300 total articles.
+ * - Tracks per-device hidden article IDs (manual swipe/long-press removal with undo).
+ */
+class LocalArticleCache(context: Context) {
+    private val cacheFile = File(context.applicationContext.filesDir, "articles_cache_v1.json")
+
+    suspend fun load(): CachedFeedSnapshot = withContext(Dispatchers.IO) {
+        if (!cacheFile.exists()) {
+            return@withContext CachedFeedSnapshot(emptyList(), emptySet(), 0L, 0)
+        }
+        try {
+            val raw = cacheFile.readText(Charsets.UTF_8)
+            val root = JSONObject(raw)
+            val lastSynced = root.optLong("lastSyncedAtMs", 0L)
+
+            val hiddenSet = mutableSetOf<String>()
+            val hiddenArr = root.optJSONArray("hiddenIds") ?: JSONArray()
+            for (i in 0 until hiddenArr.length()) {
+                val id = hiddenArr.optString(i)
+                if (id.isNotBlank()) hiddenSet.add(id)
+            }
+
+            val parsed = mutableListOf<NewsArticle>()
+            val arr = root.optJSONArray("articles") ?: JSONArray()
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val termsList = mutableListOf<TermExplanation>()
+                val tArr = obj.optJSONArray("terms") ?: JSONArray()
+                for (j in 0 until tArr.length()) {
+                    val tObj = tArr.optJSONObject(j) ?: continue
+                    val term = tObj.optString("term")
+                    val simple = tObj.optString("simple")
+                    if (term.isNotBlank() && simple.isNotBlank()) {
+                        termsList.add(TermExplanation(term, simple))
+                    }
+                }
+                val article = NewsArticle(
+                    id = obj.optString("id"),
+                    title = obj.optString("title"),
+                    summary = obj.optString("summary"),
+                    bodyMarkdown = obj.optString("bodyMarkdown"),
+                    category = obj.optString("category", "ai"),
+                    importance = obj.optInt("importance", 5),
+                    sourceName = obj.optString("sourceName"),
+                    sourceUrl = obj.optString("sourceUrl"),
+                    imageUrl = obj.optString("imageUrl"),
+                    imageCredit = obj.optString("imageCredit"),
+                    readTimeMinutes = obj.optInt("readTimeMinutes", 2),
+                    publishedAtMs = obj.optLong("publishedAtMs", 0L),
+                    publishedDateLabel = obj.optString("publishedDateLabel"),
+                    publishedTimeLabel = obj.optString("publishedTimeLabel"),
+                    terms = termsList,
+                    notified = obj.optBoolean("notified", false),
+                )
+                if (article.id.isNotBlank() && article.title.isNotBlank() && article.hasValidSourceUrl) {
+                    parsed.add(article)
+                }
+            }
+
+            val (pruned, removedCount) = prune(parsed)
+            if (removedCount > 0) {
+                writeInternal(pruned, hiddenSet, lastSynced)
+            }
+            CachedFeedSnapshot(pruned, hiddenSet, lastSynced, removedCount)
+        } catch (e: Exception) {
+            Log.w("LocalArticleCache", "Failed reading cache, starting clean", e)
+            CachedFeedSnapshot(emptyList(), emptySet(), 0L, 0)
+        }
+    }
+
+    suspend fun save(
+        articles: List<NewsArticle>,
+        hiddenIds: Set<String>,
+        lastSyncedAtMs: Long,
+    ): List<NewsArticle> = withContext(Dispatchers.IO) {
+        val (pruned, _) = prune(articles)
+        writeInternal(pruned, hiddenIds, lastSyncedAtMs)
+        pruned
+    }
+
+    suspend fun clearAll() = withContext(Dispatchers.IO) {
+        try {
+            if (cacheFile.exists()) {
+                cacheFile.delete()
+            }
+        } catch (e: Exception) {
+            Log.w("LocalArticleCache", "Failed clearing cache", e)
+        }
+    }
+
+    private fun prune(articles: List<NewsArticle>): Pair<List<NewsArticle>, Int> {
+        val cutoffMs = System.currentTimeMillis() - CACHE_RETENTION_MS
+        val deduped = articles
+            .filter { it.id.isNotBlank() && it.hasValidSourceUrl }
+            .distinctBy { it.id }
+            .sortedByDescending { it.publishedAtMs }
+
+        val fresh = deduped.filter { it.publishedAtMs == 0L || it.publishedAtMs >= cutoffMs }
+        val capped = fresh.take(MAX_CACHED_ARTICLES)
+        val removed = (deduped.size - capped.size).coerceAtLeast(0)
+        return capped to removed
+    }
+
+    private fun writeInternal(
+        articles: List<NewsArticle>,
+        hiddenIds: Set<String>,
+        lastSyncedAtMs: Long,
+    ) {
+        try {
+            val root = JSONObject()
+            root.put("lastSyncedAtMs", lastSyncedAtMs)
+
+            val hiddenArr = JSONArray()
+            hiddenIds.toList().takeLast(500).forEach { hiddenArr.put(it) }
+            root.put("hiddenIds", hiddenArr)
+
+            val arr = JSONArray()
+            articles.forEach { a ->
+                val obj = JSONObject().apply {
+                    put("id", a.id)
+                    put("title", a.title)
+                    put("summary", a.summary)
+                    put("bodyMarkdown", a.bodyMarkdown)
+                    put("category", a.category)
+                    put("importance", a.importance)
+                    put("sourceName", a.sourceName)
+                    put("sourceUrl", a.sourceUrl)
+                    put("imageUrl", a.imageUrl)
+                    put("imageCredit", a.imageCredit)
+                    put("readTimeMinutes", a.readTimeMinutes)
+                    put("publishedAtMs", a.publishedAtMs)
+                    put("publishedDateLabel", a.publishedDateLabel)
+                    put("publishedTimeLabel", a.publishedTimeLabel)
+                    put("notified", a.notified)
+                    val tArr = JSONArray()
+                    a.terms.forEach { t ->
+                        tArr.put(JSONObject().apply {
+                            put("term", t.term)
+                            put("simple", t.simple)
+                        })
+                    }
+                    put("terms", tArr)
+                }
+                arr.put(obj)
+            }
+            root.put("articles", arr)
+
+            val tempFile = File(cacheFile.parentFile, "${cacheFile.name}.tmp")
+            tempFile.writeText(root.toString(), Charsets.UTF_8)
+            if (!tempFile.renameTo(cacheFile)) {
+                cacheFile.writeText(root.toString(), Charsets.UTF_8)
+                tempFile.delete()
+            }
+        } catch (e: Exception) {
+            Log.w("LocalArticleCache", "Failed writing cache", e)
+        }
+    }
+}
