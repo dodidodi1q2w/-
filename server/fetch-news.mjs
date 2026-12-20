@@ -382,6 +382,7 @@ async function main() {
 
         const rawTitle = stripHtml(item.title || "");
         if (!rawTitle) continue;
+        if (!isRelevant({ title: rawTitle, snippet: item.contentSnippet || "", source: feed.name })) continue;
 
         const rawSnippet = stripHtml(
           item.contentSnippet || item.summary || item.content || ""
@@ -411,7 +412,9 @@ async function main() {
   for (const item of fetched) {
     if (!uniqueMap.has(item.id)) uniqueMap.set(item.id, item);
   }
-  const ordered = [...uniqueMap.values()].sort((a, b) => b.publishedAtMs - a.publishedAtMs);
+  const orderedAll = [...uniqueMap.values()].sort((a, b) => b.publishedAtMs - a.publishedAtMs);
+  const ordered = [];
+  for (const item of orderedAll) { if (ordered.some((o) => isSimilarTitle(item.rawTitle, o.rawTitle))) continue; ordered.push(item); }
 
   // Deduplicate against meta/titleIndex (no per-article reads)
   const newItems = [];
@@ -475,7 +478,8 @@ async function main() {
       importance,
       sourceName: src.sourceName,
       sourceUrl: src.sourceUrl,
-      imageUrl: src.imageUrl || "",
+      imageUrl: src.imageUrl || fallbackImage(category),
+        imageCredit: src.imageCredit || "Unsplash",
       imageCredit: src.imageCredit || "",
       readTimeMinutes,
       publishedAtMs: src.publishedAtMs,
@@ -509,7 +513,7 @@ async function main() {
       break;
     }
 
-    let topic = null;
+    let topic = "news";
     if (article.importance >= 8) {
       topic = "news";
     } else if (article.category === "wonder" && article.importance >= 6) {
@@ -558,8 +562,8 @@ async function main() {
     }
   }
 
-  await cleanup.indexRef.set({ cleanupDone: true, titles: [...savedArticles.map((a) => a.title), ...cleanup.keptTitles].slice(0, 500), ids: [...savedArticles.map((a) => a.id), ...cleanup.knownIds].slice(0, 1000), updatedAtMs: Date.now() }, { merge: true });
-  console.log(`Run summary: saved ${savedArticles.length} articles, ${savedArticles.filter((a) => a.imageUrl).length} with images, cleanup deleted ${cleanup.deleted} duplicates, backfilled ${cleanup.backfilled} images.`);
+  await cleanup.indexRef.set({ cleanupDone: true, titles: [...savedForPush.map((a) => a.title), ...cleanup.keptTitles].slice(0, 500), ids: [...savedForPush.map((a) => a.id), ...cleanup.knownIds].slice(0, 1000), updatedAtMs: Date.now() }, { merge: true });
+  console.log(`Run summary: saved ${savedForPush.length} articles, ${savedForPush.filter((a) => a.imageUrl).length} with images, cleanup deleted ${cleanup.deleted} duplicates, backfilled ${cleanup.backfilled} images.`);
   console.log("AI Pulse RSS run completed successfully.");
 }
 
