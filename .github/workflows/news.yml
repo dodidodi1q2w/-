@@ -2,8 +2,8 @@ name: AI Pulse News Fetcher
 
 on:
   schedule:
-    # Runs automatically every 15 minutes (100% free on GitHub Actions)
-    - cron: "*/15 * * * *"
+    # Runs automatically every 5 minutes (100% free on GitHub Actions)
+    - cron: "*/5 * * * *"
   workflow_dispatch:
     # Lets you run it manually with one tap from the GitHub Actions tab
 
@@ -18,7 +18,7 @@ concurrency:
 jobs:
   fetch-and-publish:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
 
     steps:
       - name: Checkout repository
