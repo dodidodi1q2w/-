@@ -13,7 +13,7 @@ const DATABASE_ID =
   process.env.FIREBASE_DATABASE_ID ||
   "ai-studio-android-aipulse-270afc62-1d29-4fbc-8d37-08b336efbfcc";
 const DEFAULT_DAILY_PUSH_LIMIT = Number(process.env.DAILY_PUSH_LIMIT || "300");
-const MAX_NEW_PER_RUN = Number(process.env.MAX_NEW_PER_RUN || "6");
+const MAX_NEW_PER_RUN = Number(process.env.MAX_NEW_PER_RUN || "3");
 const GEMINI_MODELS = [
   process.env.GEMINI_MODEL || "gemini-3.5-flash-lite",
   "gemini-3.8-flash",
@@ -72,7 +72,7 @@ const db = getFirestore(app, DATABASE_ID);
 const messaging = getMessaging(app);
 
 const parser = new Parser({
-  timeout: 20000,
+  timeout: 8000,
   headers: { "User-Agent": "AI-Pulse-News-Fetcher/1.0 (+GitHub Actions)" },
   customFields: {
     item: [
