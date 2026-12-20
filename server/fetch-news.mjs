@@ -368,12 +368,13 @@ ${JSON.stringify(inputPayload, null, 2)}`;
 // ---------------------------------------------------------------------------
 async function main() {
   console.log(`Starting AI Pulse RSS run (DB: ${DATABASE_ID})`);
+  const cleanup = await cleanupDuplicatesAndImages(db);
   const fetched = [];
 
   for (const feed of FEEDS) {
     try {
       const parsed = await parser.parseURL(feed.url);
-      const topItems = (parsed.items || []).slice(0, 4);
+      const topItems = (parsed.items || []).slice(0, 6);
       for (const item of topItems) {
         const rawLink = item.link || item.guid || "";
         const sourceUrl = normalizeUrl(rawLink);
@@ -390,7 +391,7 @@ async function main() {
 
         fetched.push({
           id: docIdForUrl(sourceUrl),
-          sourceName: feed.name,
+          sourceName: String((item.sourceName && (item.sourceName._ || item.sourceName)) || feed.name),
           defaultCategory: feed.defaultCategory,
           sourceUrl,
           rawTitle,
@@ -557,6 +558,8 @@ async function main() {
     }
   }
 
+  await cleanup.indexRef.set({ cleanupDone: true, titles: [...savedArticles.map((a) => a.title), ...cleanup.keptTitles].slice(0, 500), ids: [...savedArticles.map((a) => a.id), ...cleanup.knownIds].slice(0, 1000), updatedAtMs: Date.now() }, { merge: true });
+  console.log(`Run summary: saved ${savedArticles.length} articles, ${savedArticles.filter((a) => a.imageUrl).length} with images, cleanup deleted ${cleanup.deleted} duplicates, backfilled ${cleanup.backfilled} images.`);
   console.log("AI Pulse RSS run completed successfully.");
 }
 
