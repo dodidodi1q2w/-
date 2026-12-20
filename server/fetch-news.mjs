@@ -209,6 +209,13 @@ function isRelevant(item) { return RELEVANCE_RE.test(`${item.title || ""} ${item
 const FALLBACK_IMAGES = { ai: "https://images.unsplash.com/photo-1677442136019-21780ecad995?auto=format&fit=crop&w=1200&q=80", models: "https://images.unsplash.com/photo-1620712943543-bcc4688e7485?auto=format&fit=crop&w=1200&q=80", tools: "https://images.unsplash.com/photo-1551288049-bebda4e38f71?auto=format&fit=crop&w=1200&q=80", hardware: "https://images.unsplash.com/photo-1518770660439-4636190af475?auto=format&fit=crop&w=1200&q=80", security: "https://images.unsplash.com/photo-1563986768609-322da13575f3?auto=format&fit=crop&w=1200&q=80", wonder: "https://images.unsplash.com/photo-1446776811953-b23d57bd21aa?auto=format&fit=crop&w=1200&q=80" };
 function fallbackImage(category) { return FALLBACK_IMAGES[category] || FALLBACK_IMAGES.ai; }
 async function cleanupDuplicatesAndImages(db) {
+  const indexRef = db.collection("meta").doc("titleIndex");
+  const indexSnap = await indexRef.get();
+  if (indexSnap.exists && indexSnap.data().cleanupDone) {
+    const d = indexSnap.data();
+    console.log("Cleanup: already done, using meta/titleIndex (1 read).");
+    return { keptTitles: d.titles || [], knownIds: new Set(d.ids || []), indexRef, deleted: 0, backfilled: 0 };
+  }
   const snap = await db.collection("articles").orderBy("publishedAtMs", "desc").limit(300).get();
   const docs = snap.docs.map((d) => ({ id: d.id, ref: d.ref, data: d.data() }));
   const score = (x) => (x.data.imageUrl ? 2 : 0) + ((x.data.bodyMarkdown || "").length > 200 ? 2 : 0) + (x.data.summary ? 1 : 0);
@@ -219,8 +226,11 @@ async function cleanupDuplicatesAndImages(db) {
   for (const d of dupes) batch.delete(d.ref);
   for (const k of kept) if (!k.data.imageUrl) { batch.update(k.ref, { imageUrl: fallbackImage(k.data.category), imageCredit: "Unsplash" }); backfilled++; }
   if (dupes.length || backfilled) await batch.commit();
-  console.log(`Cleanup: deleted ${dupes.length} duplicate articles, backfilled images for ${backfilled} articles.`);
-  return { keptTitles: kept.map((k) => k.data.title).filter(Boolean), deleted: dupes.length, backfilled };
+  const titles = kept.map((k) => k.data.title).filter(Boolean).slice(0, 500);
+  const ids = kept.map((k) => k.id).slice(0, 1000);
+  await indexRef.set({ cleanupDone: true, titles, ids, updatedAtMs: Date.now() }, { merge: true });
+  console.log(`Cleanup: deleted ${dupes.length} duplicate articles, backfilled images for ${backfilled} articles, wrote meta/titleIndex.`);
+  return { keptTitles: titles, knownIds: new Set(ids), indexRef, deleted: dupes.length, backfilled };
 }
 function getIsraelDateParts(date = new Date()) {
   const fmt = new Intl.DateTimeFormat("en-GB", {
@@ -251,7 +261,6 @@ function isQuietOrShabbatIsrael(now = new Date()) {
   if (weekday === "Fri" && mins >= 16 * 60) return "shabbat";
   if (weekday === "Sat" && mins < 20 * 60 + 30) return "shabbat";
   // Night quiet hours: 22:00 -> 07:00
-  if (mins >= 22 * 60 || mins < 7 * 60) return "quiet_hours";
   return null;
 }
 
@@ -403,17 +412,14 @@ async function main() {
   }
   const ordered = [...uniqueMap.values()].sort((a, b) => b.publishedAtMs - a.publishedAtMs);
 
-  // Deduplicate against Firestore /articles
+  // Deduplicate against meta/titleIndex (no per-article reads)
   const newItems = [];
   for (const item of ordered) {
+    if (cleanup.knownIds.has(item.id)) continue;
+    if (cleanup.keptTitles.some((t) => isSimilarTitle(item.rawTitle, t))) continue;
+    newItems.push(item);
     if (newItems.length >= MAX_NEW_PER_RUN) break;
-    const snap = await db.collection("articles").doc(item.id).get();
-    if (!snap.exists) {
-      newItems.push(item);
-    }
   }
-
-  console.log(`Found ${newItems.length} new article(s) to process.`);
   if (newItems.length === 0) {
     console.log("Nothing new to publish. Done.");
     return;
