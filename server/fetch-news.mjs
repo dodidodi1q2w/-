@@ -16,9 +16,9 @@ const DEFAULT_DAILY_PUSH_LIMIT = Number(process.env.DAILY_PUSH_LIMIT || "15");
 const MAX_NEW_PER_RUN = Number(process.env.MAX_NEW_PER_RUN || "8");
 
 const GEMINI_MODELS = [
-  process.env.GEMINI_MODEL || "gemini-2.5-flash",
-  "gemini-2.5-flash-lite",
-  "gemini-2.0-flash",
+  process.env.GEMINI_MODEL || "gemini-3.5-flash-lite",
+  "gemini-3.8-flash",
+
 ];
 
 // All 11 authoritative RSS feeds
