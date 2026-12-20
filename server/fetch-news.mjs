@@ -16,7 +16,7 @@ const DATABASE_ID =
   process.env.FIREBASE_DATABASE_ID ||
   "ai-studio-android-aipulse-270afc62-1d29-4fbc-8d37-08b336efbfcc";
 const DEFAULT_DAILY_PUSH_LIMIT = Number(process.env.DAILY_PUSH_LIMIT || "300");
-const MAX_NEW_PER_RUN = Number(process.env.MAX_NEW_PER_RUN || "4");
+const MAX_NEW_PER_RUN = Number(process.env.MAX_NEW_PER_RUN || "8");
 const FEED_TIMEOUT_MS = Number(process.env.FEED_TIMEOUT_MS || "10000");
 const GEMINI_TIMEOUT_MS = Number(process.env.GEMINI_TIMEOUT_MS || "45000");
 const MAX_ARTICLE_AGE_MS = 7 * 24 * 60 * 60 * 1000;
@@ -885,7 +885,7 @@ async function main() {
     for (const feed of FEEDS) {
       try {
         const parsed = await fetchAndParseFeed(feed);
-        const topItems = (parsed.items || []).slice(0, 8);
+        const topItems = (parsed.items || []).slice(0, 10);
         for (const item of topItems) {
           const rawLink = item.link || item.guid || "";
           const sourceUrl = normalizeUrl(rawLink);
