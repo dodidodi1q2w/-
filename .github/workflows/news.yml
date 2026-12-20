@@ -7,6 +7,10 @@ on:
   workflow_dispatch:
     # Lets you run it manually with one tap from the GitHub Actions tab
 
+permissions:
+  contents: read
+  id-token: write
+
 concurrency:
   group: ai-pulse-news-fetch
   cancel-in-progress: false
@@ -19,6 +23,12 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Authenticate to Google Cloud (Workload Identity Federation)
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: projects/443905862511/locations/global/workloadIdentityPools/github-ai-pulse/providers/github
+          service_account: firebase-adminsdk-fbsvc@gen-lang-client-0655823956.iam.gserviceaccount.com
 
       - name: Setup Node.js 20
         uses: actions/setup-node@v4
@@ -33,8 +43,4 @@ jobs:
         working-directory: server
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
-          FIREBASE_DATABASE_ID: ai-studio-android-aipulse-270afc62-1d29-4fbc-8d37-08b336efbfcc
-          DAILY_PUSH_LIMIT: "15"
-          MAX_NEW_PER_RUN: "8"
         run: node fetch-news.mjs
