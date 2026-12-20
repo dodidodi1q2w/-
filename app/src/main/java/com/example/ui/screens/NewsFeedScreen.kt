@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -712,10 +713,12 @@ private fun CategoryTabStrip(
             val selected = category == selectedCategory
             Column(
                 modifier = Modifier
+                    .heightIn(min = 48.dp)
                     .clickable { onSelectCategory(category) }
                     .padding(top = 12.dp, bottom = 10.dp)
                     .testTag("category_tab_${category.id}"),
                 horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Center,
             ) {
                 Text(
                     text = category.labelHebrew,

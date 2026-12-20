@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -313,24 +314,29 @@ fun ArticleReaderScreen(
                     ) {
                         HairlineRule()
                         KickerLabel(text = "כדי להעמיק")
-                        Text(
-                            text = "לקריאת הדיווח המלא במקור (${article.sourceName.ifBlank { "מקור חיצוני" }})",
-                            style = MaterialTheme.typography.bodyMedium.copy(
-                                textDecoration = TextDecoration.Underline,
-                            ),
-                            color = MaterialTheme.colorScheme.primary,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis,
+                        Box(
                             modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
                                 .clickable {
                                     try {
                                         uriHandler.openUri(article.sourceUrl)
                                     } catch (_: Exception) {
                                     }
                                 }
-                                .padding(vertical = 4.dp)
                                 .testTag("open_source_button"),
-                        )
+                            contentAlignment = Alignment.CenterStart,
+                        ) {
+                            Text(
+                                text = "לקריאת הדיווח המלא במקור (${article.sourceName.ifBlank { "מקור חיצוני" }})",
+                                style = MaterialTheme.typography.bodyMedium.copy(
+                                    textDecoration = TextDecoration.Underline,
+                                ),
+                                color = MaterialTheme.colorScheme.primary,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
                         Text(
                             text = article.sourceUrl,
                             style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Normal),

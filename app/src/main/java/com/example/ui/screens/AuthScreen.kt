@@ -130,7 +130,7 @@ fun AuthScreen(
                 modifier = Modifier.fillMaxWidth(),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                EditorialFactLine("01", "איסוף חדשות מאומת מ-11 מקורות עריכה")
+                EditorialFactLine("01", "איסוף חדשות מאומת מ-21 מקורות, עדכון כל 5 דקות")
                 EditorialFactLine("02", "מילון מונחים מצטבר בעברית פשוטה")
                 EditorialFactLine("03", "ללא פרסומות וללא עלות על תוכנית Spark")
             }

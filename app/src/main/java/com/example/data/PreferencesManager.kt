@@ -8,11 +8,13 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
 import java.util.Locale
+import java.util.TimeZone
 
 private val Context.aiPulseDataStore by preferencesDataStore(name = "ai_pulse_prefs")
 
@@ -58,7 +60,7 @@ data class NotificationSettings(
     val morningDigestEnabled: Boolean = true,
     val wonderTopicEnabled: Boolean = true,
     val dailyLimit: Int = DEFAULT_DAILY_NOTIFICATION_LIMIT,
-    val quietHoursEnabled: Boolean = true,
+    val quietHoursEnabled: Boolean = false,
     val quietStartHour: Int = 22,
     val quietStartMinute: Int = 0,
     val quietEndHour: Int = 7,
@@ -98,12 +100,17 @@ class PreferencesManager(private val context: Context) {
     private val readThisWeekIdsKey = stringSetPreferencesKey("read_this_week_ids")
     private val savedScrollEntriesKey = stringSetPreferencesKey("article_scroll_entries")
     private val lastSeenSyncMsKey = androidx.datastore.preferences.core.longPreferencesKey("last_seen_sync_ms")
+    private val lastSeenSyncUidKey = stringPreferencesKey("last_seen_sync_uid")
     private val lastFeedFetchMsKey = androidx.datastore.preferences.core.longPreferencesKey("last_feed_fetch_ms")
 
-    private fun todayKey(): String = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
+    private val israelTz: TimeZone = TimeZone.getTimeZone("Asia/Jerusalem")
+
+    private fun todayKey(): String = SimpleDateFormat("yyyy-MM-dd", Locale.US).apply {
+        timeZone = israelTz
+    }.format(Date())
 
     private fun currentWeekKey(): String {
-        val cal = Calendar.getInstance()
+        val cal = Calendar.getInstance(israelTz)
         return "${cal.get(Calendar.YEAR)}-W${cal.get(Calendar.WEEK_OF_YEAR)}"
     }
 
@@ -160,7 +167,7 @@ class PreferencesManager(private val context: Context) {
             wonderTopicEnabled = prefs[wonderTopicKey] ?: true,
             dailyLimit = (prefs[dailyLimitKey] ?: DEFAULT_DAILY_NOTIFICATION_LIMIT)
                 .coerceIn(MIN_DAILY_NOTIFICATION_LIMIT, MAX_DAILY_NOTIFICATION_LIMIT),
-            quietHoursEnabled = prefs[quietHoursEnabledKey] ?: true,
+            quietHoursEnabled = prefs[quietHoursEnabledKey] ?: false,
             quietStartHour = prefs[quietStartHourKey] ?: 22,
             quietStartMinute = prefs[quietStartMinuteKey] ?: 0,
             quietEndHour = prefs[quietEndHourKey] ?: 7,
@@ -304,45 +311,42 @@ class PreferencesManager(private val context: Context) {
     }
 
     suspend fun readSnapshotSettings(): NotificationSettings {
-        var result = NotificationSettings()
+        val prefs = context.aiPulseDataStore.data.first()
         val today = todayKey()
-        context.aiPulseDataStore.edit { prefs ->
-            val storedNotifDate = prefs[notifDateKey].orEmpty()
-            result = NotificationSettings(
-                newsTopicEnabled = prefs[newsTopicKey] ?: true,
-                morningDigestEnabled = prefs[morningDigestKey] ?: true,
-                wonderTopicEnabled = prefs[wonderTopicKey] ?: true,
-                dailyLimit = (prefs[dailyLimitKey] ?: DEFAULT_DAILY_NOTIFICATION_LIMIT)
-                    .coerceIn(MIN_DAILY_NOTIFICATION_LIMIT, MAX_DAILY_NOTIFICATION_LIMIT),
-                quietHoursEnabled = prefs[quietHoursEnabledKey] ?: true,
-                quietStartHour = prefs[quietStartHourKey] ?: 22,
-                quietStartMinute = prefs[quietStartMinuteKey] ?: 0,
-                quietEndHour = prefs[quietEndHourKey] ?: 7,
-                quietEndMinute = prefs[quietEndMinuteKey] ?: 0,
-                shabbatQuietEnabled = prefs[shabbatQuietKey] ?: true,
-                notificationsSentToday = if (storedNotifDate == today) prefs[notifSentCountKey] ?: 0 else 0,
-                notifCountDateKey = today,
-                sentArticleIds = prefs[sentArticleIdsKey] ?: emptySet(),
-                permissionPromptShown = prefs[permissionPromptShownKey] ?: false,
-            )
+        val storedNotifDate = prefs[notifDateKey].orEmpty()
+        return NotificationSettings(
+            newsTopicEnabled = prefs[newsTopicKey] ?: true,
+            morningDigestEnabled = prefs[morningDigestKey] ?: true,
+            wonderTopicEnabled = prefs[wonderTopicKey] ?: true,
+            dailyLimit = (prefs[dailyLimitKey] ?: DEFAULT_DAILY_NOTIFICATION_LIMIT)
+                .coerceIn(MIN_DAILY_NOTIFICATION_LIMIT, MAX_DAILY_NOTIFICATION_LIMIT),
+            quietHoursEnabled = prefs[quietHoursEnabledKey] ?: false,
+            quietStartHour = prefs[quietStartHourKey] ?: 22,
+            quietStartMinute = prefs[quietStartMinuteKey] ?: 0,
+            quietEndHour = prefs[quietEndHourKey] ?: 7,
+            quietEndMinute = prefs[quietEndMinuteKey] ?: 0,
+            shabbatQuietEnabled = prefs[shabbatQuietKey] ?: true,
+            notificationsSentToday = if (storedNotifDate == today) prefs[notifSentCountKey] ?: 0 else 0,
+            notifCountDateKey = today,
+            sentArticleIds = prefs[sentArticleIdsKey] ?: emptySet(),
+            permissionPromptShown = prefs[permissionPromptShownKey] ?: false,
+        )
+    }
+
+    suspend fun readLastSeenSyncInfo(): Pair<String, Long> {
+        val prefs = context.aiPulseDataStore.data.first()
+        return (prefs[lastSeenSyncUidKey].orEmpty()) to (prefs[lastSeenSyncMsKey] ?: 0L)
+    }
+
+    suspend fun markLastSeenSynced(uid: String, nowMs: Long = System.currentTimeMillis()) {
+        context.aiPulseDataStore.edit {
+            it[lastSeenSyncUidKey] = uid
+            it[lastSeenSyncMsKey] = nowMs
         }
-        return result
-    }
-
-    suspend fun readLastSeenSyncMs(): Long {
-        var ts = 0L
-        context.aiPulseDataStore.edit { prefs -> ts = prefs[lastSeenSyncMsKey] ?: 0L }
-        return ts
-    }
-
-    suspend fun markLastSeenSynced(nowMs: Long = System.currentTimeMillis()) {
-        context.aiPulseDataStore.edit { it[lastSeenSyncMsKey] = nowMs }
     }
 
     suspend fun readLastFeedFetchMs(): Long {
-        var ts = 0L
-        context.aiPulseDataStore.edit { prefs -> ts = prefs[lastFeedFetchMsKey] ?: 0L }
-        return ts
+        return context.aiPulseDataStore.data.first()[lastFeedFetchMsKey] ?: 0L
     }
 
     suspend fun markFeedFetched(nowMs: Long = System.currentTimeMillis()) {

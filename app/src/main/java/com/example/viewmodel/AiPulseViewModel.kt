@@ -236,11 +236,11 @@ class AiPulseViewModel(application: Application) : AndroidViewModel(application)
         val user = auth.currentUser ?: return
         viewModelScope.launch {
             val now = System.currentTimeMillis()
-            val lastSync = prefs.readLastSeenSyncMs()
-            if (!force && now - lastSync < LAST_SEEN_THROTTLE_MS) return@launch
+            val (lastUid, lastSync) = prefs.readLastSeenSyncInfo()
+            if (!force && lastUid == user.uid && now - lastSync < LAST_SEEN_THROTTLE_MS) return@launch
             val result = repository.upsertUserProfile(user)
             if (result.isSuccess) {
-                prefs.markLastSeenSynced(now)
+                prefs.markLastSeenSynced(user.uid, now)
             }
         }
     }
@@ -422,6 +422,9 @@ class AiPulseViewModel(application: Application) : AndroidViewModel(application)
         _favoritesState.value = DataState.Loading
         _adminUsersState.value = DataState.Loading
         _selectedArticle.value = null
+        _selectedCategory.value = NewsCategory.ALL
+        _statusBanner.value = null
+        _lastHiddenArticleId.value = null
     }
 
     fun selectCategory(category: NewsCategory) {

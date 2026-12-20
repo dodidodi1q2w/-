@@ -13,7 +13,11 @@ const DATABASE_ID =
   process.env.FIREBASE_DATABASE_ID ||
   "ai-studio-android-aipulse-270afc62-1d29-4fbc-8d37-08b336efbfcc";
 const DEFAULT_DAILY_PUSH_LIMIT = Number(process.env.DAILY_PUSH_LIMIT || "300");
-const MAX_NEW_PER_RUN = Number(process.env.MAX_NEW_PER_RUN || "3");
+const MAX_NEW_PER_RUN = Number(process.env.MAX_NEW_PER_RUN || "4");
+const FEED_TIMEOUT_MS = Number(process.env.FEED_TIMEOUT_MS || "10000");
+const GEMINI_TIMEOUT_MS = Number(process.env.GEMINI_TIMEOUT_MS || "45000");
+const MAX_ARTICLE_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+const MAX_FUTURE_SKEW_MS = 15 * 60 * 1000;
 const GEMINI_MODELS = [
   process.env.GEMINI_MODEL || "gemini-3.5-flash-lite",
   "gemini-3.8-flash",
@@ -88,20 +92,102 @@ const parser = new Parser({
 // Helpers
 // ---------------------------------------------------------------------------
 function normalizeUrl(raw) {
+  if (!raw || typeof raw !== "string") return null;
   try {
     const parsed = new URL(raw.trim());
     if (parsed.protocol !== "https:") return null;
+    parsed.hostname = parsed.hostname.toLowerCase();
     parsed.hash = "";
     // Drop common tracking parameters
     for (const key of [...parsed.searchParams.keys()]) {
-      if (key.startsWith("utm_") || key === "ref" || key === "fbclid" || key === "gclid") {
+      const k = key.toLowerCase();
+      if (
+        k.startsWith("utm_") ||
+        k === "ref" ||
+        k === "ref_src" ||
+        k === "fbclid" ||
+        k === "gclid" ||
+        k === "mc_cid" ||
+        k === "mc_eid" ||
+        k === "igshid" ||
+        k === "si" ||
+        k === "ved" ||
+        k === "usg" ||
+        k === "oc"
+      ) {
         parsed.searchParams.delete(key);
       }
     }
+    parsed.searchParams.sort();
     return parsed.toString().replace(/\/$/, "");
   } catch {
     return null;
   }
+}
+
+function cleanXmlPayload(rawText) {
+  if (!rawText || typeof rawText !== "string") {
+    throw new Error("Empty RSS response");
+  }
+  // Strip UTF-8 BOM and any leading whitespace/junk before the first XML tag
+  const withoutBom = rawText.replace(/^\uFEFF+/, "").trimStart();
+  const firstTagIdx = withoutBom.indexOf("<");
+  if (firstTagIdx === -1) {
+    throw new Error("Response does not contain XML markup");
+  }
+  const xml = withoutBom.slice(firstTagIdx);
+  const head = xml.slice(0, 400).toLowerCase();
+  if (head.startsWith("<!doctype html") || head.startsWith("<html")) {
+    throw new Error("Received HTML page instead of RSS/Atom XML");
+  }
+  return xml;
+}
+
+async function fetchAndParseFeed(feed) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), FEED_TIMEOUT_MS);
+  try {
+    const res = await fetch(feed.url, {
+      method: "GET",
+      redirect: "follow",
+      signal: controller.signal,
+      headers: {
+        "User-Agent":
+          "Mozilla/5.0 (compatible; AI-Pulse-News-Fetcher/1.0; +https://github.com/actions)",
+        Accept:
+          "application/rss+xml, application/atom+xml, application/xml, text/xml;q=0.9, */*;q=0.8",
+        "Accept-Language": "he,en;q=0.9",
+      },
+    });
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status}`);
+    }
+    const rawText = await res.text();
+    const xml = cleanXmlPayload(rawText);
+    return await parser.parseString(xml);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function extractSourceAndTitle(item, feedName) {
+  const rawTitleOriginal = stripHtml(item.title || "");
+  let sourceName = "";
+  if (item.sourceName) {
+    if (typeof item.sourceName === "string") {
+      sourceName = item.sourceName;
+    } else if (typeof item.sourceName === "object") {
+      sourceName = item.sourceName._ || item.sourceName.title || "";
+    }
+  }
+  sourceName = stripHtml(sourceName || feedName).slice(0, 80) || feedName;
+
+  // Google News appends " - Real Publisher" at the end of item titles
+  let cleanedTitle = rawTitleOriginal;
+  if (feedName.startsWith("Google News") && sourceName && cleanedTitle.endsWith(` - ${sourceName}`)) {
+    cleanedTitle = cleanedTitle.slice(0, -(` - ${sourceName}`).length).trim();
+  }
+  return { rawTitle: cleanedTitle, sourceName };
 }
 
 function docIdForUrl(url) {
@@ -204,8 +290,11 @@ async function fetchOgImage(articleUrl) {
 function normalizeTitle(t) { return String(t || "").toLowerCase().replace(/[^\p{L}\p{N} ]+/gu, " ").replace(/\s+/g, " ").trim(); }
 function titleSimilarity(a, b) { const A = new Set(normalizeTitle(a).split(" ").filter((w) => w.length > 2)); const B = new Set(normalizeTitle(b).split(" ").filter((w) => w.length > 2)); if (!A.size || !B.size) return 0; let inter = 0; for (const w of A) if (B.has(w)) inter++; return inter / (A.size + B.size - inter); }
 function isSimilarTitle(a, b) { return normalizeTitle(a) === normalizeTitle(b) || titleSimilarity(a, b) >= 0.72; }
-const RELEVANCE_RE = /(\bai\b|artificial intelligence|machine learning|deep learning|chatgpt|openai|anthropic|claude|gemini|llm|large language model|generative|neural|robot|chip|gpu|nvidia|semiconductor|quantum|cyber|software|google|apple|microsoft|meta|amazon|tesla|spacex|technology|startup|smartphone|iphone|android|בינה מלאכותית|טכנולוגיה|הייטק|סטארטאפ|רובוט|שבב|סייבר|תוכנה|אפליקציה|גוגל|אפל|מיקרוסופט|אמזון)/i;
-function isRelevant(item) { return RELEVANCE_RE.test(`${item.title || ""} ${item.snippet || ""} ${item.source || ""}`); }
+const RELEVANCE_RE = /(\bai\b|artificial intelligence|machine learning|deep learning|chatgpt|openai|anthropic|claude|gemini|deepmind|llm|large language model|generative|neural|robot|chip|gpu|nvidia|semiconductor|quantum|cyber|cybersecurity|software|hardware|developer|coding|open source|agent|data center|cloud|google|apple|microsoft|meta|amazon|tesla|spacex|technology|startup|smartphone|iphone|android|בינה מלאכותית|מודל|קלוד|ג['׳]?מיני|אופן אי איי|אנבידיה|טכנולוגיה|הייטק|סטארטאפ|רובוט|שבב|מעבד|מחשב|סייבר|אבטחת מידע|תוכנה|חומרה|תכנות|פיתוח|קוד|ענן|אפליקציה|גוגל|אפל|מיקרוסופט|אמזון)/i;
+function isRelevant(item) {
+  // Check ONLY title + snippet (never feed.name, which falsely matches general news in tech feeds)
+  return RELEVANCE_RE.test(`${item.title || ""} ${item.snippet || ""}`);
+}
 const FALLBACK_IMAGES = { ai: "https://images.unsplash.com/photo-1677442136019-21780ecad995?auto=format&fit=crop&w=1200&q=80", models: "https://images.unsplash.com/photo-1620712943543-bcc4688e7485?auto=format&fit=crop&w=1200&q=80", tools: "https://images.unsplash.com/photo-1551288049-bebda4e38f71?auto=format&fit=crop&w=1200&q=80", hardware: "https://images.unsplash.com/photo-1518770660439-4636190af475?auto=format&fit=crop&w=1200&q=80", security: "https://images.unsplash.com/photo-1563986768609-322da13575f3?auto=format&fit=crop&w=1200&q=80", wonder: "https://images.unsplash.com/photo-1446776811953-b23d57bd21aa?auto=format&fit=crop&w=1200&q=80" };
 function fallbackImage(category) { return FALLBACK_IMAGES[category] || FALLBACK_IMAGES.ai; }
 async function cleanupDuplicatesAndImages(db) {
@@ -244,12 +333,14 @@ function getIsraelDateParts(date = new Date()) {
     hour12: false,
   });
   const parts = Object.fromEntries(fmt.formatToParts(date).map((p) => [p.type, p.value]));
+  const rawHour = Number(parts.hour) % 24;
+  const hh = String(rawHour).padStart(2, "0");
   return {
     dateKey: `${parts.year}-${parts.month}-${parts.day}`,
     weekday: parts.weekday, // Mon, Tue, Wed, Thu, Fri, Sat, Sun
-    hour: Number(parts.hour),
+    hour: rawHour,
     minute: Number(parts.minute),
-    timeLabel: `${parts.hour}:${parts.minute}`,
+    timeLabel: `${hh}:${parts.minute}`,
     dateLabel: `${parts.day}/${parts.month}/${parts.year}`,
   };
 }
@@ -257,10 +348,9 @@ function getIsraelDateParts(date = new Date()) {
 function isQuietOrShabbatIsrael(now = new Date()) {
   const { weekday, hour, minute } = getIsraelDateParts(now);
   const mins = hour * 60 + minute;
-  // Shabbat quiet window: Friday 16:00 -> Saturday 20:30 (Israel time)
+  // Shabbat quiet window ONLY: Friday 16:00 -> Saturday 20:30 (Israel time). No night quiet hours.
   if (weekday === "Fri" && mins >= 16 * 60) return "shabbat";
   if (weekday === "Sat" && mins < 20 * 60 + 30) return "shabbat";
-  // Night quiet hours: 22:00 -> 07:00
   return null;
 }
 
@@ -321,17 +411,25 @@ ${JSON.stringify(inputPayload, null, 2)}`;
     for (let attempt = 1; attempt <= 3; attempt++) {
       try {
         const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(GEMINI_API_KEY)}`;
-        const res = await fetch(endpoint, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            contents: [{ role: "user", parts: [{ text: prompt }] }],
-            generationConfig: {
-              temperature: 0.2,
-              responseMimeType: "application/json",
-            },
-          }),
-        });
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), GEMINI_TIMEOUT_MS);
+        let res;
+        try {
+          res = await fetch(endpoint, {
+            method: "POST",
+            signal: controller.signal,
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              contents: [{ role: "user", parts: [{ text: prompt }] }],
+              generationConfig: {
+                temperature: 0.2,
+                responseMimeType: "application/json",
+              },
+            }),
+          });
+        } finally {
+          clearTimeout(timer);
+        }
 
         if (res.status === 429 || res.status === 503) {
           const waitMs = attempt * 4000;
@@ -371,28 +469,38 @@ async function main() {
   const cleanup = await cleanupDuplicatesAndImages(db);
   const fetched = [];
 
+  const nowMs = Date.now();
+  let failedFeeds = 0;
+
   for (const feed of FEEDS) {
     try {
-      const parsed = await parser.parseURL(feed.url);
-      const topItems = (parsed.items || []).slice(0, 6);
+      const parsed = await fetchAndParseFeed(feed);
+      const topItems = (parsed.items || []).slice(0, 8);
       for (const item of topItems) {
         const rawLink = item.link || item.guid || "";
         const sourceUrl = normalizeUrl(rawLink);
         if (!sourceUrl) continue; // Strict: ONLY valid https:// URLs
 
-        const rawTitle = stripHtml(item.title || "");
-        if (!rawTitle) continue;
-        if (!isRelevant({ title: rawTitle, snippet: item.contentSnippet || "", source: feed.name })) continue;
+        const { rawTitle, sourceName } = extractSourceAndTitle(item, feed.name);
+        if (!rawTitle || rawTitle.length < 6) continue;
 
         const rawSnippet = stripHtml(
           item.contentSnippet || item.summary || item.content || ""
         );
-        const pubDate = item.isoDate ? new Date(item.isoDate) : item.pubDate ? new Date(item.pubDate) : new Date();
-        const publishedAtMs = Number.isNaN(pubDate.getTime()) ? Date.now() : pubDate.getTime();
+        if (!isRelevant({ title: rawTitle, snippet: rawSnippet })) continue;
+
+        const pubRaw = item.isoDate || item.pubDate || "";
+        const pubDate = pubRaw ? new Date(pubRaw) : new Date(nowMs);
+        let publishedAtMs = Number.isNaN(pubDate.getTime()) ? nowMs : pubDate.getTime();
+        // Reject very old articles (>7 days) or absurdly far future dates (>24h)
+        if (publishedAtMs < nowMs - MAX_ARTICLE_AGE_MS) continue;
+        if (publishedAtMs > nowMs + 24 * 60 * 60 * 1000) continue;
+        // Clamp minor clock skew in future to now
+        if (publishedAtMs > nowMs + MAX_FUTURE_SKEW_MS) publishedAtMs = nowMs;
 
         fetched.push({
           id: docIdForUrl(sourceUrl),
-          sourceName: String((item.sourceName && (item.sourceName._ || item.sourceName)) || feed.name),
+          sourceName,
           defaultCategory: feed.defaultCategory,
           sourceUrl,
           rawTitle,
@@ -403,8 +511,13 @@ async function main() {
       }
       console.log(`✓ Feed ${feed.name}: scanned`);
     } catch (err) {
+      failedFeeds++;
       console.warn(`⚠ Feed ${feed.name} failed: ${err.message}`);
     }
+  }
+
+  if (failedFeeds === FEEDS.length) {
+    throw new Error(`All ${FEEDS.length} RSS feeds failed.`);
   }
 
   // Deduplicate within run by doc ID, sort newest first
@@ -469,18 +582,27 @@ async function main() {
           }))
       : [];
 
+    const aiTitle = String(ai.title || "").trim();
+    const aiSummary = String(ai.summary || "").trim();
+    const aiBody = String(ai.bodyMarkdown || "").trim();
+    if (!aiTitle || !aiSummary) {
+      console.warn(`⚠ Skipping incomplete Gemini result for index ${i}: ${src.sourceUrl}`);
+      continue;
+    }
+
     const { dateLabel, timeLabel } = getIsraelDateParts(new Date(src.publishedAtMs));
+    const finalImageUrl = src.imageUrl || fallbackImage(category);
+    const finalImageCredit = src.imageUrl ? src.imageCredit : "Unsplash";
     const docData = {
-      title: String(ai.title || src.rawTitle).trim().slice(0, 180),
-      summary: String(ai.summary || src.rawSnippet).trim().slice(0, 300),
-      bodyMarkdown: String(ai.bodyMarkdown || src.rawSnippet).trim().slice(0, 12000),
+      title: aiTitle.slice(0, 180),
+      summary: aiSummary.slice(0, 300),
+      bodyMarkdown: (aiBody || aiSummary).slice(0, 12000),
       category,
       importance,
       sourceName: src.sourceName,
       sourceUrl: src.sourceUrl,
-      imageUrl: src.imageUrl || fallbackImage(category),
-        imageCredit: src.imageCredit || "Unsplash",
-      imageCredit: src.imageCredit || "",
+      imageUrl: finalImageUrl,
+      imageCredit: finalImageCredit,
       readTimeMinutes,
       publishedAtMs: src.publishedAtMs,
       publishedDateLabel: dateLabel,
@@ -490,15 +612,38 @@ async function main() {
       createdAt: FieldValue.serverTimestamp(),
     };
 
-    await db.collection("articles").doc(src.id).set(docData, { merge: false });
-    console.log(`✓ Saved article [${importance}/10][${category}]: ${docData.title}`);
-    savedForPush.push({ id: src.id, ...docData });
+    try {
+      // Atomic create prevents overlapping runs from overwriting `notified` or double-pushing
+      await db.collection("articles").doc(src.id).create(docData);
+      console.log(`✓ Saved article [${importance}/10][${category}]: ${docData.title}`);
+      savedForPush.push({ id: src.id, ...docData });
+    } catch (err) {
+      if (err?.code === 6 || /ALREADY_EXISTS/i.test(err?.message || "")) {
+        console.log(`↷ Article ${src.id} already exists, skipping duplicate write/push.`);
+        continue;
+      }
+      throw err;
+    }
   }
 
-  // Push via FCM Topics (`news` and `wonder`) respecting Israel quiet hours/Shabbat & daily cap
+  // ALWAYS update meta/titleIndex BEFORE Shabbat check so articles are never re-processed during Shabbat!
+  if (savedForPush.length > 0) {
+    const mergedTitles = [...new Set([...savedForPush.map((a) => a.title), ...cleanup.keptTitles])]
+      .filter(Boolean)
+      .slice(0, 500);
+    const mergedIds = [...new Set([...savedForPush.map((a) => a.id), ...cleanup.knownIds])]
+      .filter(Boolean)
+      .slice(0, 1000);
+    await cleanup.indexRef.set(
+      { cleanupDone: true, titles: mergedTitles, ids: mergedIds, updatedAtMs: Date.now() },
+      { merge: true }
+    );
+  }
+
+  // Push via FCM Topics (`news` and `wonder`) respecting Shabbat (Fri 16:00 -> Sat 20:30) & daily cap (300)
   const quietReason = isQuietOrShabbatIsrael(new Date());
   if (quietReason) {
-    console.log(`Quiet mode active (${quietReason}). Skipping push notifications for this run.`);
+    console.log(`Quiet mode active (${quietReason}). Saved ${savedForPush.length} articles; skipping push notifications.`);
     return;
   }
 
@@ -562,10 +707,8 @@ async function main() {
     }
   }
 
-  await cleanup.indexRef.set({ cleanupDone: true, titles: [...savedForPush.map((a) => a.title), ...cleanup.keptTitles].slice(0, 500), ids: [...savedForPush.map((a) => a.id), ...cleanup.knownIds].slice(0, 1000), updatedAtMs: Date.now() }, { merge: true });
-  console.log(`Run summary: saved ${savedForPush.length} articles, ${savedForPush.filter((a) => a.imageUrl).length} with images, cleanup deleted ${cleanup.deleted} duplicates, backfilled ${cleanup.backfilled} images.`);
+  console.log(`Run summary: saved ${savedForPush.length} articles, ${savedForPush.filter((a) => a.imageUrl).length} with images, failedFeeds ${failedFeeds}/${FEEDS.length}, cleanup deleted ${cleanup.deleted} duplicates, backfilled ${cleanup.backfilled} images.`);
   console.log("AI Pulse RSS run completed successfully.");
-  process.exit(0);
 }
 
 main().catch((err) => {
