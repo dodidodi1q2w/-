@@ -1,0 +1,42 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Clean minimalist AI Pulse spark & heartbeat wave symbol on transparent background -->
+    <path
+        android:pathData="M24,54 L36,54 L43,36 L51,72 L58,44 L64,58 L70,54 L84,54"
+        android:strokeWidth="6.5"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:fillColor="#00000000">
+        <aapt:attr name="android:strokeColor">
+            <gradient
+                android:startX="22"
+                android:startY="54"
+                android:endX="86"
+                android:endY="54"
+                android:type="linear">
+                <item android:color="#FF00D4FF" android:offset="0.0" />
+                <item android:color="#FF8B5CF6" android:offset="0.45" />
+                <item android:color="#FFEC4899" android:offset="0.78" />
+                <item android:color="#FFFF6B6B" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+    <!-- 4-point AI spark accent -->
+    <path android:pathData="M73,26 C73.7,31.2 75.8,33.3 81,34 C75.8,34.7 73.7,36.8 73,42 C72.3,36.8 70.2,34.7 65,34 C70.2,33.3 72.3,31.2 73,26 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:startX="65"
+                android:startY="26"
+                android:endX="81"
+                android:endY="42"
+                android:type="linear">
+                <item android:color="#FF00D4FF" android:offset="0.0" />
+                <item android:color="#FFEC4899" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+</vector>

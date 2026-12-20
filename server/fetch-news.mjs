@@ -1,0 +1,536 @@
+import crypto from "node:crypto";
+import { initializeApp, cert } from "firebase-admin/app";
+import { getFirestore, FieldValue } from "firebase-admin/firestore";
+import { getMessaging } from "firebase-admin/messaging";
+import Parser from "rss-parser";
+
+// ---------------------------------------------------------------------------
+// Configuration (ALL secrets come strictly from GitHub Actions Secrets / env)
+// ---------------------------------------------------------------------------
+const GEMINI_API_KEY = process.env.GEMINI_API_KEY || "";
+const FIREBASE_SERVICE_ACCOUNT = process.env.FIREBASE_SERVICE_ACCOUNT || "";
+const DATABASE_ID =
+  process.env.FIREBASE_DATABASE_ID ||
+  "ai-studio-android-aipulse-270afc62-1d29-4fbc-8d37-08b336efbfcc";
+const DEFAULT_DAILY_PUSH_LIMIT = Number(process.env.DAILY_PUSH_LIMIT || "15");
+const MAX_NEW_PER_RUN = Number(process.env.MAX_NEW_PER_RUN || "8");
+
+const GEMINI_MODELS = [
+  process.env.GEMINI_MODEL || "gemini-2.5-flash",
+  "gemini-2.5-flash-lite",
+  "gemini-2.0-flash",
+];
+
+// All 11 authoritative RSS feeds
+const FEEDS = [
+  { name: "The Verge", url: "https://www.theverge.com/rss/index.xml", defaultCategory: "ai" },
+  { name: "TechCrunch", url: "https://techcrunch.com/feed/", defaultCategory: "tools" },
+  { name: "Ars Technica", url: "https://feeds.arstechnica.com/arstechnica/technology-lab", defaultCategory: "hardware" },
+  { name: "Wired", url: "https://www.wired.com/feed/category/ai/latest/rss", defaultCategory: "ai" },
+  { name: "OpenAI", url: "https://openai.com/news/rss.xml", defaultCategory: "models" },
+  { name: "Anthropic", url: "https://www.anthropic.com/rss.xml", defaultCategory: "models" },
+  { name: "Google AI", url: "https://blog.google/technology/ai/rss/", defaultCategory: "models" },
+  { name: "Hugging Face", url: "https://huggingface.co/blog/feed.xml", defaultCategory: "tools" },
+  { name: "Hacker News", url: "https://hnrss.org/frontpage", defaultCategory: "hardware" },
+  { name: "Geektime", url: "https://www.geektime.co.il/feed/", defaultCategory: "ai" },
+  { name: "Ynet Tech", url: "https://www.ynet.co.il/Integration/StoryRss544.xml", defaultCategory: "ai" },
+];
+
+const ALLOWED_CATEGORIES = new Set([
+  "ai",
+  "models",
+  "tools",
+  "hardware",
+  "security",
+  "wonder",
+]);
+
+if (!GEMINI_API_KEY) {
+  console.error("ERROR: GEMINI_API_KEY is missing. Add it to GitHub Secrets.");
+  process.exit(1);
+}
+if (!FIREBASE_SERVICE_ACCOUNT) {
+  console.error("ERROR: FIREBASE_SERVICE_ACCOUNT is missing. Add it to GitHub Secrets.");
+  process.exit(1);
+}
+
+let serviceAccountObj;
+try {
+  serviceAccountObj = JSON.parse(FIREBASE_SERVICE_ACCOUNT);
+} catch (err) {
+  console.error("ERROR: FIREBASE_SERVICE_ACCOUNT is not valid JSON:", err.message);
+  process.exit(1);
+}
+
+const app = initializeApp({ credential: cert(serviceAccountObj) });
+const db = getFirestore(app, DATABASE_ID);
+const messaging = getMessaging(app);
+
+const parser = new Parser({
+  timeout: 12000,
+  headers: {
+    "User-Agent": "AI-Pulse-RSS-Reader/1.0 (+https://github.com)",
+    Accept: "application/rss+xml, application/xml, text/xml, */*",
+  },
+  customFields: {
+    item: [
+      ["media:content", "mediaContent", { keepArray: true }],
+      ["media:thumbnail", "mediaThumbnail", { keepArray: true }],
+      ["content:encoded", "contentEncoded"],
+    ],
+  },
+});
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+function normalizeUrl(raw) {
+  try {
+    const parsed = new URL(raw.trim());
+    if (parsed.protocol !== "https:") return null;
+    parsed.hash = "";
+    // Drop common tracking parameters
+    for (const key of [...parsed.searchParams.keys()]) {
+      if (key.startsWith("utm_") || key === "ref" || key === "fbclid" || key === "gclid") {
+        parsed.searchParams.delete(key);
+      }
+    }
+    return parsed.toString().replace(/\/$/, "");
+  } catch {
+    return null;
+  }
+}
+
+function docIdForUrl(url) {
+  return crypto.createHash("sha256").update(url).digest("hex").slice(0, 32);
+}
+
+function stripHtml(text = "") {
+  return String(text)
+    .replace(/<[^>]+>/g, " ")
+    .replace(/&nbsp;/gi, " ")
+    .replace(/&amp;/gi, "&")
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;/gi, "'")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function extractRssImage(item) {
+  const candidates = [];
+  if (item.enclosure?.url) candidates.push(item.enclosure.url);
+  if (Array.isArray(item.mediaContent)) {
+    for (const mc of item.mediaContent) {
+      if (mc?.$?.url) candidates.push(mc.$.url);
+    }
+  }
+  if (Array.isArray(item.mediaThumbnail)) {
+    for (const mt of item.mediaThumbnail) {
+      if (mt?.$?.url) candidates.push(mt.$.url);
+    }
+  }
+  const html = `${item.contentEncoded || ""} ${item.content || ""}`;
+  const imgMatch = html.match(/<img[^>]+src=["'](https:\/\/[^"']+)["']/i);
+  if (imgMatch?.[1]) candidates.push(imgMatch[1]);
+
+  for (const url of candidates) {
+    const clean = normalizeHttpsImage(url);
+    if (clean) return clean;
+  }
+  return "";
+}
+
+function normalizeHttpsImage(raw) {
+  if (!raw || typeof raw !== "string") return "";
+  try {
+    const u = new URL(raw.trim());
+    if (u.protocol !== "https:") return "";
+    if (/\.(svg|ico)(\?|$)/i.test(u.pathname)) return "";
+    if (/tracking|pixel|1x1|blank\.gif/i.test(u.href)) return "";
+    return u.toString();
+  } catch {
+    return "";
+  }
+}
+
+async function fetchOgImage(articleUrl) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 7000);
+  try {
+    const res = await fetch(articleUrl, {
+      method: "GET",
+      redirect: "follow",
+      signal: controller.signal,
+      headers: {
+        "User-Agent": "Mozilla/5.0 (compatible; AI-Pulse-Reader/1.0)",
+        Accept: "text/html,application/xhtml+xml",
+      },
+    });
+    if (!res.ok) return "";
+    const contentType = res.headers.get("content-type") || "";
+    if (!contentType.includes("text/html")) return "";
+
+    // Read only head chunk to stay fast & light
+    const html = (await res.text()).slice(0, 60000);
+    const patterns = [
+      /<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']/i,
+      /<meta[^>]+content=["']([^"']+)["'][^>]+property=["']og:image["']/i,
+      /<meta[^>]+name=["']twitter:image["'][^>]+content=["']([^"']+)["']/i,
+      /<meta[^>]+content=["']([^"']+)["'][^>]+name=["']twitter:image["']/i,
+    ];
+    for (const regex of patterns) {
+      const match = html.match(regex);
+      if (match?.[1]) {
+        const resolved = match[1].startsWith("http")
+          ? match[1]
+          : new URL(match[1], articleUrl).toString();
+        const valid = normalizeHttpsImage(resolved);
+        if (valid) return valid;
+      }
+    }
+    return "";
+  } catch {
+    return "";
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function getIsraelDateParts(date = new Date()) {
+  const fmt = new Intl.DateTimeFormat("en-GB", {
+    timeZone: "Asia/Jerusalem",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    weekday: "short",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+  });
+  const parts = Object.fromEntries(fmt.formatToParts(date).map((p) => [p.type, p.value]));
+  return {
+    dateKey: `${parts.year}-${parts.month}-${parts.day}`,
+    weekday: parts.weekday, // Mon, Tue, Wed, Thu, Fri, Sat, Sun
+    hour: Number(parts.hour),
+    minute: Number(parts.minute),
+    timeLabel: `${parts.hour}:${parts.minute}`,
+    dateLabel: `${parts.day}/${parts.month}/${parts.year}`,
+  };
+}
+
+function isQuietOrShabbatIsrael(now = new Date()) {
+  const { weekday, hour, minute } = getIsraelDateParts(now);
+  const mins = hour * 60 + minute;
+  // Shabbat quiet window: Friday 16:00 -> Saturday 20:30 (Israel time)
+  if (weekday === "Fri" && mins >= 16 * 60) return "shabbat";
+  if (weekday === "Sat" && mins < 20 * 60 + 30) return "shabbat";
+  // Night quiet hours: 22:00 -> 07:00
+  if (mins >= 22 * 60 || mins < 7 * 60) return "quiet_hours";
+  return null;
+}
+
+function extractJsonArray(text) {
+  const trimmed = text
+    .replace(/^```json\s*/i, "")
+    .replace(/^```\s*/i, "")
+    .replace(/```\s*$/i, "")
+    .trim();
+  const start = trimmed.indexOf("[");
+  const end = trimmed.lastIndexOf("]");
+  if (start === -1 || end === -1 || end <= start) {
+    throw new Error("Gemini response did not contain a JSON array");
+  }
+  return JSON.parse(trimmed.slice(start, end + 1));
+}
+
+async function callGeminiBatch(items) {
+  const inputPayload = items.map((item, idx) => ({
+    index: idx,
+    sourceName: item.sourceName,
+    defaultCategory: item.defaultCategory,
+    title: item.rawTitle,
+    snippet: item.rawSnippet.slice(0, 700),
+    url: item.sourceUrl,
+  }));
+
+  const prompt = `אתה עורך החדשות הטכנולוגי של "AI Pulse" המיועד לקורא מתחיל בישראל (דודי) שרוצה להבין טכנולוגיה ובינה מלאכותית מאפס.
+קבל רשימת כתבות אמיתיות מ-RSS. עבור כל כתבה החזר אובייקט ב-JSON בלבד (מערך JSON תקין, ללא טקסט מסביב).
+
+כללים קריטיים:
+1. אל תמציא עובדות! התבסס אך ורק על הכותרת והתקציר שסופקו.
+2. תרגם/כתוב בעברית טבעית, ברורה ופשוטה.
+3. קטגוריה (category) חייבת להיות אחת מתוך: "ai", "models", "tools", "hardware", "security", "wonder".
+   - השתמש ב-"wonder" (דברים יפים) לסיפורים מעוררי השראה, מדע, חלל, רובוטיקה מדהימה או פריצות דרך מפתיעות.
+4. חשיבות (importance): מספר שלם בין 1 ל-10. תן 8-10 רק לחדשות באמת גדולות וחשובות.
+5. סיכום קצר (summary): 1-2 משפטים תמציתיים (עד 190 תווים).
+6. גוף הכתבה (bodyMarkdown): 3-4 פסקאות קצרות בפורמט Markdown עם כותרות משנה (###) שמסבירות מה קרה ולמה זה חשוב למתחיל.
+7. מושגים טכניים (terms): רשימה של 2-4 מושגים טכניים שמופיעים בכתבה עם הסבר פשוט מאפס בעברית (כל אובייקט: {"term": "...", "simple": "..."}).
+8. זמן קריאה (readTimeMinutes): 1 עד 4.
+
+סכמת הפלט לכל איבר במערך:
+{
+  "index": number,
+  "title": string,
+  "summary": string,
+  "bodyMarkdown": string,
+  "category": "ai" | "models" | "tools" | "hardware" | "security" | "wonder",
+  "importance": number,
+  "readTimeMinutes": number,
+  "terms": [{"term": string, "simple": string}]
+}
+
+להלן הכתבות:
+${JSON.stringify(inputPayload, null, 2)}`;
+
+  for (const model of GEMINI_MODELS) {
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      try {
+        const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(GEMINI_API_KEY)}`;
+        const res = await fetch(endpoint, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            contents: [{ role: "user", parts: [{ text: prompt }] }],
+            generationConfig: {
+              temperature: 0.2,
+              responseMimeType: "application/json",
+            },
+          }),
+        });
+
+        if (res.status === 429 || res.status === 503) {
+          const waitMs = attempt * 4000;
+          console.warn(`Gemini ${model} returned ${res.status}, retrying in ${waitMs}ms...`);
+          await new Promise((r) => setTimeout(r, waitMs));
+          continue;
+        }
+        if (res.status === 404) {
+          console.warn(`Gemini model ${model} not available (404), trying fallback model...`);
+          break;
+        }
+        if (!res.ok) {
+          const errText = await res.text();
+          throw new Error(`HTTP ${res.status}: ${errText.slice(0, 300)}`);
+        }
+
+        const data = await res.json();
+        const text =
+          data?.candidates?.[0]?.content?.parts?.map((p) => p.text || "").join("") || "";
+        if (!text) throw new Error("Empty Gemini response");
+        return extractJsonArray(text);
+      } catch (err) {
+        console.warn(`Attempt ${attempt} on ${model} failed: ${err.message}`);
+        if (attempt === 3) break;
+        await new Promise((r) => setTimeout(r, attempt * 2500));
+      }
+    }
+  }
+  throw new Error("All Gemini models failed for batch processing.");
+}
+
+// ---------------------------------------------------------------------------
+// Main Pipeline
+// ---------------------------------------------------------------------------
+async function main() {
+  console.log(`Starting AI Pulse RSS run (DB: ${DATABASE_ID})`);
+  const fetched = [];
+
+  for (const feed of FEEDS) {
+    try {
+      const parsed = await parser.parseURL(feed.url);
+      const topItems = (parsed.items || []).slice(0, 4);
+      for (const item of topItems) {
+        const rawLink = item.link || item.guid || "";
+        const sourceUrl = normalizeUrl(rawLink);
+        if (!sourceUrl) continue; // Strict: ONLY valid https:// URLs
+
+        const rawTitle = stripHtml(item.title || "");
+        if (!rawTitle) continue;
+
+        const rawSnippet = stripHtml(
+          item.contentSnippet || item.summary || item.content || ""
+        );
+        const pubDate = item.isoDate ? new Date(item.isoDate) : item.pubDate ? new Date(item.pubDate) : new Date();
+        const publishedAtMs = Number.isNaN(pubDate.getTime()) ? Date.now() : pubDate.getTime();
+
+        fetched.push({
+          id: docIdForUrl(sourceUrl),
+          sourceName: feed.name,
+          defaultCategory: feed.defaultCategory,
+          sourceUrl,
+          rawTitle,
+          rawSnippet,
+          rssImageUrl: extractRssImage(item),
+          publishedAtMs,
+        });
+      }
+      console.log(`✓ Feed ${feed.name}: scanned`);
+    } catch (err) {
+      console.warn(`⚠ Feed ${feed.name} failed: ${err.message}`);
+    }
+  }
+
+  // Deduplicate within run by doc ID, sort newest first
+  const uniqueMap = new Map();
+  for (const item of fetched) {
+    if (!uniqueMap.has(item.id)) uniqueMap.set(item.id, item);
+  }
+  const ordered = [...uniqueMap.values()].sort((a, b) => b.publishedAtMs - a.publishedAtMs);
+
+  // Deduplicate against Firestore /articles
+  const newItems = [];
+  for (const item of ordered) {
+    if (newItems.length >= MAX_NEW_PER_RUN) break;
+    const snap = await db.collection("articles").doc(item.id).get();
+    if (!snap.exists) {
+      newItems.push(item);
+    }
+  }
+
+  console.log(`Found ${newItems.length} new article(s) to process.`);
+  if (newItems.length === 0) {
+    console.log("Nothing new to publish. Done.");
+    return;
+  }
+
+  // Fetch og:image URLs in parallel (never download/duplicate images!)
+  await Promise.all(
+    newItems.map(async (item) => {
+      const og = await fetchOgImage(item.sourceUrl);
+      item.imageUrl = og || item.rssImageUrl || "";
+      item.imageCredit = item.imageUrl ? `תמונה: ${item.sourceName}` : "";
+    })
+  );
+
+  // ONE batched Gemini request for all new items
+  const aiResults = await callGeminiBatch(newItems);
+  const byIndex = new Map();
+  for (const entry of aiResults) {
+    if (typeof entry?.index === "number") {
+      byIndex.set(entry.index, entry);
+    }
+  }
+
+  // Save verified articles to Firestore
+  const savedForPush = [];
+  for (let i = 0; i < newItems.length; i++) {
+    const src = newItems[i];
+    const ai = byIndex.get(i);
+    if (!ai || !src.sourceUrl.startsWith("https://")) continue;
+
+    const category = ALLOWED_CATEGORIES.has(ai.category)
+      ? ai.category
+      : src.defaultCategory;
+    const importance = Math.max(1, Math.min(10, Math.round(Number(ai.importance) || 5)));
+    const readTimeMinutes = Math.max(1, Math.min(10, Math.round(Number(ai.readTimeMinutes) || 2)));
+    const terms = Array.isArray(ai.terms)
+      ? ai.terms
+          .filter((t) => t?.term && t?.simple)
+          .slice(0, 5)
+          .map((t) => ({
+            term: String(t.term).trim().slice(0, 80),
+            simple: String(t.simple).trim().slice(0, 400),
+          }))
+      : [];
+
+    const { dateLabel, timeLabel } = getIsraelDateParts(new Date(src.publishedAtMs));
+    const docData = {
+      title: String(ai.title || src.rawTitle).trim().slice(0, 180),
+      summary: String(ai.summary || src.rawSnippet).trim().slice(0, 300),
+      bodyMarkdown: String(ai.bodyMarkdown || src.rawSnippet).trim().slice(0, 12000),
+      category,
+      importance,
+      sourceName: src.sourceName,
+      sourceUrl: src.sourceUrl,
+      imageUrl: src.imageUrl || "",
+      imageCredit: src.imageCredit || "",
+      readTimeMinutes,
+      publishedAtMs: src.publishedAtMs,
+      publishedDateLabel: dateLabel,
+      publishedTimeLabel: timeLabel,
+      terms,
+      notified: false,
+      createdAt: FieldValue.serverTimestamp(),
+    };
+
+    await db.collection("articles").doc(src.id).set(docData, { merge: false });
+    console.log(`✓ Saved article [${importance}/10][${category}]: ${docData.title}`);
+    savedForPush.push({ id: src.id, ...docData });
+  }
+
+  // Push via FCM Topics (`news` and `wonder`) respecting Israel quiet hours/Shabbat & daily cap
+  const quietReason = isQuietOrShabbatIsrael(new Date());
+  if (quietReason) {
+    console.log(`Quiet mode active (${quietReason}). Skipping push notifications for this run.`);
+    return;
+  }
+
+  const { dateKey } = getIsraelDateParts(new Date());
+  const statsRef = db.collection("meta").doc(`notif_stats_${dateKey}`);
+  const statsSnap = await statsRef.get();
+  let sentToday = statsSnap.exists ? Number(statsSnap.data()?.sentCount || 0) : 0;
+
+  for (const article of savedForPush) {
+    if (sentToday >= DEFAULT_DAILY_PUSH_LIMIT) {
+      console.log(`Daily server push cap (${DEFAULT_DAILY_PUSH_LIMIT}) reached.`);
+      break;
+    }
+
+    let topic = null;
+    if (article.importance >= 8) {
+      topic = "news";
+    } else if (article.category === "wonder" && article.importance >= 6) {
+      topic = "wonder";
+    }
+    if (!topic) continue;
+
+    try {
+      const notificationPayload = {
+        title: topic === "wonder" ? `דברים יפים: ${article.title}` : article.title,
+        body: article.summary,
+      };
+      if (article.imageUrl && article.imageUrl.startsWith("https://")) {
+        notificationPayload.imageUrl = article.imageUrl;
+      }
+
+      await messaging.send({
+        topic,
+        notification: notificationPayload,
+        data: {
+          target: "article",
+          articleId: article.id,
+          topic,
+          title: notificationPayload.title,
+          body: article.summary,
+          imageUrl: article.imageUrl || "",
+          sourceUrl: article.sourceUrl,
+        },
+        android: {
+          priority: "high",
+          notification: {
+            channelId: "ai_pulse_breaking",
+          },
+        },
+      });
+
+      await db.collection("articles").doc(article.id).update({ notified: true });
+      sentToday += 1;
+      await statsRef.set(
+        { sentCount: sentToday, updatedAt: FieldValue.serverTimestamp() },
+        { merge: true }
+      );
+      console.log(`✓ Sent FCM push to topic '${topic}' for: ${article.title}`);
+    } catch (err) {
+      console.warn(`⚠ FCM send failed for ${article.id}: ${err.message}`);
+    }
+  }
+
+  console.log("AI Pulse RSS run completed successfully.");
+}
+
+main().catch((err) => {
+  console.error("FATAL:", err);
+  process.exit(1);
+});

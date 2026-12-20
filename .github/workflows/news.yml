@@ -1,0 +1,40 @@
+name: AI Pulse News Fetcher
+
+on:
+  schedule:
+    # Runs automatically every 15 minutes (100% free on GitHub Actions)
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
+    # Lets you run it manually with one tap from the GitHub Actions tab
+
+concurrency:
+  group: ai-pulse-news-fetch
+  cancel-in-progress: false
+
+jobs:
+  fetch-and-publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install server dependencies
+        working-directory: server
+        run: npm install --omit=dev --no-audit --no-fund
+
+      - name: Fetch RSS, process with Gemini, save to Firestore & send FCM
+        working-directory: server
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
+          FIREBASE_DATABASE_ID: ai-studio-android-aipulse-270afc62-1d29-4fbc-8d37-08b336efbfcc
+          DAILY_PUSH_LIMIT: "15"
+          MAX_NEW_PER_RUN: "8"
+        run: node fetch-news.mjs

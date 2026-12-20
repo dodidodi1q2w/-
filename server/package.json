@@ -1,0 +1,14 @@
+{
+  "name": "ai-pulse-news-server",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Free GitHub Actions RSS + Gemini + Firestore + FCM topic publisher for AI Pulse (Firebase Spark plan)",
+  "scripts": {
+    "fetch": "node fetch-news.mjs"
+  },
+  "dependencies": {
+    "firebase-admin": "^13.2.0",
+    "rss-parser": "^3.13.0"
+  }
+}

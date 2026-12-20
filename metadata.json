@@ -1,0 +1,6 @@
+{
+  "name": "AI Pulse",
+  "description": "עיתון דיגיטלי יומי לטכנולוגיה, מחשבים ובינה מלאכותית בעברית פשוטה (RTL)",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

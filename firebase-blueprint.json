@@ -1,0 +1,227 @@
+{
+  "entities": {
+    "FavoriteItem": {
+      "title": "FavoriteItem",
+      "description": "A saved AI Pulse answer bookmarked by the user.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Owner Firebase Auth UID."
+        },
+        "title": {
+          "type": "string",
+          "description": "Short display title for the saved answer."
+        },
+        "content": {
+          "type": "string",
+          "description": "Full Markdown answer text."
+        },
+        "section": {
+          "type": "string",
+          "description": "Source section identifier (briefing, chat, news, models, tools, computers, tip, lesson, path)."
+        },
+        "sources": {
+          "type": "array",
+          "description": "List of source URLs or citations (max 15)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp written via FieldValue.serverTimestamp()."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp written via FieldValue.serverTimestamp()."
+        }
+      },
+      "required": ["userId", "title", "content", "section", "sources", "createdAt", "updatedAt"]
+    },
+    "LearningProgress": {
+      "title": "LearningProgress",
+      "description": "Completion state for one of the 8 levels in the learning path.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Owner Firebase Auth UID."
+        },
+        "levelNumber": {
+          "type": "integer",
+          "description": "Level number from 1 to 8."
+        },
+        "completed": {
+          "type": "boolean",
+          "description": "Whether the user marked this level completed."
+        },
+        "notes": {
+          "type": "string",
+          "description": "Optional user notes or exercise summary."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp written via FieldValue.serverTimestamp()."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp written via FieldValue.serverTimestamp()."
+        }
+      },
+      "required": ["userId", "levelNumber", "completed", "createdAt", "updatedAt"]
+    },
+    "DailyBriefing": {
+      "title": "DailyBriefing",
+      "description": "Cached daily AI and tech briefing keyed by YYYY-MM-DD.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Owner Firebase Auth UID."
+        },
+        "dateKey": {
+          "type": "string",
+          "description": "Date key formatted as YYYY-MM-DD."
+        },
+        "content": {
+          "type": "string",
+          "description": "Generated Hebrew briefing in Markdown."
+        },
+        "sources": {
+          "type": "array",
+          "description": "List of source URLs or citations (max 15)."
+        },
+        "lastUpdatedLabel": {
+          "type": "string",
+          "description": "Formatted Hebrew timestamp shown in the UI."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp written via FieldValue.serverTimestamp()."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp written via FieldValue.serverTimestamp()."
+        }
+      },
+      "required": ["userId", "dateKey", "content", "sources", "lastUpdatedLabel", "createdAt", "updatedAt"]
+    },
+    "Conversation": {
+      "title": "Conversation",
+      "description": "Metadata for a saved AI Pulse conversation thread.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Owner Firebase Auth UID."
+        },
+        "title": {
+          "type": "string",
+          "description": "Conversation title shown in the sidebar."
+        },
+        "section": {
+          "type": "string",
+          "description": "Section category for the conversation."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp written via FieldValue.serverTimestamp()."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp written via FieldValue.serverTimestamp()."
+        }
+      },
+      "required": ["userId", "title", "section", "createdAt", "updatedAt"]
+    },
+    "ChatMessageRecord": {
+      "title": "ChatMessageRecord",
+      "description": "A single message turn inside a user conversation.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Owner Firebase Auth UID."
+        },
+        "role": {
+          "type": "string",
+          "enum": ["user", "model"],
+          "description": "Sender role."
+        },
+        "content": {
+          "type": "string",
+          "description": "Message body in plain text or Markdown."
+        },
+        "sources": {
+          "type": "array",
+          "description": "List of source URLs or citations (max 15)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp written via FieldValue.serverTimestamp()."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp written via FieldValue.serverTimestamp()."
+        }
+      },
+      "required": ["userId", "role", "content", "sources", "createdAt", "updatedAt"]
+    },
+    "Article": {
+      "title": "Article",
+      "description": "Verified RSS tech & AI news article translated and summarized into simple Hebrew by the GitHub Actions server.",
+      "type": "object",
+      "properties": {
+        "headline": { "type": "string", "description": "Hebrew news headline." },
+        "summary": { "type": "string", "description": "Short 1-2 sentence Hebrew summary." },
+        "body": { "type": "string", "description": "Readable Hebrew article body (Markdown)." },
+        "category": { "type": "string", "enum": ["ai", "models", "tools", "hardware", "security", "wonder"] },
+        "sourceName": { "type": "string", "description": "Original publisher name." },
+        "sourceUrl": { "type": "string", "description": "Verified HTTPS source URL." },
+        "imageUrl": { "type": "string", "description": "External og:image HTTPS URL or empty string." },
+        "imageCredit": { "type": "string", "description": "Credit for og:image." },
+        "importance": { "type": "integer", "description": "Importance score from 1 to 10." },
+        "readTimeMinutes": { "type": "integer", "description": "Estimated read time in minutes." },
+        "publishedAt": { "type": "string", "format": "date-time", "description": "Publication timestamp." },
+        "publishedTimeLabel": { "type": "string", "description": "Short display time label." },
+        "terms": { "type": "array", "description": "Simple Hebrew explanations for technical terms." },
+        "notified": { "type": "boolean", "description": "Whether FCM notification was already dispatched." }
+      },
+      "required": ["headline", "summary", "category", "sourceName", "sourceUrl", "importance", "publishedAt"]
+    }
+  },
+  "firestore": {
+    "/articles/{articleId}": {
+      "schema": { "$ref": "#/entities/Article" },
+      "description": "Shared newsroom feed written exclusively by GitHub Actions Admin SDK and read by signed-in users."
+    },
+    "/users/{userId}/favorites/{favoriteId}": {
+      "schema": { "$ref": "#/entities/FavoriteItem" },
+      "description": "Per-user saved answers."
+    },
+    "/users/{userId}/learning_progress/{levelId}": {
+      "schema": { "$ref": "#/entities/LearningProgress" },
+      "description": "Per-user completion tracking for the 8-level learning path."
+    },
+    "/users/{userId}/daily_briefings/{dateKey}": {
+      "schema": { "$ref": "#/entities/DailyBriefing" },
+      "description": "Per-user cached daily AI briefings."
+    },
+    "/users/{userId}/conversations/{conversationId}": {
+      "schema": { "$ref": "#/entities/Conversation" },
+      "description": "Per-user saved chat threads."
+    },
+    "/users/{userId}/conversations/{conversationId}/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/ChatMessageRecord" },
+      "description": "Messages belonging to a user's conversation thread."
+    }
+  }
+}

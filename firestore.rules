@@ -1,0 +1,190 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidTimestamp(ts) {
+      return ts is timestamp && ts <= request.time;
+    }
+
+    function isValidSourcesList(sources) {
+      return sources is list &&
+             sources.size() <= 15 &&
+             (sources.size() == 0 || (sources[0] is string && sources[0].size() <= 1000));
+    }
+
+    function isValidFavoriteItem(data, userId) {
+      return data.userId is string &&
+             data.userId == userId &&
+             data.title is string && data.title.size() >= 1 && data.title.size() <= 160 &&
+             data.content is string && data.content.size() >= 1 && data.content.size() <= 24000 &&
+             data.section is string && data.section.size() >= 1 && data.section.size() <= 60 &&
+             isValidSourcesList(data.sources) &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidLearningProgress(data, userId) {
+      return data.userId is string &&
+             data.userId == userId &&
+             data.levelNumber is int && data.levelNumber >= 1 && data.levelNumber <= 8 &&
+             data.completed is bool &&
+             (!('notes' in data) || (data.notes is string && data.notes.size() <= 2000)) &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidDailyBriefing(data, userId) {
+      return data.userId is string &&
+             data.userId == userId &&
+             data.dateKey is string && data.dateKey.size() >= 1 && data.dateKey.size() <= 20 &&
+             data.dateKey.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$') &&
+             data.content is string && data.content.size() >= 1 && data.content.size() <= 24000 &&
+             isValidSourcesList(data.sources) &&
+             data.lastUpdatedLabel is string && data.lastUpdatedLabel.size() >= 1 && data.lastUpdatedLabel.size() <= 80 &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidConversation(data, userId) {
+      return data.userId is string &&
+             data.userId == userId &&
+             data.title is string && data.title.size() >= 1 && data.title.size() <= 120 &&
+             data.section is string && data.section.size() >= 1 && data.section.size() <= 60 &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidChatMessage(data, userId) {
+      return data.userId is string &&
+             data.userId == userId &&
+             data.role is string && (data.role == 'user' || data.role == 'model') &&
+             data.content is string && data.content.size() >= 1 && data.content.size() <= 24000 &&
+             isValidSourcesList(data.sources) &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    // Shared newsroom articles written ONLY by GitHub Actions (Service Account / Admin SDK).
+    // Signed-in users can read articles in real time; clients can never create, edit, or delete.
+    match /articles/{articleId} {
+      allow list: if isSignedIn();
+      allow get: if isSignedIn() && isValidId(articleId);
+      allow create, update, delete: if false;
+    }
+
+    match /users/{userId}/favorites/{favoriteId} {
+      allow list: if isOwner(userId);
+      allow get: if isOwner(userId) && isValidId(favoriteId);
+      allow create: if isOwner(userId) &&
+                       isValidId(favoriteId) &&
+                       incoming().keys().hasAll(['userId', 'title', 'content', 'section', 'sources', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['userId', 'title', 'content', 'section', 'sources', 'createdAt', 'updatedAt']) &&
+                       isValidFavoriteItem(incoming(), userId);
+      allow update: if isOwner(userId) &&
+                       isValidId(favoriteId) &&
+                       isValidFavoriteItem(incoming(), userId) &&
+                       incoming().userId == existing().userId &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().diff(existing()).affectedKeys().hasOnly(['title', 'content', 'section', 'sources', 'updatedAt']);
+      allow delete: if isOwner(userId) && isValidId(favoriteId);
+    }
+
+    match /users/{userId}/learning_progress/{levelId} {
+      allow list: if isOwner(userId);
+      allow get: if isOwner(userId) && isValidId(levelId);
+      allow create: if isOwner(userId) &&
+                       isValidId(levelId) &&
+                       incoming().keys().hasAll(['userId', 'levelNumber', 'completed', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['userId', 'levelNumber', 'completed', 'notes', 'createdAt', 'updatedAt']) &&
+                       isValidLearningProgress(incoming(), userId);
+      allow update: if isOwner(userId) &&
+                       isValidId(levelId) &&
+                       isValidLearningProgress(incoming(), userId) &&
+                       incoming().userId == existing().userId &&
+                       incoming().levelNumber == existing().levelNumber &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().diff(existing()).affectedKeys().hasOnly(['completed', 'notes', 'updatedAt']);
+      allow delete: if isOwner(userId) && isValidId(levelId);
+    }
+
+    match /users/{userId}/daily_briefings/{dateKey} {
+      allow list: if isOwner(userId);
+      allow get: if isOwner(userId) && isValidId(dateKey);
+      allow create: if isOwner(userId) &&
+                       isValidId(dateKey) &&
+                       incoming().keys().hasAll(['userId', 'dateKey', 'content', 'sources', 'lastUpdatedLabel', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['userId', 'dateKey', 'content', 'sources', 'lastUpdatedLabel', 'createdAt', 'updatedAt']) &&
+                       incoming().dateKey == dateKey &&
+                       isValidDailyBriefing(incoming(), userId);
+      allow update: if isOwner(userId) &&
+                       isValidId(dateKey) &&
+                       isValidDailyBriefing(incoming(), userId) &&
+                       incoming().userId == existing().userId &&
+                       incoming().dateKey == existing().dateKey &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().diff(existing()).affectedKeys().hasOnly(['content', 'sources', 'lastUpdatedLabel', 'updatedAt']);
+      allow delete: if isOwner(userId) && isValidId(dateKey);
+    }
+
+    match /users/{userId}/conversations/{conversationId} {
+      allow list: if isOwner(userId);
+      allow get: if isOwner(userId) && isValidId(conversationId);
+      allow create: if isOwner(userId) &&
+                       isValidId(conversationId) &&
+                       incoming().keys().hasAll(['userId', 'title', 'section', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['userId', 'title', 'section', 'createdAt', 'updatedAt']) &&
+                       isValidConversation(incoming(), userId);
+      allow update: if isOwner(userId) &&
+                       isValidId(conversationId) &&
+                       isValidConversation(incoming(), userId) &&
+                       incoming().userId == existing().userId &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().diff(existing()).affectedKeys().hasOnly(['title', 'section', 'updatedAt']);
+      allow delete: if isOwner(userId) && isValidId(conversationId);
+
+      match /messages/{messageId} {
+        allow list: if isOwner(userId);
+        allow get: if isOwner(userId) && isValidId(messageId);
+        allow create: if isOwner(userId) &&
+                         isValidId(conversationId) &&
+                         isValidId(messageId) &&
+                         incoming().keys().hasAll(['userId', 'role', 'content', 'sources', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['userId', 'role', 'content', 'sources', 'createdAt', 'updatedAt']) &&
+                         isValidChatMessage(incoming(), userId);
+        allow update: if isOwner(userId) &&
+                         isValidId(conversationId) &&
+                         isValidId(messageId) &&
+                         isValidChatMessage(incoming(), userId) &&
+                         incoming().userId == existing().userId &&
+                         incoming().role == existing().role &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().diff(existing()).affectedKeys().hasOnly(['content', 'sources', 'updatedAt']);
+        allow delete: if isOwner(userId) && isValidId(messageId);
+      }
+    }
+  }
+}

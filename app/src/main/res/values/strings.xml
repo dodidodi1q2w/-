@@ -1,0 +1,22 @@
+<resources>
+    <string name="app_name">AI Pulse</string>
+    <string name="brand_subtitle">מגזין טכנולוגיה ובינה מלאכותית</string>
+    <string name="sign_in_google">כניסה עם חשבון Google</string>
+    <string name="daily_briefing_refresh">רענון</string>
+    <string name="favorites_title">שמורים</string>
+    <string name="explained_simply_title">הסבר בפשטות</string>
+    <string name="retry">נסו שוב</string>
+    <string name="save_answer">שמור</string>
+    <string name="saved_answer">נשמר</string>
+    <string name="share_article">שיתוף</string>
+    <string name="delete">הסרה</string>
+    <string name="sign_out">התנתקות</string>
+    <string name="reminder_permission_denied">לא ניתנה הרשאת התראות. ניתן להפעיל בהגדרות המכשיר.</string>
+    <string name="sources_title">כדי להעמיק</string>
+    <string name="nav_news">קריאה</string>
+    <string name="nav_saved">שמורים</string>
+    <string name="nav_settings">הגדרות</string>
+    <string name="copy_code">העתקת קוד</string>
+    <string name="copied">הועתק</string>
+    <string name="back">חזרה</string>
+</resources>

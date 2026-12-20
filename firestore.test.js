@@ -1,0 +1,284 @@
+const {
+  initializeTestEnvironment,
+  assertFails,
+  assertSucceeds,
+} = require("@firebase/rules-unit-testing");
+const { test, before, after, beforeEach } = require("node:test");
+const fs = require("node:fs");
+
+let testEnv;
+const PROJECT_ID = process.env.GCP_PROJECT || "demo-no-project";
+const DUDI_UID = "dudi_uid_123";
+const OTHER_UID = "other_uid_456";
+
+const [emulatorHost, emulatorPortStr] = (process.env.FIRESTORE_EMULATOR_HOST || "127.0.0.1:8085").split(":");
+const emulatorPort = parseInt(emulatorPortStr, 10);
+
+before(async () => {
+  const rules = fs.readFileSync("./firestore.rules", "utf8");
+  testEnv = await initializeTestEnvironment({
+    projectId: PROJECT_ID,
+    firestore: {
+      rules,
+      host: emulatorHost,
+      port: emulatorPort,
+    },
+  });
+});
+
+after(async () => {
+  if (testEnv) {
+    await testEnv.cleanup();
+  }
+});
+
+beforeEach(async () => {
+  if (testEnv) {
+    await testEnv.clearFirestore();
+  }
+});
+
+test("Unauthenticated users cannot read or write any collection", async () => {
+  const unauthDb = testEnv.unauthenticatedContext().firestore();
+  const past = new Date(Date.now() - 2000);
+  await assertFails(unauthDb.collection("users").doc(DUDI_UID).collection("favorites").get());
+  await assertFails(
+    unauthDb.collection("users").doc(DUDI_UID).collection("favorites").doc("fav_1").set({
+      userId: DUDI_UID,
+      title: "שמירה",
+      content: "תוכן",
+      section: "chat",
+      sources: [],
+      createdAt: past,
+      updatedAt: past,
+    })
+  );
+  await assertFails(
+    unauthDb.collection("users").doc(DUDI_UID).collection("learning_progress").doc("level_1").get()
+  );
+});
+
+test("Owner can list empty subcollections and CRUD favorites without id field", async () => {
+  const dudiDb = testEnv.authenticatedContext(DUDI_UID).firestore();
+  const past = new Date(Date.now() - 5000);
+
+  // Empty list queries must succeed
+  await assertSucceeds(dudiDb.collection("users").doc(DUDI_UID).collection("favorites").get());
+  await assertSucceeds(dudiDb.collection("users").doc(DUDI_UID).collection("learning_progress").get());
+  await assertSucceeds(dudiDb.collection("users").doc(DUDI_UID).collection("daily_briefings").get());
+  await assertSucceeds(dudiDb.collection("users").doc(DUDI_UID).collection("conversations").get());
+
+  // Valid create
+  await assertSucceeds(
+    dudiDb.collection("users").doc(DUDI_UID).collection("favorites").doc("fav_1").set({
+      userId: DUDI_UID,
+      title: "מה זה API?",
+      content: "API הוא ממשק תקשורת בין תוכנות.",
+      section: "computers",
+      sources: ["https://example.com"],
+      createdAt: past,
+      updatedAt: past,
+    })
+  );
+
+  // Reject ghost field / @DocumentId `id`
+  await assertFails(
+    dudiDb.collection("users").doc(DUDI_UID).collection("favorites").doc("fav_bad").set({
+      id: "fav_bad",
+      userId: DUDI_UID,
+      title: "שגיאה",
+      content: "אסור לכלול id",
+      section: "chat",
+      sources: [],
+      createdAt: past,
+      updatedAt: past,
+    })
+  );
+
+  // Reject future timestamp
+  await assertFails(
+    dudiDb.collection("users").doc(DUDI_UID).collection("favorites").doc("fav_future").set({
+      userId: DUDI_UID,
+      title: "עתיד",
+      content: "זמן עתידי",
+      section: "chat",
+      sources: [],
+      createdAt: new Date(Date.now() + 60000),
+      updatedAt: past,
+    })
+  );
+
+  // Valid delete
+  await assertSucceeds(
+    dudiDb.collection("users").doc(DUDI_UID).collection("favorites").doc("fav_1").delete()
+  );
+});
+
+test("Cross-user access is denied across all user subcollections", async () => {
+  const past = new Date(Date.now() - 5000);
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const db = ctx.firestore();
+    await db.collection("users").doc(DUDI_UID).collection("favorites").doc("fav_dudi").set({
+      userId: DUDI_UID,
+      title: "פרטי",
+      content: "תוכן פרטי",
+      section: "chat",
+      sources: [],
+      createdAt: past,
+      updatedAt: past,
+    });
+    await db.collection("users").doc(DUDI_UID).collection("learning_progress").doc("level_1").set({
+      userId: DUDI_UID,
+      levelNumber: 1,
+      completed: true,
+      createdAt: past,
+      updatedAt: past,
+    });
+  });
+
+  const otherDb = testEnv.authenticatedContext(OTHER_UID).firestore();
+  await assertFails(otherDb.collection("users").doc(DUDI_UID).collection("favorites").doc("fav_dudi").get());
+  await assertFails(otherDb.collection("users").doc(DUDI_UID).collection("favorites").get());
+  await assertFails(
+    otherDb.collection("users").doc(DUDI_UID).collection("learning_progress").doc("level_1").update({
+      completed: false,
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+});
+
+test("Learning progress create, partial update, and bounds enforcement", async () => {
+  const dudiDb = testEnv.authenticatedContext(DUDI_UID).firestore();
+  const past = new Date(Date.now() - 5000);
+
+  await assertSucceeds(
+    dudiDb.collection("users").doc(DUDI_UID).collection("learning_progress").doc("level_1").set({
+      userId: DUDI_UID,
+      levelNumber: 1,
+      completed: false,
+      createdAt: past,
+      updatedAt: past,
+    })
+  );
+
+  await assertSucceeds(
+    dudiDb.collection("users").doc(DUDI_UID).collection("learning_progress").doc("level_1").update({
+      completed: true,
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+
+  // Reject levelNumber out of 1..8
+  await assertFails(
+    dudiDb.collection("users").doc(DUDI_UID).collection("learning_progress").doc("level_9").set({
+      userId: DUDI_UID,
+      levelNumber: 9,
+      completed: true,
+      createdAt: past,
+      updatedAt: past,
+    })
+  );
+
+  // Reject mutating createdAt
+  await assertFails(
+    dudiDb.collection("users").doc(DUDI_UID).collection("learning_progress").doc("level_1").update({
+      completed: false,
+      createdAt: new Date(Date.now() - 500),
+      updatedAt: new Date(Date.now() - 500),
+    })
+  );
+});
+
+test("Daily briefing and conversation messages enforce schema and role enum", async () => {
+  const dudiDb = testEnv.authenticatedContext(DUDI_UID).firestore();
+  const past = new Date(Date.now() - 5000);
+
+  await assertSucceeds(
+    dudiDb.collection("users").doc(DUDI_UID).collection("daily_briefings").doc("2026-12-20").set({
+      userId: DUDI_UID,
+      dateKey: "2026-12-20",
+      content: "### חדשות היום\n1. עדכון חשוב ב-AI",
+      sources: ["https://blog.google"],
+      lastUpdatedLabel: "20/12/2026 09:00",
+      createdAt: past,
+      updatedAt: past,
+    })
+  );
+
+  // Reject mismatched dateKey vs document ID
+  await assertFails(
+    dudiDb.collection("users").doc(DUDI_UID).collection("daily_briefings").doc("2026-12-21").set({
+      userId: DUDI_UID,
+      dateKey: "2026-12-20",
+      content: "שגוי",
+      sources: [],
+      lastUpdatedLabel: "20/12/2026 09:00",
+      createdAt: past,
+      updatedAt: past,
+    })
+  );
+
+  await assertSucceeds(
+    dudiDb.collection("users").doc(DUDI_UID).collection("conversations").doc("conv_1").set({
+      userId: DUDI_UID,
+      title: "שיחה חדשה",
+      section: "chat",
+      createdAt: past,
+      updatedAt: past,
+    })
+  );
+
+  await assertSucceeds(
+    dudiDb.collection("users").doc(DUDI_UID).collection("conversations").doc("conv_1").collection("messages").doc("msg_1").set({
+      userId: DUDI_UID,
+      role: "user",
+      content: "מה זה בינה מלאכותית?",
+      sources: [],
+      createdAt: past,
+      updatedAt: past,
+    })
+  );
+
+  // Reject invalid role
+  await assertFails(
+    dudiDb.collection("users").doc(DUDI_UID).collection("conversations").doc("conv_1").collection("messages").doc("msg_bad").set({
+      userId: DUDI_UID,
+      role: "admin",
+      content: "לא חוקי",
+      sources: [],
+      createdAt: past,
+      updatedAt: past,
+    })
+  );
+});
+
+test("Shared /articles collection is read-only for signed-in users and closed to clients for writes", async () => {
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    await ctx.firestore().collection("articles").doc("art_rss_001").set({
+      headline: "כותרת בדיקה",
+      summary: "תקציר בדיקה",
+      category: "ai",
+      sourceName: "The Verge",
+      sourceUrl: "https://www.theverge.com/test",
+      importance: 8,
+      publishedAt: new Date(Date.now() - 10000),
+    });
+  });
+
+  const unauthDb = testEnv.unauthenticatedContext().firestore();
+  const dudiDb = testEnv.authenticatedContext(DUDI_UID).firestore();
+
+  await assertFails(unauthDb.collection("articles").get());
+  await assertFails(unauthDb.collection("articles").doc("art_rss_001").get());
+
+  await assertSucceeds(dudiDb.collection("articles").get());
+  await assertSucceeds(dudiDb.collection("articles").doc("art_rss_001").get());
+
+  await assertFails(
+    dudiDb.collection("articles").doc("art_hacked").set({
+      headline: "מזויף",
+      sourceUrl: "https://evil.example",
+    })
+  );
+  await assertFails(dudiDb.collection("articles").doc("art_rss_001").delete());
+});
