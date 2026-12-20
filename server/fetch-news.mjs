@@ -565,6 +565,7 @@ async function main() {
   await cleanup.indexRef.set({ cleanupDone: true, titles: [...savedForPush.map((a) => a.title), ...cleanup.keptTitles].slice(0, 500), ids: [...savedForPush.map((a) => a.id), ...cleanup.knownIds].slice(0, 1000), updatedAtMs: Date.now() }, { merge: true });
   console.log(`Run summary: saved ${savedForPush.length} articles, ${savedForPush.filter((a) => a.imageUrl).length} with images, cleanup deleted ${cleanup.deleted} duplicates, backfilled ${cleanup.backfilled} images.`);
   console.log("AI Pulse RSS run completed successfully.");
+  process.exit(0);
 }
 
 main().catch((err) => {
