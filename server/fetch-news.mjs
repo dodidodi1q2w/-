@@ -12,28 +12,34 @@ const FIREBASE_SERVICE_ACCOUNT = process.env.FIREBASE_SERVICE_ACCOUNT || "";
 const DATABASE_ID =
   process.env.FIREBASE_DATABASE_ID ||
   "ai-studio-android-aipulse-270afc62-1d29-4fbc-8d37-08b336efbfcc";
-const DEFAULT_DAILY_PUSH_LIMIT = Number(process.env.DAILY_PUSH_LIMIT || "15");
-const MAX_NEW_PER_RUN = Number(process.env.MAX_NEW_PER_RUN || "8");
-
+const DEFAULT_DAILY_PUSH_LIMIT = Number(process.env.DAILY_PUSH_LIMIT || "300");
+const MAX_NEW_PER_RUN = Number(process.env.MAX_NEW_PER_RUN || "6");
 const GEMINI_MODELS = [
   process.env.GEMINI_MODEL || "gemini-3.5-flash-lite",
   "gemini-3.8-flash",
-
 ];
-
-// All 11 authoritative RSS feeds
 const FEEDS = [
   { name: "The Verge", url: "https://www.theverge.com/rss/index.xml", defaultCategory: "ai" },
   { name: "TechCrunch", url: "https://techcrunch.com/feed/", defaultCategory: "tools" },
   { name: "Ars Technica", url: "https://feeds.arstechnica.com/arstechnica/technology-lab", defaultCategory: "hardware" },
-  { name: "Wired", url: "https://www.wired.com/feed/category/ai/latest/rss", defaultCategory: "ai" },
+  { name: "Wired", url: "https://www.wired.com/feed/rss", defaultCategory: "ai" },
   { name: "OpenAI", url: "https://openai.com/news/rss.xml", defaultCategory: "models" },
-  { name: "Anthropic", url: "https://www.anthropic.com/rss.xml", defaultCategory: "models" },
   { name: "Google AI", url: "https://blog.google/technology/ai/rss/", defaultCategory: "models" },
+  { name: "Google DeepMind", url: "https://deepmind.google/blog/rss.xml", defaultCategory: "models" },
   { name: "Hugging Face", url: "https://huggingface.co/blog/feed.xml", defaultCategory: "tools" },
   { name: "Hacker News", url: "https://hnrss.org/frontpage", defaultCategory: "hardware" },
+  { name: "MIT Technology Review", url: "https://www.technologyreview.com/feed/", defaultCategory: "ai" },
+  { name: "The Decoder", url: "https://the-decoder.com/feed/", defaultCategory: "ai" },
+  { name: "NVIDIA", url: "https://blogs.nvidia.com/feed/", defaultCategory: "hardware" },
+  { name: "Apple Machine Learning", url: "https://machinelearning.apple.com/rss.xml", defaultCategory: "models" },
+  { name: "Amazon Science", url: "https://www.amazon.science/index.rss", defaultCategory: "ai" },
+  { name: "IEEE Spectrum", url: "https://spectrum.ieee.org/rss/fulltext", defaultCategory: "hardware" },
+  { name: "Globes Tech", url: "https://www.globes.co.il/webservice/rss/rssfeeder.asmx/FeederNode?iID=594", defaultCategory: "ai" },
   { name: "Geektime", url: "https://www.geektime.co.il/feed/", defaultCategory: "ai" },
   { name: "Ynet Tech", url: "https://www.ynet.co.il/Integration/StoryRss544.xml", defaultCategory: "ai" },
+  { name: "Google News AI", url: "https://news.google.com/rss/search?q=artificial%20intelligence%20when%3A12h&hl=en-US&gl=US&ceid=US%3Aen", defaultCategory: "ai" },
+  { name: "Google News Hebrew AI", url: "https://news.google.com/rss/search?q=%D7%91%D7%99%D7%A0%D7%94%20%D7%9E%D7%9C%D7%90%D7%9B%D7%95%D7%AA%D7%99%D7%AA%20when%3A12h&hl=he&gl=IL&ceid=IL%3Ahe", defaultCategory: "ai" },
+  { name: "Google News Models", url: "https://news.google.com/rss/search?q=ChatGPT%20OR%20Gemini%20OR%20Claude%20OR%20Anthropic%20when%3A12h&hl=en-US&gl=US&ceid=US%3Aen", defaultCategory: "models" },
 ];
 
 const ALLOWED_CATEGORIES = new Set([
@@ -66,16 +72,14 @@ const db = getFirestore(app, DATABASE_ID);
 const messaging = getMessaging(app);
 
 const parser = new Parser({
-  timeout: 12000,
-  headers: {
-    "User-Agent": "AI-Pulse-RSS-Reader/1.0 (+https://github.com)",
-    Accept: "application/rss+xml, application/xml, text/xml, */*",
-  },
+  timeout: 20000,
+  headers: { "User-Agent": "AI-Pulse-News-Fetcher/1.0 (+GitHub Actions)" },
   customFields: {
     item: [
-      ["media:content", "mediaContent", { keepArray: true }],
-      ["media:thumbnail", "mediaThumbnail", { keepArray: true }],
+      ["media:content", "mediaContent"],
+      ["media:thumbnail", "mediaThumbnail"],
       ["content:encoded", "contentEncoded"],
+      ["source", "sourceName"],
     ],
   },
 });
