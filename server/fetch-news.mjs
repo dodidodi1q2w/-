@@ -201,6 +201,27 @@ async function fetchOgImage(articleUrl) {
   }
 }
 
+function normalizeTitle(t) { return String(t || "").toLowerCase().replace(/[^\p{L}\p{N} ]+/gu, " ").replace(/\s+/g, " ").trim(); }
+function titleSimilarity(a, b) { const A = new Set(normalizeTitle(a).split(" ").filter((w) => w.length > 2)); const B = new Set(normalizeTitle(b).split(" ").filter((w) => w.length > 2)); if (!A.size || !B.size) return 0; let inter = 0; for (const w of A) if (B.has(w)) inter++; return inter / (A.size + B.size - inter); }
+function isSimilarTitle(a, b) { return normalizeTitle(a) === normalizeTitle(b) || titleSimilarity(a, b) >= 0.72; }
+const RELEVANCE_RE = /(\bai\b|artificial intelligence|machine learning|deep learning|chatgpt|openai|anthropic|claude|gemini|llm|large language model|generative|neural|robot|chip|gpu|nvidia|semiconductor|quantum|cyber|software|google|apple|microsoft|meta|amazon|tesla|spacex|technology|startup|smartphone|iphone|android|בינה מלאכותית|טכנולוגיה|הייטק|סטארטאפ|רובוט|שבב|סייבר|תוכנה|אפליקציה|גוגל|אפל|מיקרוסופט|אמזון)/i;
+function isRelevant(item) { return RELEVANCE_RE.test(`${item.title || ""} ${item.snippet || ""} ${item.source || ""}`); }
+const FALLBACK_IMAGES = { ai: "https://images.unsplash.com/photo-1677442136019-21780ecad995?auto=format&fit=crop&w=1200&q=80", models: "https://images.unsplash.com/photo-1620712943543-bcc4688e7485?auto=format&fit=crop&w=1200&q=80", tools: "https://images.unsplash.com/photo-1551288049-bebda4e38f71?auto=format&fit=crop&w=1200&q=80", hardware: "https://images.unsplash.com/photo-1518770660439-4636190af475?auto=format&fit=crop&w=1200&q=80", security: "https://images.unsplash.com/photo-1563986768609-322da13575f3?auto=format&fit=crop&w=1200&q=80", wonder: "https://images.unsplash.com/photo-1446776811953-b23d57bd21aa?auto=format&fit=crop&w=1200&q=80" };
+function fallbackImage(category) { return FALLBACK_IMAGES[category] || FALLBACK_IMAGES.ai; }
+async function cleanupDuplicatesAndImages(db) {
+  const snap = await db.collection("articles").orderBy("publishedAtMs", "desc").limit(300).get();
+  const docs = snap.docs.map((d) => ({ id: d.id, ref: d.ref, data: d.data() }));
+  const score = (x) => (x.data.imageUrl ? 2 : 0) + ((x.data.bodyMarkdown || "").length > 200 ? 2 : 0) + (x.data.summary ? 1 : 0);
+  const sorted = [...docs].sort((a, b) => score(b) - score(a) || (a.data.publishedAtMs || 0) - (b.data.publishedAtMs || 0));
+  const kept = []; const dupes = [];
+  for (const doc of sorted) { if (kept.some((k) => isSimilarTitle(doc.data.title, k.data.title))) dupes.push(doc); else kept.push(doc); }
+  const batch = db.batch(); let backfilled = 0;
+  for (const d of dupes) batch.delete(d.ref);
+  for (const k of kept) if (!k.data.imageUrl) { batch.update(k.ref, { imageUrl: fallbackImage(k.data.category), imageCredit: "Unsplash" }); backfilled++; }
+  if (dupes.length || backfilled) await batch.commit();
+  console.log(`Cleanup: deleted ${dupes.length} duplicate articles, backfilled images for ${backfilled} articles.`);
+  return { keptTitles: kept.map((k) => k.data.title).filter(Boolean), deleted: dupes.length, backfilled };
+}
 function getIsraelDateParts(date = new Date()) {
   const fmt = new Intl.DateTimeFormat("en-GB", {
     timeZone: "Asia/Jerusalem",
