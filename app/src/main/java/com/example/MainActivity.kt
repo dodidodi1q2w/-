@@ -41,6 +41,7 @@ import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.SnackbarResult
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.VerticalDivider
@@ -177,13 +178,21 @@ private fun AiPulseRoot(
     val articlesState by viewModel.articlesState.collectAsStateWithLifecycle()
     val filteredArticles by viewModel.filteredArticles.collectAsStateWithLifecycle()
     val breakingHeadlines by viewModel.breakingHeadlines.collectAsStateWithLifecycle()
+    val dailyBriefingArticles by viewModel.dailyBriefingArticles.collectAsStateWithLifecycle()
     val mostReadArticles by viewModel.mostReadArticles.collectAsStateWithLifecycle()
     val longReadArticles by viewModel.longReadArticles.collectAsStateWithLifecycle()
     val glossaryTerms by viewModel.glossaryTerms.collectAsStateWithLifecycle()
     val selectedCategory by viewModel.selectedCategory.collectAsStateWithLifecycle()
+    val searchQuery by viewModel.searchQuery.collectAsStateWithLifecycle()
     val selectedArticle by viewModel.selectedArticle.collectAsStateWithLifecycle()
     val favoritesState by viewModel.favoritesState.collectAsStateWithLifecycle()
     val adminUsersState by viewModel.adminUsersState.collectAsStateWithLifecycle()
+    val serverHealthState by viewModel.serverHealthState.collectAsStateWithLifecycle()
+    val commentsState by viewModel.commentsState.collectAsStateWithLifecycle()
+    val commentsCount by viewModel.commentsCount.collectAsStateWithLifecycle()
+    val commentsHasMore by viewModel.commentsHasMore.collectAsStateWithLifecycle()
+    val isLoadingMoreComments by viewModel.isLoadingMoreComments.collectAsStateWithLifecycle()
+    val isPostingComment by viewModel.isPostingComment.collectAsStateWithLifecycle()
     val lastUpdatedLabel by viewModel.lastUpdatedLabel.collectAsStateWithLifecycle()
     val isRefreshing by viewModel.isRefreshing.collectAsStateWithLifecycle()
     val isLoadingMore by viewModel.isLoadingMore.collectAsStateWithLifecycle()
@@ -192,6 +201,7 @@ private fun AiPulseRoot(
     val lastHiddenArticleId by viewModel.lastHiddenArticleId.collectAsStateWithLifecycle()
 
     val currentUser = Firebase.auth.currentUser
+    val isAdminUser = currentUser?.email?.equals(ADMIN_EMAIL, ignoreCase = true) == true
 
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -267,6 +277,11 @@ private fun AiPulseRoot(
         }
     }
 
+    Surface(
+        modifier = Modifier.fillMaxSize(),
+        color = MaterialTheme.colorScheme.background,
+        tonalElevation = 0.dp,
+    ) {
     when {
         selectedArticle != null -> {
             val article = selectedArticle!!
@@ -275,12 +290,35 @@ private fun AiPulseRoot(
                 snackbarHost = { SnackbarHost(snackbarHostState) },
                 containerColor = MaterialTheme.colorScheme.background,
             ) { innerPadding ->
-                Box(modifier = Modifier.padding(innerPadding)) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(MaterialTheme.colorScheme.background)
+                        .padding(innerPadding)
+                ) {
                     ArticleReaderScreen(
                         article = article,
+                        darkMode = resolvedDark,
                         isSaved = viewModel.isArticleSaved(article),
                         initialScrollFraction = savedScroll,
+                        commentsState = commentsState,
+                        commentsCount = commentsCount,
+                        commentsHasMore = commentsHasMore,
+                        isLoadingMoreComments = isLoadingMoreComments,
+                        isPostingComment = isPostingComment,
+                        currentUserUid = currentUser?.uid,
+                        isAdmin = isAdminUser,
+                        onPostComment = { text, onPosted -> viewModel.postComment(article.id, text, onPosted) },
+                        onDeleteComment = { commentId -> viewModel.deleteComment(article.id, commentId) },
+                        onLoadMoreComments = viewModel::loadMoreComments,
+                        onRetryComments = viewModel::refreshComments,
                         onSaveScrollFraction = { frac -> viewModel.saveScrollProgress(article.id, frac) },
+                        textScaleLabel = textScale.labelHebrew,
+                        onCycleTextScale = {
+                            val all = com.example.data.TextScaleOption.entries
+                            val next = all[(all.indexOf(textScale) + 1) % all.size]
+                            viewModel.setTextScale(next)
+                        },
                         onBack = { viewModel.closeArticle() },
                         onSave = { viewModel.saveArticle(article) },
                     )
@@ -288,8 +326,7 @@ private fun AiPulseRoot(
             }
         }
 
-        overlayScreen == OverlayScreen.ADMIN_USERS &&
-            currentUser?.email?.equals(ADMIN_EMAIL, ignoreCase = true) == true -> {
+        overlayScreen == OverlayScreen.ADMIN_USERS && isAdminUser -> {
             Scaffold(
                 snackbarHost = { SnackbarHost(snackbarHostState) },
                 containerColor = MaterialTheme.colorScheme.background,
@@ -297,6 +334,7 @@ private fun AiPulseRoot(
                 Box(modifier = Modifier.padding(innerPadding)) {
                     AdminUsersScreen(
                         usersState = adminUsersState,
+                        serverHealthState = serverHealthState,
                         onRefresh = viewModel::loadAdminUsers,
                         onBack = { overlayScreen = OverlayScreen.NONE },
                     )
@@ -364,7 +402,7 @@ private fun AiPulseRoot(
                             Column {
                                 HairlineRule()
                                 NavigationBar(
-                                    containerColor = MaterialTheme.colorScheme.background,
+                                    containerColor = MaterialTheme.colorScheme.surface,
                                     tonalElevation = 0.dp,
                                 ) {
                                     AppTab.entries.forEach { tab ->
@@ -407,7 +445,7 @@ private fun AiPulseRoot(
                     ) {
                         if (useRail) {
                             NavigationRail(
-                                containerColor = MaterialTheme.colorScheme.background,
+                                containerColor = MaterialTheme.colorScheme.surface,
                                 modifier = Modifier.fillMaxHeight(),
                             ) {
                                 Spacer(Modifier.width(12.dp))
@@ -449,10 +487,12 @@ private fun AiPulseRoot(
                                     articlesState = articlesState,
                                     filteredArticles = filteredArticles,
                                     breakingHeadlines = breakingHeadlines,
+                                    dailyBriefingArticles = dailyBriefingArticles,
                                     mostReadArticles = mostReadArticles,
                                     longReadArticles = longReadArticles,
                                     glossaryTerms = glossaryTerms,
                                     selectedCategory = selectedCategory,
+                                    searchQuery = searchQuery,
                                     selectedInterests = selectedInterests,
                                     onboardingDone = onboardingDone,
                                     readingProgress = readingProgress,
@@ -463,6 +503,7 @@ private fun AiPulseRoot(
                                     darkMode = resolvedDark,
                                     isArticleSaved = { viewModel.isArticleSaved(it) },
                                     onSelectCategory = viewModel::selectCategory,
+                                    onSearchQueryChange = viewModel::setSearchQuery,
                                     onToggleInterest = viewModel::toggleInterest,
                                     onCompleteOnboarding = viewModel::completeInterestOnboarding,
                                     onArticleClick = viewModel::openArticle,
@@ -488,6 +529,7 @@ private fun AiPulseRoot(
                 }
             }
         }
+    }
     }
 
     if (showPermissionDialog) {

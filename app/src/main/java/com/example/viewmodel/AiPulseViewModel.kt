@@ -11,6 +11,8 @@ import com.example.data.ALL_INTEREST_IDS
 import com.example.data.ADMIN_EMAIL
 import com.example.data.ARTICLES_PAGE_SIZE
 import com.example.data.AiPulseRepository
+import com.example.data.ArticleComment
+import com.example.data.COMMENTS_PAGE_SIZE
 import com.example.data.FavoriteItem
 import com.example.data.LocalArticleCache
 import com.example.data.NewsArticle
@@ -19,6 +21,7 @@ import com.example.data.NotificationSettings
 import com.example.data.PreferencesManager
 import com.example.data.ReaderInterest
 import com.example.data.ReadingProgressState
+import com.example.data.ServerHealth
 import com.example.data.TermExplanation
 import com.example.data.TextScaleOption
 import com.example.data.ThemeMode
@@ -27,6 +30,7 @@ import com.example.notifications.ensureNotificationChannels
 import com.example.notifications.syncFcmTopics
 import com.google.firebase.Firebase
 import com.google.firebase.auth.auth
+import com.google.firebase.firestore.DocumentSnapshot
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -114,6 +118,9 @@ class AiPulseViewModel(application: Application) : AndroidViewModel(application)
     private val _selectedCategory = MutableStateFlow(NewsCategory.ALL)
     val selectedCategory: StateFlow<NewsCategory> = _selectedCategory.asStateFlow()
 
+    private val _searchQuery = MutableStateFlow("")
+    val searchQuery: StateFlow<String> = _searchQuery.asStateFlow()
+
     private val _selectedArticle = MutableStateFlow<NewsArticle?>(null)
     val selectedArticle: StateFlow<NewsArticle?> = _selectedArticle.asStateFlow()
 
@@ -122,6 +129,36 @@ class AiPulseViewModel(application: Application) : AndroidViewModel(application)
 
     private val _adminUsersState = MutableStateFlow<DataState<List<UserProfile>>>(DataState.Loading)
     val adminUsersState: StateFlow<DataState<List<UserProfile>>> = _adminUsersState.asStateFlow()
+
+    private val _serverHealthState = MutableStateFlow<DataState<ServerHealth?>>(DataState.Loading)
+    val serverHealthState: StateFlow<DataState<ServerHealth?>> = _serverHealthState.asStateFlow()
+
+    // In-memory comments cache per article (minimizes Spark reads when revisiting articles)
+    private data class CachedComments(
+        val comments: List<ArticleComment>,
+        val lastSnapshot: DocumentSnapshot?,
+        val hasMore: Boolean,
+        val totalCount: Int,
+        val fetchedAtMs: Long,
+    )
+    private val commentsCache = LinkedHashMap<String, CachedComments>()
+    private var activeCommentArticleId: String? = null
+    private var commentsFetchJob: Job? = null
+
+    private val _commentsState = MutableStateFlow<DataState<List<ArticleComment>>>(DataState.Loading)
+    val commentsState: StateFlow<DataState<List<ArticleComment>>> = _commentsState.asStateFlow()
+
+    private val _commentsCount = MutableStateFlow(0)
+    val commentsCount: StateFlow<Int> = _commentsCount.asStateFlow()
+
+    private val _commentsHasMore = MutableStateFlow(false)
+    val commentsHasMore: StateFlow<Boolean> = _commentsHasMore.asStateFlow()
+
+    private val _isLoadingMoreComments = MutableStateFlow(false)
+    val isLoadingMoreComments: StateFlow<Boolean> = _isLoadingMoreComments.asStateFlow()
+
+    private val _isPostingComment = MutableStateFlow(false)
+    val isPostingComment: StateFlow<Boolean> = _isPostingComment.asStateFlow()
 
     private val _isRefreshing = MutableStateFlow(false)
     val isRefreshing: StateFlow<Boolean> = _isRefreshing.asStateFlow()
@@ -136,9 +173,10 @@ class AiPulseViewModel(application: Application) : AndroidViewModel(application)
         _articlesState,
         _selectedCategory,
         selectedInterests,
-    ) { state, category, interests ->
+        _searchQuery,
+    ) { state, category, interests, rawQuery ->
         val list = (state as? DataState.Success)?.data.orEmpty()
-        if (category != NewsCategory.ALL) {
+        val byCategory = if (category != NewsCategory.ALL) {
             list.filter { it.categoryEnum == category }
         } else {
             val preferredCategories = ReaderInterest.entries
@@ -154,6 +192,28 @@ class AiPulseViewModel(application: Application) : AndroidViewModel(application)
                 }
             }
         }
+        val query = rawQuery.trim().lowercase()
+        if (query.isEmpty()) {
+            byCategory
+        } else {
+            byCategory.filter { a ->
+                a.title.lowercase().contains(query) ||
+                    a.summary.lowercase().contains(query) ||
+                    a.sourceName.lowercase().contains(query) ||
+                    a.categoryEnum.labelHebrew.lowercase().contains(query)
+            }
+        }
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val dailyBriefingArticles: StateFlow<List<NewsArticle>> = _articlesState.map { state ->
+        val list = (state as? DataState.Success)?.data.orEmpty()
+        val todayMs = System.currentTimeMillis() - 24L * 60L * 60L * 1000L
+        val fresh = list.filter { it.publishedAtMs >= todayMs }
+        val pool = if (fresh.size >= 3) fresh else list
+        pool.sortedWith(
+            compareByDescending<NewsArticle> { it.importance }
+                .thenByDescending { it.publishedAtMs }
+        ).take(3)
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val breakingHeadlines: StateFlow<List<NewsArticle>> = _articlesState.map { state ->
@@ -269,6 +329,10 @@ class AiPulseViewModel(application: Application) : AndroidViewModel(application)
             lastSyncedAtMs = cached.lastSyncedAtMs
             lastCursorMs = rawArticles.minOfOrNull { it.publishedAtMs }
 
+            if (cached.recoveredFromCorrupt) {
+                _statusBanner.value = "המטמון המקומי שוחזר אוטומטית. נטענות כתבות מעודכנות."
+            }
+
             if (rawArticles.isNotEmpty()) {
                 publishVisibleArticles()
             } else {
@@ -277,7 +341,7 @@ class AiPulseViewModel(application: Application) : AndroidViewModel(application)
 
             val lastFetch = prefs.readLastFeedFetchMs()
             val isStale = System.currentTimeMillis() - lastFetch >= CACHE_STALE_MS
-            if (rawArticles.isEmpty() || isStale) {
+            if (cached.recoveredFromCorrupt || rawArticles.isEmpty() || isStale) {
                 fetchFirstPageFromCloud(showRefreshSpinner = false)
             }
         }
@@ -344,8 +408,10 @@ class AiPulseViewModel(application: Application) : AndroidViewModel(application)
                     .distinctBy { it.id }
                     .sortedByDescending { it.publishedAtMs }
                 rawArticles = cache.save(merged, hiddenIds, lastSyncedAtMs)
-                lastCursorMs = page.lastPublishedAtMs ?: rawArticles.minOfOrNull { it.publishedAtMs }
-                _hasMoreArticles.value = page.hasMore && trulyNew.isNotEmpty()
+                val nextCursor = page.lastPublishedAtMs ?: rawArticles.minOfOrNull { it.publishedAtMs }
+                val stuckCursor = nextCursor == cursor && trulyNew.isEmpty()
+                lastCursorMs = nextCursor
+                _hasMoreArticles.value = page.hasMore && trulyNew.isNotEmpty() && !stuckCursor
                 publishVisibleArticles()
             }.onFailure {
                 _statusBanner.value = "לא הצלחנו לטעון כתבות נוספות. נסו שוב בעוד רגע."
@@ -399,11 +465,26 @@ class AiPulseViewModel(application: Application) : AndroidViewModel(application)
     fun loadAdminUsers() {
         val email = auth.currentUser?.email
         if (!email.equals(ADMIN_EMAIL, ignoreCase = true)) {
-            _adminUsersState.value = DataState.Error("אין הרשאת מנהל לצפייה במסך זה.")
+            val msg = "אין הרשאת מנהל לצפייה במסך זה."
+            _adminUsersState.value = DataState.Error(msg)
+            _serverHealthState.value = DataState.Error(msg)
             return
         }
         viewModelScope.launch {
             _adminUsersState.value = DataState.Loading
+            _serverHealthState.value = DataState.Loading
+
+            val healthJob = launch {
+                val hRes = repository.fetchServerHealthForAdmin()
+                hRes.onSuccess { h ->
+                    _serverHealthState.value = DataState.Success(h)
+                }.onFailure { err ->
+                    _serverHealthState.value = DataState.Error(
+                        err.localizedMessage ?: "לא הצלחנו לטעון את מצב השרת."
+                    )
+                }
+            }
+
             val res = repository.fetchAllUsersForAdmin()
             res.onSuccess { list ->
                 _adminUsersState.value = DataState.Success(list)
@@ -412,17 +493,27 @@ class AiPulseViewModel(application: Application) : AndroidViewModel(application)
                     err.localizedMessage ?: "לא הצלחנו לטעון את רשימת המשתמשים. ודאו שכללי האבטחה פורסמו."
                 )
             }
+            healthJob.join()
         }
     }
 
     fun detachUserSession() {
         favoritesListenerJob?.cancel()
         favoritesListenerJob = null
+        commentsFetchJob?.cancel()
+        commentsFetchJob = null
         activeUserId = null
+        activeCommentArticleId = null
+        commentsCache.clear()
         _favoritesState.value = DataState.Loading
         _adminUsersState.value = DataState.Loading
+        _serverHealthState.value = DataState.Loading
+        _commentsState.value = DataState.Loading
+        _commentsCount.value = 0
+        _commentsHasMore.value = false
         _selectedArticle.value = null
         _selectedCategory.value = NewsCategory.ALL
+        _searchQuery.value = ""
         _statusBanner.value = null
         _lastHiddenArticleId.value = null
     }
@@ -431,8 +522,13 @@ class AiPulseViewModel(application: Application) : AndroidViewModel(application)
         _selectedCategory.value = category
     }
 
+    fun setSearchQuery(query: String) {
+        _searchQuery.value = query
+    }
+
     fun openArticle(article: NewsArticle) {
         _selectedArticle.value = article
+        openCommentsForArticle(article.id, forceRefresh = false)
         viewModelScope.launch {
             prefs.recordArticleOpened(article.id, article.title)
         }
@@ -457,7 +553,159 @@ class AiPulseViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun closeArticle() {
+        commentsFetchJob?.cancel()
+        activeCommentArticleId = null
         _selectedArticle.value = null
+    }
+
+    // ---- Open Article Comments (paginated 20 at a time + in-memory cache) ----
+
+    fun openCommentsForArticle(articleId: String, forceRefresh: Boolean = false) {
+        activeCommentArticleId = articleId
+        val cached = commentsCache[articleId]
+        val isFresh = cached != null && (System.currentTimeMillis() - cached.fetchedAtMs < 2 * 60 * 1000L)
+        if (!forceRefresh && cached != null && isFresh) {
+            _commentsState.value = DataState.Success(cached.comments)
+            _commentsHasMore.value = cached.hasMore
+            _commentsCount.value = cached.totalCount
+            return
+        }
+        commentsFetchJob?.cancel()
+        commentsFetchJob = viewModelScope.launch {
+            _commentsState.value = if (cached != null) DataState.Success(cached.comments) else DataState.Loading
+            if (!isNetworkAvailable()) {
+                if (cached == null) {
+                    _commentsState.value = DataState.Error("אין חיבור לרשת לטעינת התגובות.")
+                }
+                return@launch
+            }
+            val pageRes = repository.fetchCommentsPage(articleId, startAfter = null, pageSize = COMMENTS_PAGE_SIZE)
+            val countVal = repository.fetchCommentsCount(articleId)
+            if (activeCommentArticleId != articleId) return@launch
+            pageRes.onSuccess { page ->
+                val deduped = page.comments.distinctBy { it.id }
+                val resolvedCount = maxOf(countVal ?: deduped.size, deduped.size)
+                val entry = CachedComments(
+                    comments = deduped,
+                    lastSnapshot = page.lastSnapshot,
+                    hasMore = page.hasMore,
+                    totalCount = resolvedCount,
+                    fetchedAtMs = System.currentTimeMillis(),
+                )
+                commentsCache[articleId] = entry
+                if (commentsCache.size > 30) {
+                    val oldestKey = commentsCache.entries.firstOrNull()?.key
+                    if (oldestKey != null) commentsCache.remove(oldestKey)
+                }
+                _commentsState.value = DataState.Success(deduped)
+                _commentsHasMore.value = page.hasMore
+                _commentsCount.value = resolvedCount
+            }.onFailure {
+                if (cached == null) {
+                    _commentsState.value = DataState.Error("לא הצלחנו לטעון את התגובות כרגע. נסו שוב.")
+                } else {
+                    _statusBanner.value = "לא הצלחנו לרענן את התגובות כרגע."
+                }
+            }
+        }
+    }
+
+    fun refreshComments() {
+        val articleId = activeCommentArticleId ?: return
+        openCommentsForArticle(articleId, forceRefresh = true)
+    }
+
+    fun loadMoreComments() {
+        val articleId = activeCommentArticleId ?: return
+        if (_isLoadingMoreComments.value || !_commentsHasMore.value) return
+        val current = commentsCache[articleId] ?: return
+        val cursor = current.lastSnapshot ?: return
+        if (!isNetworkAvailable()) {
+            _statusBanner.value = "אין חיבור לרשת לטעינת תגובות נוספות."
+            return
+        }
+        viewModelScope.launch {
+            _isLoadingMoreComments.value = true
+            val res = repository.fetchCommentsPage(articleId, startAfter = cursor, pageSize = COMMENTS_PAGE_SIZE)
+            if (activeCommentArticleId == articleId) {
+                res.onSuccess { page ->
+                    val existingIds = current.comments.map { it.id }.toSet()
+                    val trulyNew = page.comments.filter { it.id !in existingIds }
+                    val merged = (current.comments + trulyNew).distinctBy { it.id }
+                    val hasMoreNext = page.hasMore && trulyNew.isNotEmpty() && page.lastSnapshot != cursor
+                    val updatedEntry = current.copy(
+                        comments = merged,
+                        lastSnapshot = page.lastSnapshot ?: current.lastSnapshot,
+                        hasMore = hasMoreNext,
+                        totalCount = maxOf(current.totalCount, merged.size),
+                    )
+                    commentsCache[articleId] = updatedEntry
+                    _commentsState.value = DataState.Success(merged)
+                    _commentsHasMore.value = hasMoreNext
+                    _commentsCount.value = updatedEntry.totalCount
+                }.onFailure {
+                    _statusBanner.value = "לא הצלחנו לטעון תגובות נוספות."
+                }
+            }
+            _isLoadingMoreComments.value = false
+        }
+    }
+
+    fun postComment(articleId: String, text: String, onPosted: () -> Unit) {
+        if (_isPostingComment.value) return
+        if (!isNetworkAvailable()) {
+            _statusBanner.value = "אין חיבור לרשת לשליחת התגובה."
+            return
+        }
+        viewModelScope.launch {
+            _isPostingComment.value = true
+            val res = repository.postComment(articleId, text)
+            res.onSuccess { created ->
+                val current = commentsCache[articleId]
+                val merged = (listOf(created) + current?.comments.orEmpty()).distinctBy { it.id }
+                val newCount = maxOf((current?.totalCount ?: 0) + 1, merged.size)
+                val updated = CachedComments(
+                    comments = merged,
+                    lastSnapshot = current?.lastSnapshot,
+                    hasMore = current?.hasMore ?: false,
+                    totalCount = newCount,
+                    fetchedAtMs = System.currentTimeMillis(),
+                )
+                commentsCache[articleId] = updated
+                if (activeCommentArticleId == articleId) {
+                    _commentsState.value = DataState.Success(merged)
+                    _commentsCount.value = newCount
+                }
+                onPosted()
+            }.onFailure { err ->
+                _statusBanner.value = err.localizedMessage ?: "לא הצלחנו לפרסם את התגובה. נסו שוב."
+            }
+            _isPostingComment.value = false
+        }
+    }
+
+    fun deleteComment(articleId: String, commentId: String) {
+        if (!isNetworkAvailable()) {
+            _statusBanner.value = "אין חיבור לרשת למחיקת התגובה."
+            return
+        }
+        viewModelScope.launch {
+            val res = repository.deleteComment(articleId, commentId)
+            res.onSuccess {
+                val current = commentsCache[articleId] ?: return@onSuccess
+                val filtered = current.comments.filterNot { it.id == commentId }
+                val newCount = (current.totalCount - 1).coerceAtLeast(filtered.size)
+                val updated = current.copy(comments = filtered, totalCount = newCount)
+                commentsCache[articleId] = updated
+                if (activeCommentArticleId == articleId) {
+                    _commentsState.value = DataState.Success(filtered)
+                    _commentsCount.value = newCount
+                }
+                _statusBanner.value = "התגובה נמחקה."
+            }.onFailure {
+                _statusBanner.value = "לא ניתן למחוק את התגובה. נסו שוב."
+            }
+        }
     }
 
     fun isArticleSaved(article: NewsArticle): Boolean {

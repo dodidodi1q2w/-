@@ -27,6 +27,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -40,6 +41,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.data.ServerHealth
 import com.example.data.UserProfile
 import com.example.ui.components.ErrorRetryCard
 import com.example.ui.components.HairlineRule
@@ -58,6 +60,7 @@ import java.util.TimeZone
 @Composable
 fun AdminUsersScreen(
     usersState: DataState<List<UserProfile>>,
+    serverHealthState: DataState<ServerHealth?>,
     onRefresh: () -> Unit,
     onBack: () -> Unit,
 ) {
@@ -82,6 +85,11 @@ fun AdminUsersScreen(
             now.get(Calendar.DAY_OF_YEAR) == then.get(Calendar.DAY_OF_YEAR)
     }
 
+    Surface(
+        color = MaterialTheme.colorScheme.background,
+        tonalElevation = 0.dp,
+        modifier = Modifier.fillMaxSize(),
+    ) {
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -90,6 +98,7 @@ fun AdminUsersScreen(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
+                .background(MaterialTheme.colorScheme.surface)
                 .padding(horizontal = 8.dp, vertical = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
@@ -165,6 +174,13 @@ fun AdminUsersScreen(
                         contentPadding = PaddingValues(horizontal = 20.dp, vertical = 20.dp),
                         verticalArrangement = Arrangement.spacedBy(18.dp),
                     ) {
+                        item(key = "admin_server_health") {
+                            ServerHealthCard(
+                                state = serverHealthState,
+                                dateFmt = dateFmt,
+                            )
+                        }
+
                         item(key = "admin_kpis") {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
@@ -291,6 +307,7 @@ fun AdminUsersScreen(
             }
         }
     }
+    }
 }
 
 @Composable
@@ -301,7 +318,7 @@ private fun AdminKpiBox(
 ) {
     Column(
         modifier = modifier
-            .background(MaterialTheme.colorScheme.surfaceVariant, EditorialCorner)
+            .background(MaterialTheme.colorScheme.surface, EditorialCorner)
             .border(1.dp, MaterialTheme.colorScheme.outline, EditorialCorner)
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(4.dp),
@@ -315,6 +332,239 @@ private fun AdminKpiBox(
             text = label,
             style = MaterialTheme.typography.labelMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
+}
+
+@Composable
+private fun ServerHealthCard(
+    state: DataState<ServerHealth?>,
+    dateFmt: SimpleDateFormat,
+) {
+    var showErrors by remember { mutableStateOf(false) }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(MaterialTheme.colorScheme.surface, EditorialCorner)
+            .border(1.dp, MaterialTheme.colorScheme.outline, EditorialCorner)
+            .padding(16.dp)
+            .testTag("admin_server_health_card"),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        SectionHeading(title = "מצב שרת")
+
+        when (state) {
+            is DataState.Loading -> {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    CircularProgressIndicator(
+                        color = MaterialTheme.colorScheme.primary,
+                        strokeWidth = 2.dp,
+                        modifier = Modifier.width(18.dp).height(18.dp),
+                    )
+                    Text(
+                        text = "טוען נתוני שרת…",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+            is DataState.Error -> {
+                Text(
+                    text = state.message,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            is DataState.Success -> {
+                val health = state.data
+                if (health == null) {
+                    Text(
+                        text = "טרם נרשם דוח ריצה ב-meta/health. הנתונים יופיעו לאחר הריצה הבאה של השרת.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                } else {
+                    val statusLabel = when (health.status.lowercase()) {
+                        "ok" -> "תקין"
+                        "degraded" -> "חלקי"
+                        "error" -> "שגיאה"
+                        else -> health.status
+                    }
+                    val lastRunText = when {
+                        health.lastRunDateLabel.isNotBlank() && health.lastRunTimeLabel.isNotBlank() ->
+                            "${health.lastRunDateLabel} בשעה ${health.lastRunTimeLabel}"
+                        health.lastRunAtMs > 0L -> dateFmt.format(Date(health.lastRunAtMs))
+                        else -> "לא ידוע"
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        KickerLabel(
+                            text = "סטטוס: $statusLabel",
+                            accentColor = if (health.status == "ok") {
+                                MaterialTheme.colorScheme.onBackground
+                            } else {
+                                MaterialTheme.colorScheme.primary
+                            },
+                        )
+                        Text(
+                            text = "ריצה אחרונה: $lastRunText",
+                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Normal),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+
+                    HairlineRule()
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        HealthMetric(
+                            label = "מקורות תקינים",
+                            value = "${health.healthyFeeds} / ${health.totalFeeds}",
+                            modifier = Modifier.weight(1f),
+                        )
+                        HealthMetric(
+                            label = "התראות היום",
+                            value = "${health.sentToday} / ${health.dailyPushLimit}",
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        HealthMetric(
+                            label = "כתבות בריצה אחרונה",
+                            value = health.articlesSaved.toString(),
+                            modifier = Modifier.weight(1f),
+                        )
+                        HealthMetric(
+                            label = "תמונות שתוקנו",
+                            value = health.imagesBackfilled.toString(),
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        HealthMetric(
+                            label = "כפילויות שנמנעו / הוסרו",
+                            value = "${health.duplicatesPrevented} / ${health.duplicatesDeleted}",
+                            modifier = Modifier.weight(1f),
+                        )
+                        val providerLabel = when (health.aiProviderUsed.lowercase()) {
+                            "groq" -> "Groq"
+                            "gemini" -> "Gemini"
+                            else -> if (health.geminiModelUsed.isNotBlank()) "Gemini" else "—"
+                        }
+                        HealthMetric(
+                            label = "ספק AI / מודל",
+                            value = if (health.geminiModelUsed.isNotBlank()) {
+                                "$providerLabel · ${health.geminiModelUsed}"
+                            } else {
+                                providerLabel
+                            },
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        HealthMetric(
+                            label = "גיבוי Groq",
+                            value = if (health.groqConfigured) "מוגדר (פעיל כגיבוי)" else "לא מוגדר (מדלג בשקט)",
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+
+                    if (health.failedFeedNames.isNotEmpty()) {
+                        Text(
+                            text = "מקורות שנכשלו: ${health.failedFeedNames.joinToString(", ")}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                    }
+
+                    if (health.lastMaintenanceAtMs > 0L) {
+                        Text(
+                            text = "תחזוקה תקופתית אחרונה: ${dateFmt.format(Date(health.lastMaintenanceAtMs))}  ·  שדות שתוקנו: ${health.fieldsRepaired}",
+                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Normal),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+
+                    if (health.recentErrors.isNotEmpty()) {
+                        HairlineRule()
+                        androidx.compose.material3.TextButton(
+                            onClick = { showErrors = !showErrors },
+                            modifier = Modifier.testTag("admin_toggle_errors_button"),
+                        ) {
+                            Text(
+                                text = if (showErrors) {
+                                    "הסתר שגיאות אחרונות (${health.recentErrors.size})"
+                                } else {
+                                    "הצג שגיאות אחרונות (${health.recentErrors.size})"
+                                },
+                                style = MaterialTheme.typography.labelMedium,
+                            )
+                        }
+                        if (showErrors) {
+                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                health.recentErrors.forEach { err ->
+                                    Text(
+                                        text = "• $err",
+                                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Normal),
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun HealthMetric(
+    label: String,
+    value: String,
+    modifier: Modifier = Modifier,
+) {
+    Column(
+        modifier = modifier
+            .background(MaterialTheme.colorScheme.surfaceVariant, EditorialCorner)
+            .padding(horizontal = 10.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(2.dp),
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Normal),
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        Text(
+            text = value,
+            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+            color = MaterialTheme.colorScheme.onBackground,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
         )
     }
 }

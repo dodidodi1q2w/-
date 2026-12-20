@@ -353,3 +353,150 @@ test("User profiles allow owner write/read and admin-only list", async () => {
   await assertFails(adminDb.collection("users").doc(DUDI_UID).delete());
 });
 
+test("Open article comments enforce anti-spoofing, length bounds, and author/admin delete", async () => {
+  const past = new Date(Date.now() - 3000);
+  const ADMIN_UID = "admin_uid_001";
+  const ADMIN_EMAIL = "d0527102665@gmail.com";
+
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    await ctx.firestore().collection("articles").doc("art_001").set({
+      title: "כתבה לבדיקה",
+      sourceUrl: "https://example.com/news",
+    });
+  });
+
+  const unauthDb = testEnv.unauthenticatedContext().firestore();
+  const dudiDb = testEnv.authenticatedContext(DUDI_UID, {
+    email: "dudi@example.com",
+    email_verified: true,
+  }).firestore();
+  const otherDb = testEnv.authenticatedContext(OTHER_UID, {
+    email: "other@example.com",
+    email_verified: true,
+  }).firestore();
+  const adminDb = testEnv.authenticatedContext(ADMIN_UID, {
+    email: ADMIN_EMAIL,
+    email_verified: true,
+  }).firestore();
+
+  const commentsRef = (db) => db.collection("articles").doc("art_001").collection("comments");
+
+  // Unauthenticated denied
+  await assertFails(commentsRef(unauthDb).get());
+  await assertFails(
+    commentsRef(unauthDb).doc("c_unauth").set({
+      articleId: "art_001",
+      authorUid: "anon",
+      authorName: "אורח",
+      text: "שלום",
+      createdAt: past,
+    })
+  );
+
+  // Signed-in user can post free text including links (NO content filtering)
+  await assertSucceeds(
+    commentsRef(dudiDb).doc("c_1").set({
+      articleId: "art_001",
+      authorUid: DUDI_UID,
+      authorName: "דודי",
+      authorPhotoUrl: "https://lh3.googleusercontent.com/photo.jpg",
+      text: "דעה פתוחה עם קישור https://example.org",
+      createdAt: past,
+    })
+  );
+
+  // Signed-in users can read/list comments
+  await assertSucceeds(commentsRef(otherDb).get());
+  await assertSucceeds(commentsRef(otherDb).doc("c_1").get());
+
+  // Spoofed authorUid rejected
+  await assertFails(
+    commentsRef(otherDb).doc("c_spoof").set({
+      articleId: "art_001",
+      authorUid: DUDI_UID,
+      authorName: "מתחזה",
+      text: "מתחזה למשתמש אחר",
+      createdAt: past,
+    })
+  );
+
+  // Over-limit comment (>1000 chars) rejected
+  await assertFails(
+    commentsRef(dudiDb).doc("c_long").set({
+      articleId: "art_001",
+      authorUid: DUDI_UID,
+      authorName: "דודי",
+      text: "א".repeat(1001),
+      createdAt: past,
+    })
+  );
+
+  // Extra field rejected
+  await assertFails(
+    commentsRef(dudiDb).doc("c_extra").set({
+      articleId: "art_001",
+      authorUid: DUDI_UID,
+      authorName: "דודי",
+      text: "שלום",
+      createdAt: past,
+      isAdmin: true,
+    })
+  );
+
+  // Updates disabled
+  await assertFails(commentsRef(dudiDb).doc("c_1").update({ text: "ערוך" }));
+
+  // Non-author non-admin cannot delete someone else's comment
+  await assertFails(commentsRef(otherDb).doc("c_1").delete());
+
+  // Author CAN delete own comment
+  await assertSucceeds(commentsRef(dudiDb).doc("c_1").delete());
+
+  // Another comment deleted by verified admin
+  await assertSucceeds(
+    commentsRef(otherDb).doc("c_2").set({
+      articleId: "art_001",
+      authorUid: OTHER_UID,
+      authorName: "קורא",
+      text: "תגובה למחיקת מנהל",
+      createdAt: past,
+    })
+  );
+  await assertSucceeds(commentsRef(adminDb).doc("c_2").delete());
+});
+
+test("meta/health is readable only by verified admin and closed to all client writes", async () => {
+  const ADMIN_UID = "admin_uid_001";
+  const ADMIN_EMAIL = "d0527102665@gmail.com";
+
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    await ctx.firestore().collection("meta").doc("health").set({
+      status: "ok",
+      healthyFeeds: 20,
+      failedFeeds: 1,
+    });
+  });
+
+  const unauthDb = testEnv.unauthenticatedContext().firestore();
+  const userDb = testEnv.authenticatedContext(DUDI_UID, {
+    email: "reader@example.com",
+    email_verified: true,
+  }).firestore();
+  const unverifiedAdminDb = testEnv.authenticatedContext(ADMIN_UID, {
+    email: ADMIN_EMAIL,
+    email_verified: false,
+  }).firestore();
+  const adminDb = testEnv.authenticatedContext(ADMIN_UID, {
+    email: ADMIN_EMAIL,
+    email_verified: true,
+  }).firestore();
+
+  await assertFails(unauthDb.collection("meta").doc("health").get());
+  await assertFails(userDb.collection("meta").doc("health").get());
+  await assertFails(unverifiedAdminDb.collection("meta").doc("health").get());
+  await assertSucceeds(adminDb.collection("meta").doc("health").get());
+  await assertFails(adminDb.collection("meta").get());
+  await assertFails(adminDb.collection("meta").doc("health").set({ status: "hacked" }));
+});
+
+

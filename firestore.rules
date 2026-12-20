@@ -106,12 +106,48 @@ service cloud.firestore {
              isValidTimestamp(data.updatedAt);
     }
 
+    function isValidComment(data, articleId) {
+      return data.articleId is string &&
+             data.articleId == articleId &&
+             data.authorUid is string &&
+             data.authorUid == request.auth.uid &&
+             data.authorName is string && data.authorName.size() >= 1 && data.authorName.size() <= 120 &&
+             (!('authorPhotoUrl' in data) || (data.authorPhotoUrl is string && data.authorPhotoUrl.size() <= 1000)) &&
+             data.text is string && data.text.size() >= 1 && data.text.size() <= 1000 &&
+             isValidTimestamp(data.createdAt);
+    }
+
+    // Server health telemetry written ONLY by GitHub Actions (Service Account / OIDC).
+    // Readable ONLY by verified admin; clients can never list or write /meta.
+    match /meta/health {
+      allow get: if isAdmin();
+      allow list, create, update, delete: if false;
+    }
+
     // Shared newsroom articles written ONLY by GitHub Actions (Service Account / OIDC).
     // Signed-in users can read articles; clients can never create, edit, or delete.
     match /articles/{articleId} {
       allow list: if isSignedIn();
       allow get: if isSignedIn() && isValidId(articleId);
       allow create, update, delete: if false;
+
+      // Open article comments: NO profanity/spam/link filtering, NO pre-approval.
+      // Strict anti-spoofing, bounded length (1..1000), author or verified admin can delete.
+      match /comments/{commentId} {
+        allow list: if isSignedIn() && isValidId(articleId);
+        allow get: if isSignedIn() && isValidId(articleId) && isValidId(commentId);
+        allow create: if isSignedIn() &&
+                         isValidId(articleId) &&
+                         isValidId(commentId) &&
+                         incoming().keys().hasAll(['articleId', 'authorUid', 'authorName', 'text', 'createdAt']) &&
+                         incoming().keys().hasOnly(['articleId', 'authorUid', 'authorName', 'authorPhotoUrl', 'text', 'createdAt']) &&
+                         isValidComment(incoming(), articleId);
+        allow update: if false;
+        allow delete: if isSignedIn() &&
+                         isValidId(articleId) &&
+                         isValidId(commentId) &&
+                         (existing().authorUid == request.auth.uid || isAdmin());
+      }
     }
 
     // User profile records (no passwords, no location).

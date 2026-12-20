@@ -31,21 +31,27 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.rounded.Bookmark
 import androidx.compose.material.icons.rounded.BookmarkBorder
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Surface
 import androidx.compose.material3.SwipeToDismissBox
 import androidx.compose.material3.SwipeToDismissBoxValue
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.VerticalDivider
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.rememberSwipeToDismissBoxState
 import androidx.compose.runtime.Composable
@@ -54,7 +60,9 @@ import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
@@ -78,6 +86,8 @@ import com.example.ui.theme.EditorialCorner
 import com.example.ui.theme.EditorialDeckStyle
 import com.example.ui.theme.EditorialRankStyle
 import com.example.ui.theme.FrankRuhlLibreFontFamily
+import com.example.ui.theme.categoryAccentColor
+import com.example.ui.theme.categoryTintSurface
 import com.example.viewmodel.DataState
 import com.example.viewmodel.GlossaryEntry
 import com.google.firebase.auth.FirebaseUser
@@ -93,10 +103,12 @@ fun NewsFeedScreen(
     articlesState: DataState<List<NewsArticle>>,
     filteredArticles: List<NewsArticle>,
     breakingHeadlines: List<NewsArticle>,
+    dailyBriefingArticles: List<NewsArticle>,
     mostReadArticles: List<NewsArticle>,
     longReadArticles: List<NewsArticle>,
     glossaryTerms: List<GlossaryEntry>,
     selectedCategory: NewsCategory,
+    searchQuery: String,
     selectedInterests: Set<String>,
     onboardingDone: Boolean,
     readingProgress: ReadingProgressState,
@@ -107,6 +119,7 @@ fun NewsFeedScreen(
     darkMode: Boolean,
     isArticleSaved: (NewsArticle) -> Boolean,
     onSelectCategory: (NewsCategory) -> Unit,
+    onSearchQueryChange: (String) -> Unit,
     onToggleInterest: (String) -> Unit,
     onCompleteOnboarding: (Set<String>) -> Unit,
     onArticleClick: (NewsArticle) -> Unit,
@@ -124,9 +137,11 @@ fun NewsFeedScreen(
     val dateLine = remember { formatMastheadDateLine() }
     val weeklyCount = readingProgress.readArticleIdsThisWeek.size
     var glossaryExpanded by remember { mutableStateOf(false) }
+    var searchExpanded by remember { mutableStateOf(searchQuery.isNotBlank()) }
     var pendingHideArticle by remember { mutableStateOf<NewsArticle?>(null) }
 
     val listState = rememberLazyListState()
+    val coroutineScope = rememberCoroutineScope()
 
     // Automatically trigger next 20-article Firestore page when nearing the bottom
     val shouldLoadMore by remember(hasMoreArticles, isLoadingMore) {
@@ -147,69 +162,152 @@ fun NewsFeedScreen(
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background),
     ) {
-        // Authoritative broadsheet masthead with Gmail-style account avatar menu
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(start = 20.dp, end = 10.dp, top = 10.dp, bottom = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
+        // Elevated opaque masthead band for crisp visual hierarchy
+        Surface(
+            color = MaterialTheme.colorScheme.surface,
+            tonalElevation = 0.dp,
+            modifier = Modifier.fillMaxWidth(),
         ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = "AI Pulse",
-                    style = MaterialTheme.typography.displaySmall.copy(
-                        fontFamily = FrankRuhlLibreFontFamily,
-                        fontWeight = FontWeight.Black,
-                    ),
-                    color = MaterialTheme.colorScheme.onBackground,
+            Column {
+                // Subtle top editorial accent bar
+                HorizontalDivider(
+                    thickness = 3.dp,
+                    color = categoryAccentColor(selectedCategory, darkMode),
                 )
-                Spacer(Modifier.height(2.dp))
-                Text(
-                    text = buildString {
-                        append(dateLine)
-                        if (lastUpdatedLabel.isNotBlank()) {
-                            append("  ·  עודכן $lastUpdatedLabel")
-                        }
-                    },
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 20.dp, end = 8.dp, top = 10.dp, bottom = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "AI Pulse",
+                            style = MaterialTheme.typography.displaySmall.copy(
+                                fontFamily = FrankRuhlLibreFontFamily,
+                                fontWeight = FontWeight.Black,
+                            ),
+                            color = MaterialTheme.colorScheme.onBackground,
+                        )
+                        Spacer(Modifier.height(2.dp))
+                        Text(
+                            text = buildString {
+                                append(dateLine)
+                                if (lastUpdatedLabel.isNotBlank()) {
+                                    append("  ·  עודכן $lastUpdatedLabel")
+                                }
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+
+                    IconButton(
+                        onClick = {
+                            if (searchExpanded && searchQuery.isNotBlank()) {
+                                onSearchQueryChange("")
+                            }
+                            searchExpanded = !searchExpanded
+                        },
+                        modifier = Modifier.testTag("masthead_search_button"),
+                    ) {
+                        Icon(
+                            imageVector = if (searchExpanded) Icons.Rounded.Close else Icons.Rounded.Search,
+                            contentDescription = if (searchExpanded) "סגירת חיפוש" else "חיפוש כתבות",
+                            tint = if (searchExpanded) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onBackground,
+                            modifier = Modifier.size(22.dp),
+                        )
+                    }
+
+                    IconButton(
+                        onClick = onRefresh,
+                        modifier = Modifier.testTag("masthead_refresh_button"),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Refresh,
+                            contentDescription = "רענון",
+                            tint = MaterialTheme.colorScheme.onBackground,
+                            modifier = Modifier.size(22.dp),
+                        )
+                    }
+
+                    // Gmail-style circular account menu (no prominent Settings button)
+                    AccountAvatarMenu(
+                        user = currentUser,
+                        onOpenSettings = onOpenSettings,
+                        onOpenNotifications = onOpenNotifications,
+                        onClearDeviceCache = onClearDeviceCache,
+                        onOpenAdminUsers = onOpenAdminUsers,
+                        onSignOut = onSignOut,
+                    )
+                }
+
+                if (searchExpanded) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(MaterialTheme.colorScheme.surface)
+                            .padding(horizontal = 16.dp, vertical = 8.dp),
+                    ) {
+                        OutlinedTextField(
+                            value = searchQuery,
+                            onValueChange = onSearchQueryChange,
+                            placeholder = {
+                                Text(
+                                    text = "חיפוש לפי כותרת, תקציר או מקור…",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                )
+                            },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Rounded.Search,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            },
+                            trailingIcon = {
+                                if (searchQuery.isNotBlank()) {
+                                    IconButton(
+                                        onClick = { onSearchQueryChange("") },
+                                        modifier = Modifier.testTag("clear_search_button"),
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Close,
+                                            contentDescription = "ניקוי חיפוש",
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
+                                }
+                            },
+                            singleLine = true,
+                            shape = EditorialCorner,
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedContainerColor = MaterialTheme.colorScheme.surfaceVariant,
+                                unfocusedContainerColor = MaterialTheme.colorScheme.surfaceVariant,
+                                focusedBorderColor = MaterialTheme.colorScheme.onBackground,
+                                unfocusedBorderColor = MaterialTheme.colorScheme.outline,
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("feed_search_input"),
+                        )
+                    }
+                }
+
+                HairlineRule()
+
+                // Category tabs with muted editorial section colors
+                CategoryTabStrip(
+                    selectedCategory = selectedCategory,
+                    darkMode = darkMode,
+                    onSelectCategory = onSelectCategory,
                 )
             }
-
-            IconButton(
-                onClick = onRefresh,
-                modifier = Modifier.testTag("masthead_refresh_button"),
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.Refresh,
-                    contentDescription = "רענון",
-                    tint = MaterialTheme.colorScheme.onBackground,
-                    modifier = Modifier.size(20.dp),
-                )
-            }
-
-            // Gmail-style account circle replacing any prominent Settings button
-            AccountAvatarMenu(
-                user = currentUser,
-                onOpenSettings = onOpenSettings,
-                onOpenNotifications = onOpenNotifications,
-                onClearDeviceCache = onClearDeviceCache,
-                onOpenAdminUsers = onOpenAdminUsers,
-                onSignOut = onSignOut,
-            )
         }
 
-        HairlineRule()
-
-        // Single-row clear category navigation
-        CategoryTabStrip(
-            selectedCategory = selectedCategory,
-            onSelectCategory = onSelectCategory,
-        )
-
-        // Thin ink breaking-news ticker strip
+        // Static, spacious, high-contrast breaking headline banner (ZERO scrolling/smearing)
         BreakingTickerStrip(
             headlines = breakingHeadlines,
             darkMode = darkMode,
@@ -219,7 +317,9 @@ fun NewsFeedScreen(
         PullToRefreshBox(
             isRefreshing = isRefreshing,
             onRefresh = onRefresh,
-            modifier = Modifier.fillMaxSize(),
+            modifier = Modifier
+                .fillMaxSize()
+                .background(MaterialTheme.colorScheme.background),
         ) {
             when (articlesState) {
                 is DataState.Loading -> {
@@ -227,20 +327,27 @@ fun NewsFeedScreen(
                         modifier = Modifier.fillMaxSize(),
                         contentAlignment = Alignment.Center,
                     ) {
-                        Column(
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(12.dp),
+                        Surface(
+                            color = MaterialTheme.colorScheme.surface,
+                            tonalElevation = 0.dp,
+                            modifier = Modifier.border(1.dp, MaterialTheme.colorScheme.outline, EditorialCorner),
                         ) {
-                            CircularProgressIndicator(
-                                color = MaterialTheme.colorScheme.primary,
-                                strokeWidth = 2.dp,
-                                modifier = Modifier.size(28.dp),
-                            )
-                            Text(
-                                text = "טוען את הגיליון",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
+                            Column(
+                                modifier = Modifier.padding(horizontal = 32.dp, vertical = 24.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(12.dp),
+                            ) {
+                                CircularProgressIndicator(
+                                    color = MaterialTheme.colorScheme.primary,
+                                    strokeWidth = 2.dp,
+                                    modifier = Modifier.size(28.dp),
+                                )
+                                Text(
+                                    text = "טוען את הגיליון",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
                         }
                     }
                 }
@@ -262,9 +369,14 @@ fun NewsFeedScreen(
                     if (filteredArticles.isEmpty()) {
                         EmptyEditionState(
                             hasAnyArticles = articlesState.data.isNotEmpty(),
+                            isSearching = searchQuery.isNotBlank(),
                             selectedCategory = selectedCategory,
+                            darkMode = darkMode,
                             onRefresh = onRefresh,
-                            onResetCategory = { onSelectCategory(NewsCategory.ALL) },
+                            onResetCategory = {
+                                if (searchQuery.isNotBlank()) onSearchQueryChange("")
+                                else onSelectCategory(NewsCategory.ALL)
+                            },
                         )
                     } else {
                         BoxWithConstraints(
@@ -273,11 +385,8 @@ fun NewsFeedScreen(
                         ) {
                             val isWide = maxWidth >= 700.dp
                             val lead = filteredArticles.first()
-                            // Side headlines next to the lead story (important stories)
                             val sideHeadlines = filteredArticles.drop(1).take(4)
-                            // Asymmetric feature trio below lead block
                             val asymmetricTrio = filteredArticles.drop(5).take(3)
-                            // Remaining stories (supports swipe & long-press hide from device)
                             val remaining = filteredArticles.drop(8)
 
                             LazyColumn(
@@ -285,8 +394,8 @@ fun NewsFeedScreen(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .widthIn(max = 1120.dp),
-                                contentPadding = PaddingValues(horizontal = 20.dp, vertical = 20.dp),
-                                verticalArrangement = Arrangement.spacedBy(24.dp),
+                                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 18.dp),
+                                verticalArrangement = Arrangement.spacedBy(18.dp),
                             ) {
                                 if (!onboardingDone && selectedCategory == NewsCategory.ALL) {
                                     item(key = "interest_picker") {
@@ -298,31 +407,66 @@ fun NewsFeedScreen(
                                     }
                                 }
 
-                                // Quiet "המשך קריאה" + weekly read count line
-                                if ((readingProgress.lastArticleId.isNotBlank() &&
-                                        readingProgress.lastArticleTitle.isNotBlank()) || weeklyCount > 0
-                                ) {
-                                    if (selectedCategory == NewsCategory.ALL) {
-                                        item(key = "continue_reading") {
-                                            ContinueReadingStrip(
-                                                title = readingProgress.lastArticleTitle,
-                                                weeklyCount = weeklyCount,
-                                                onClick = {
-                                                    if (readingProgress.lastArticleId.isNotBlank()) {
-                                                        onResumeArticle(readingProgress.lastArticleId)
-                                                    }
-                                                },
+                                if (searchQuery.isNotBlank()) {
+                                    item(key = "search_summary") {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically,
+                                        ) {
+                                            Text(
+                                                text = "נמצאו ${filteredArticles.size} כתבות עבור ״${searchQuery.trim()}״",
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
                                             )
+                                            TextButton(
+                                                onClick = { onSearchQueryChange("") },
+                                                modifier = Modifier.testTag("search_reset_button"),
+                                            ) {
+                                                Text("נקה", style = MaterialTheme.typography.labelLarge)
+                                            }
                                         }
                                     }
                                 }
 
-                                // Hero: Large lead story WITH image + important headlines alongside
+                                if (dailyBriefingArticles.isNotEmpty() &&
+                                    selectedCategory == NewsCategory.ALL &&
+                                    searchQuery.isBlank()
+                                ) {
+                                    item(key = "daily_briefing") {
+                                        DailyBriefingCard(
+                                            articles = dailyBriefingArticles,
+                                            darkMode = darkMode,
+                                            onArticleClick = onArticleClick,
+                                        )
+                                    }
+                                }
+
+                                if (((readingProgress.lastArticleId.isNotBlank() &&
+                                        readingProgress.lastArticleTitle.isNotBlank()) || weeklyCount > 0) &&
+                                    selectedCategory == NewsCategory.ALL &&
+                                    searchQuery.isBlank()
+                                ) {
+                                    item(key = "continue_reading") {
+                                        ContinueReadingStrip(
+                                            title = readingProgress.lastArticleTitle,
+                                            weeklyCount = weeklyCount,
+                                            onClick = {
+                                                if (readingProgress.lastArticleId.isNotBlank()) {
+                                                    onResumeArticle(readingProgress.lastArticleId)
+                                                }
+                                            },
+                                        )
+                                    }
+                                }
+
+                                // Hero: Opaque elevated lead card + independent side headlines card
                                 item(key = "hero_lead_${lead.id}") {
                                     HeroWithHeadlinesSection(
                                         lead = lead,
                                         sideHeadlines = sideHeadlines,
                                         isWide = isWide,
+                                        darkMode = darkMode,
                                         leadSaved = isArticleSaved(lead),
                                         onArticleClick = onArticleClick,
                                         onSaveLead = { onSaveClick(lead) },
@@ -330,30 +474,27 @@ fun NewsFeedScreen(
                                     )
                                 }
 
-                                // Asymmetric grid of varying sizes (NOT identical cards)
+                                // Asymmetric grid of distinct opaque cards
                                 if (asymmetricTrio.isNotEmpty()) {
                                     item(key = "asymmetric_trio") {
-                                        Column {
-                                            HairlineRule()
-                                            Spacer(Modifier.height(18.dp))
-                                            AsymmetricTrioSection(
-                                                articles = asymmetricTrio,
-                                                isWide = isWide,
-                                                onArticleClick = onArticleClick,
-                                                isArticleSaved = isArticleSaved,
-                                                onSaveClick = onSaveClick,
-                                                onLongPress = { pendingHideArticle = it },
-                                            )
-                                        }
+                                        AsymmetricTrioSection(
+                                            articles = asymmetricTrio,
+                                            isWide = isWide,
+                                            darkMode = darkMode,
+                                            onArticleClick = onArticleClick,
+                                            isArticleSaved = isArticleSaved,
+                                            onSaveClick = onSaveClick,
+                                            onLongPress = { pendingHideArticle = it },
+                                        )
                                     }
                                 }
 
-                                // Front-page curated editorial blocks
                                 if (selectedCategory == NewsCategory.ALL) {
                                     if (mostReadArticles.isNotEmpty()) {
                                         item(key = "most_read") {
                                             MostReadBlock(
                                                 articles = mostReadArticles,
+                                                darkMode = darkMode,
                                                 onArticleClick = onArticleClick,
                                             )
                                         }
@@ -364,6 +505,7 @@ fun NewsFeedScreen(
                                             LongReadBlock(
                                                 articles = longReadArticles,
                                                 isWide = isWide,
+                                                darkMode = darkMode,
                                                 onArticleClick = onArticleClick,
                                             )
                                         }
@@ -380,9 +522,9 @@ fun NewsFeedScreen(
                                     }
                                 }
 
-                                // Remaining edition stories: swipe-to-dismiss OR long-press hides from device only
                                 if (remaining.isNotEmpty()) {
                                     item(key = "more_heading") {
+                                        val headingAccent = categoryAccentColor(selectedCategory, darkMode)
                                         SectionHeading(
                                             title = if (selectedCategory == NewsCategory.ALL) {
                                                 "עוד מהגיליון"
@@ -390,12 +532,15 @@ fun NewsFeedScreen(
                                                 selectedCategory.labelHebrew
                                             },
                                             subtitle = "החלקה או לחיצה ארוכה להסרה מהמכשיר",
+                                            accentColor = headingAccent,
+                                            modifier = Modifier.padding(top = 4.dp),
                                         )
                                     }
 
                                     items(remaining, key = { it.id }) { article ->
                                         SwipeableArticleRow(
                                             article = article,
+                                            darkMode = darkMode,
                                             saved = isArticleSaved(article),
                                             onClick = { onArticleClick(article) },
                                             onSave = { onSaveClick(article) },
@@ -407,60 +552,84 @@ fun NewsFeedScreen(
 
                                 // Pagination footer (startAfter 20 at a time)
                                 item(key = "pagination_footer") {
-                                    Column(
+                                    Surface(
+                                        color = MaterialTheme.colorScheme.surface,
+                                        tonalElevation = 0.dp,
                                         modifier = Modifier
                                             .fillMaxWidth()
-                                            .padding(vertical = 12.dp),
-                                        horizontalAlignment = Alignment.CenterHorizontally,
-                                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                                            .border(1.dp, MaterialTheme.colorScheme.outline, EditorialCorner),
                                     ) {
-                                        HairlineRule()
-                                        Spacer(Modifier.height(4.dp))
-                                        when {
-                                            isLoadingMore -> {
-                                                Row(
-                                                    verticalAlignment = Alignment.CenterVertically,
-                                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                                ) {
-                                                    CircularProgressIndicator(
-                                                        color = MaterialTheme.colorScheme.primary,
-                                                        strokeWidth = 2.dp,
-                                                        modifier = Modifier.size(18.dp),
-                                                    )
+                                        Column(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(vertical = 18.dp, horizontal = 16.dp),
+                                            horizontalAlignment = Alignment.CenterHorizontally,
+                                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                                        ) {
+                                            when {
+                                                isLoadingMore -> {
+                                                    Row(
+                                                        verticalAlignment = Alignment.CenterVertically,
+                                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                                    ) {
+                                                        CircularProgressIndicator(
+                                                            color = MaterialTheme.colorScheme.primary,
+                                                            strokeWidth = 2.dp,
+                                                            modifier = Modifier.size(18.dp),
+                                                        )
+                                                        Text(
+                                                            text = "טוען 20 כתבות נוספות",
+                                                            style = MaterialTheme.typography.bodySmall,
+                                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                        )
+                                                    }
+                                                }
+                                                hasMoreArticles -> {
+                                                    OutlinedButton(
+                                                        onClick = onLoadMore,
+                                                        shape = EditorialCorner,
+                                                        modifier = Modifier
+                                                            .height(48.dp)
+                                                            .testTag("load_more_articles_button"),
+                                                    ) {
+                                                        Text(
+                                                            text = "טען עוד כתבות",
+                                                            style = MaterialTheme.typography.labelLarge,
+                                                        )
+                                                    }
+                                                }
+                                                else -> {
                                                     Text(
-                                                        text = "טוען 20 כתבות נוספות",
+                                                        text = "הצגת ${filteredArticles.size} כתבות  ·  הגעת לסוף הארכיון הזמין",
                                                         style = MaterialTheme.typography.bodySmall,
                                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                                     )
                                                 }
                                             }
-                                            hasMoreArticles -> {
-                                                OutlinedButton(
-                                                    onClick = onLoadMore,
-                                                    shape = EditorialCorner,
-                                                    modifier = Modifier
-                                                        .height(48.dp)
-                                                        .testTag("load_more_articles_button"),
-                                                ) {
-                                                    Text(
-                                                        text = "טען עוד כתבות",
-                                                        style = MaterialTheme.typography.labelLarge,
-                                                    )
-                                                }
-                                            }
-                                            else -> {
-                                                Text(
-                                                    text = "הצגת ${filteredArticles.size} כתבות  ·  הגעת לסוף הארכיון הזמין",
-                                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Normal),
-                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            Text(
+                                                text = "AI Pulse  ·  מטמון מקומי שמור עד 30 יום / 300 כתבות",
+                                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Normal),
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            )
+                                            TextButton(
+                                                onClick = {
+                                                    coroutineScope.launch {
+                                                        listState.animateScrollToItem(0)
+                                                    }
+                                                },
+                                                modifier = Modifier
+                                                    .heightIn(min = 48.dp)
+                                                    .testTag("back_to_top_button"),
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.KeyboardArrowUp,
+                                                    contentDescription = null,
+                                                    modifier = Modifier.size(18.dp),
                                                 )
+                                                Spacer(Modifier.width(4.dp))
+                                                Text("חזרה לראש הגיליון", style = MaterialTheme.typography.labelLarge)
                                             }
                                         }
-                                        Text(
-                                            text = "AI Pulse  ·  מטמון מקומי שמור עד 30 יום / 300 כתבות",
-                                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Normal),
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.75f),
-                                        )
                                     }
                                 }
                             }
@@ -476,7 +645,7 @@ fun NewsFeedScreen(
         AlertDialog(
             onDismissRequest = { pendingHideArticle = null },
             shape = EditorialCorner,
-            containerColor = MaterialTheme.colorScheme.background,
+            containerColor = MaterialTheme.colorScheme.surface,
             title = { Text("הסרת כתבה מהמכשיר") },
             text = {
                 Text(
@@ -507,6 +676,7 @@ fun NewsFeedScreen(
 @Composable
 private fun SwipeableArticleRow(
     article: NewsArticle,
+    darkMode: Boolean,
     saved: Boolean,
     onClick: () -> Unit,
     onSave: () -> Unit,
@@ -524,49 +694,65 @@ private fun SwipeableArticleRow(
         }
     )
 
+    val isActivelySwiping =
+        dismissState.targetValue != SwipeToDismissBoxValue.Settled ||
+            dismissState.currentValue != SwipeToDismissBoxValue.Settled
+
     SwipeToDismissBox(
         state = dismissState,
         backgroundContent = {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(MaterialTheme.colorScheme.primaryContainer)
-                    .padding(horizontal = 20.dp),
-                contentAlignment = Alignment.CenterEnd,
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+            // Render delete text ONLY while actively swiping to prevent ghost text bleeding behind cards
+            if (isActivelySwiping) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(MaterialTheme.colorScheme.primaryContainer, EditorialCorner)
+                        .padding(horizontal = 20.dp),
+                    contentAlignment = Alignment.CenterEnd,
                 ) {
-                    Text(
-                        text = "הסרה מהמכשיר",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.primary,
-                    )
-                    Icon(
-                        imageVector = Icons.Outlined.DeleteOutline,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.size(20.dp),
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            text = "הסרה מהמכשיר",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                        Icon(
+                            imageVector = Icons.Outlined.DeleteOutline,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
                 }
+            } else {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(MaterialTheme.colorScheme.background)
+                )
             }
         },
         content = {
-            Column(
+            Surface(
+                color = MaterialTheme.colorScheme.surface,
+                tonalElevation = 0.dp,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(MaterialTheme.colorScheme.background),
+                    .border(1.dp, MaterialTheme.colorScheme.outline, EditorialCorner),
             ) {
-                EditorialRowStory(
-                    article = article,
-                    saved = saved,
-                    onClick = onClick,
-                    onSave = onSave,
-                    onLongPress = onLongPress,
-                )
-                Spacer(Modifier.height(16.dp))
-                HairlineRule()
+                Box(modifier = Modifier.padding(16.dp)) {
+                    EditorialRowStory(
+                        article = article,
+                        darkMode = darkMode,
+                        saved = saved,
+                        onClick = onClick,
+                        onSave = onSave,
+                        onLongPress = onLongPress,
+                    )
+                }
             }
         },
     )
@@ -578,93 +764,131 @@ private fun HeroWithHeadlinesSection(
     lead: NewsArticle,
     sideHeadlines: List<NewsArticle>,
     isWide: Boolean,
+    darkMode: Boolean,
     leadSaved: Boolean,
     onArticleClick: (NewsArticle) -> Unit,
     onSaveLead: () -> Unit,
     onLongPress: (NewsArticle) -> Unit,
 ) {
-    val leadColumn: @Composable (Modifier) -> Unit = { mod ->
-        Column(
-            modifier = mod
-                .combinedClickable(
-                    onClick = { onArticleClick(lead) },
-                    onLongClick = { onLongPress(lead) },
-                )
-                .testTag("lead_article_card"),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            if (lead.hasValidImageUrl) {
-                ArticleImage(
-                    imageUrl = lead.imageUrl,
-                    contentDescription = lead.title,
-                    credit = lead.imageCredit,
-                    aspectRatio = 16f / 9f,
-                )
-            }
-            KickerLabel(text = "כותרת ראשית  ·  ${lead.categoryEnum.labelHebrew}")
-            Text(
-                text = lead.title,
-                style = MaterialTheme.typography.displaySmall,
-                color = MaterialTheme.colorScheme.onBackground,
-            )
-            if (lead.summary.isNotBlank()) {
-                Text(
-                    text = lead.summary,
-                    style = EditorialDeckStyle,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 3,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-            ArticleBylineRow(article = lead, saved = leadSaved, onSave = onSaveLead)
-        }
-    }
+    val leadAccent = categoryAccentColor(lead.categoryEnum, darkMode)
 
-    val sideList: @Composable (Modifier) -> Unit = { mod ->
-        Column(
-            modifier = mod,
-            verticalArrangement = Arrangement.spacedBy(14.dp),
+    val leadCard: @Composable (Modifier) -> Unit = { mod ->
+        Surface(
+            color = MaterialTheme.colorScheme.surface,
+            tonalElevation = 0.dp,
+            modifier = mod.border(1.dp, MaterialTheme.colorScheme.outline, EditorialCorner),
         ) {
-            SectionHeading(title = "כותרות חשובות")
-            sideHeadlines.forEachIndexed { idx, article ->
-                if (idx > 0) HairlineRule()
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .combinedClickable(
-                            onClick = { onArticleClick(article) },
-                            onLongClick = { onLongPress(article) },
-                        )
-                        .testTag("side_headline_$idx"),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    verticalAlignment = Alignment.Top,
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .combinedClickable(
+                        onClick = { onArticleClick(lead) },
+                        onLongClick = { onLongPress(lead) },
+                    )
+                    .testTag("lead_article_card"),
+            ) {
+                HorizontalDivider(thickness = 3.dp, color = leadAccent)
+                Column(
+                    modifier = Modifier.padding(18.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-                    Column(
-                        modifier = Modifier.weight(1f),
-                        verticalArrangement = Arrangement.spacedBy(3.dp),
-                    ) {
-                        KickerLabel(text = article.categoryEnum.labelHebrew)
+                    ArticleImage(
+                        imageUrl = lead.imageUrl,
+                        contentDescription = lead.title,
+                        credit = lead.imageCredit,
+                        category = lead.categoryEnum,
+                        summary = lead.summary,
+                        aspectRatio = 16f / 9f,
+                    )
+                    KickerLabel(
+                        text = "כותרת ראשית  ·  ${lead.categoryEnum.labelHebrew}",
+                        accentColor = leadAccent,
+                    )
+                    Text(
+                        text = lead.title,
+                        style = MaterialTheme.typography.headlineLarge,
+                        color = MaterialTheme.colorScheme.onBackground,
+                    )
+                    if (lead.summary.isNotBlank()) {
                         Text(
-                            text = article.title,
-                            style = MaterialTheme.typography.titleMedium,
-                            color = MaterialTheme.colorScheme.onBackground,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        Text(
-                            text = "${article.sourceName}  ·  ${article.publishedTimeLabel.ifBlank { article.publishedDateLabel }}",
-                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Normal),
+                            text = lead.summary,
+                            style = EditorialDeckStyle,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
+                            maxLines = 3,
                             overflow = TextOverflow.Ellipsis,
                         )
                     }
-                    if (article.hasValidImageUrl) {
+                    HairlineRule()
+                    ArticleBylineRow(article = lead, saved = leadSaved, onSave = onSaveLead)
+                }
+            }
+        }
+    }
+
+    val sideCard: @Composable (Modifier) -> Unit = { mod ->
+        Surface(
+            color = MaterialTheme.colorScheme.surface,
+            tonalElevation = 0.dp,
+            modifier = mod.border(1.dp, MaterialTheme.colorScheme.outline, EditorialCorner),
+        ) {
+            Column(
+                modifier = Modifier.padding(18.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp),
+            ) {
+                SectionHeading(
+                    title = "כותרות חשובות",
+                    accentColor = categoryAccentColor(NewsCategory.MODELS, darkMode),
+                )
+                sideHeadlines.forEachIndexed { idx, article ->
+                    val accent = categoryAccentColor(article.categoryEnum, darkMode)
+                    if (idx > 0) HairlineRule()
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .combinedClickable(
+                                onClick = { onArticleClick(article) },
+                                onLongClick = { onLongPress(article) },
+                            )
+                            .padding(vertical = 2.dp)
+                            .testTag("side_headline_$idx"),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalAlignment = Alignment.Top,
+                    ) {
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(5.dp),
+                        ) {
+                            KickerLabel(text = article.categoryEnum.labelHebrew, accentColor = accent)
+                            Text(
+                                text = article.title,
+                                style = MaterialTheme.typography.titleMedium,
+                                color = MaterialTheme.colorScheme.onBackground,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text = buildString {
+                                    if (article.sourceName.isNotBlank()) append(article.sourceName)
+                                    val time = article.publishedTimeLabel.ifBlank { article.publishedDateLabel }
+                                    if (time.isNotBlank()) {
+                                        if (isNotEmpty()) append("  ·  ")
+                                        append(time)
+                                    }
+                                },
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Normal),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
                         ArticleImage(
                             imageUrl = article.imageUrl,
                             contentDescription = article.title,
+                            category = article.categoryEnum,
+                            summary = article.summary,
                             aspectRatio = 4f / 3f,
-                            modifier = Modifier.width(82.dp),
+                            showCredit = false,
+                            modifier = Modifier.width(92.dp),
                         )
                     }
                 }
@@ -675,22 +899,17 @@ private fun HeroWithHeadlinesSection(
     if (isWide && sideHeadlines.isNotEmpty()) {
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(22.dp),
+            horizontalArrangement = Arrangement.spacedBy(18.dp),
             verticalAlignment = Alignment.Top,
         ) {
-            leadColumn(Modifier.weight(1.45f))
-            VerticalDivider(
-                thickness = 1.dp,
-                color = MaterialTheme.colorScheme.outline,
-                modifier = Modifier.height(420.dp),
-            )
-            sideList(Modifier.weight(1f))
+            leadCard(Modifier.weight(1.38f))
+            sideCard(Modifier.weight(1f))
         }
     } else {
-        Column(verticalArrangement = Arrangement.spacedBy(20.dp)) {
-            leadColumn(Modifier.fillMaxWidth())
+        Column(verticalArrangement = Arrangement.spacedBy(18.dp)) {
+            leadCard(Modifier.fillMaxWidth())
             if (sideHeadlines.isNotEmpty()) {
-                sideList(Modifier.fillMaxWidth())
+                sideCard(Modifier.fillMaxWidth())
             }
         }
     }
@@ -699,23 +918,26 @@ private fun HeroWithHeadlinesSection(
 @Composable
 private fun CategoryTabStrip(
     selectedCategory: NewsCategory,
+    darkMode: Boolean,
     onSelectCategory: (NewsCategory) -> Unit,
 ) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
+            .background(MaterialTheme.colorScheme.surface)
             .horizontalScroll(rememberScrollState())
             .padding(horizontal = 16.dp),
-        horizontalArrangement = Arrangement.spacedBy(20.dp),
+        horizontalArrangement = Arrangement.spacedBy(18.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         NewsCategory.entries.forEach { category ->
             val selected = category == selectedCategory
+            val accent = categoryAccentColor(category, darkMode)
             Column(
                 modifier = Modifier
                     .heightIn(min = 48.dp)
                     .clickable { onSelectCategory(category) }
-                    .padding(top = 12.dp, bottom = 10.dp)
+                    .padding(top = 10.dp, bottom = 8.dp)
                     .testTag("category_tab_${category.id}"),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.Center,
@@ -723,23 +945,19 @@ private fun CategoryTabStrip(
                 Text(
                     text = category.labelHebrew,
                     style = MaterialTheme.typography.labelLarge.copy(
-                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
                     ),
-                    color = if (selected) {
-                        MaterialTheme.colorScheme.onBackground
-                    } else {
-                        MaterialTheme.colorScheme.onSurfaceVariant
-                    },
+                    color = if (selected) accent else MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,
                 )
                 Spacer(Modifier.height(6.dp))
                 Box(
                     modifier = Modifier
-                        .width(24.dp)
-                        .height(2.dp)
+                        .width(28.dp)
+                        .height(3.dp)
                         .background(
-                            if (selected) MaterialTheme.colorScheme.primary
-                            else MaterialTheme.colorScheme.background
+                            if (selected) accent
+                            else MaterialTheme.colorScheme.surface
                         )
                 )
             }
@@ -754,49 +972,55 @@ private fun InterestOnboardingStrip(
     onToggle: (String) -> Unit,
     onDone: () -> Unit,
 ) {
-    Column(
+    Surface(
+        color = MaterialTheme.colorScheme.surface,
+        tonalElevation = 0.dp,
         modifier = Modifier
             .fillMaxWidth()
-            .background(MaterialTheme.colorScheme.surfaceVariant, EditorialCorner)
-            .border(1.dp, MaterialTheme.colorScheme.outline, EditorialCorner)
-            .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+            .border(1.dp, MaterialTheme.colorScheme.outline, EditorialCorner),
     ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
+        Column(
+            modifier = Modifier.padding(18.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            KickerLabel(text = "התאמה אישית של הגיליון")
-            TextButton(onClick = onDone, modifier = Modifier.testTag("interests_done_button")) {
-                Text("סיום", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                KickerLabel(text = "התאמה אישית של הגיליון")
+                TextButton(onClick = onDone, modifier = Modifier.testTag("interests_done_button")) {
+                    Text("סיום", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+                }
             }
-        }
-        FlowRow(
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            ReaderInterest.entries.forEach { interest ->
-                val isSelected = interest.id in selected
-                Box(
-                    modifier = Modifier
-                        .border(
-                            1.dp,
-                            if (isSelected) MaterialTheme.colorScheme.onBackground else MaterialTheme.colorScheme.outline,
-                            EditorialCorner,
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                ReaderInterest.entries.forEach { interest ->
+                    val isSelected = interest.id in selected
+                    Box(
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .border(
+                                1.dp,
+                                if (isSelected) MaterialTheme.colorScheme.onBackground else MaterialTheme.colorScheme.outline,
+                                EditorialCorner,
+                            )
+                            .background(
+                                if (isSelected) MaterialTheme.colorScheme.onBackground else MaterialTheme.colorScheme.surfaceVariant,
+                                EditorialCorner,
+                            )
+                            .clickable { onToggle(interest.id) }
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = interest.labelHebrew,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = if (isSelected) MaterialTheme.colorScheme.background else MaterialTheme.colorScheme.onSurface,
                         )
-                        .background(
-                            if (isSelected) MaterialTheme.colorScheme.onBackground else MaterialTheme.colorScheme.background,
-                            EditorialCorner,
-                        )
-                        .clickable { onToggle(interest.id) }
-                        .padding(horizontal = 12.dp, vertical = 10.dp),
-                ) {
-                    Text(
-                        text = interest.labelHebrew,
-                        style = MaterialTheme.typography.labelMedium,
-                        color = if (isSelected) MaterialTheme.colorScheme.background else MaterialTheme.colorScheme.onSurface,
-                    )
+                    }
                 }
             }
         }
@@ -809,17 +1033,20 @@ private fun ContinueReadingStrip(
     weeklyCount: Int,
     onClick: () -> Unit,
 ) {
-    Column(
+    Surface(
+        color = MaterialTheme.colorScheme.surface,
+        tonalElevation = 0.dp,
         modifier = Modifier
             .fillMaxWidth()
+            .border(1.dp, MaterialTheme.colorScheme.outline, EditorialCorner)
             .clickable(enabled = title.isNotBlank(), onClick = onClick)
             .testTag("continue_reading_strip"),
     ) {
-        HairlineRule()
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(vertical = 10.dp),
+                .heightIn(min = 48.dp)
+                .padding(horizontal = 16.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
@@ -850,7 +1077,6 @@ private fun ContinueReadingStrip(
                 )
             }
         }
-        HairlineRule()
     }
 }
 
@@ -859,6 +1085,7 @@ private fun ContinueReadingStrip(
 private fun AsymmetricTrioSection(
     articles: List<NewsArticle>,
     isWide: Boolean,
+    darkMode: Boolean,
     onArticleClick: (NewsArticle) -> Unit,
     isArticleSaved: (NewsArticle) -> Boolean,
     onSaveClick: (NewsArticle) -> Unit,
@@ -866,116 +1093,145 @@ private fun AsymmetricTrioSection(
 ) {
     val first = articles.getOrNull(0) ?: return
     val rest = articles.drop(1)
+    val firstAccent = categoryAccentColor(first.categoryEnum, darkMode)
 
     if (isWide && rest.isNotEmpty()) {
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(20.dp),
+            horizontalArrangement = Arrangement.spacedBy(18.dp),
             verticalAlignment = Alignment.Top,
         ) {
-            Column(
+            Surface(
+                color = MaterialTheme.colorScheme.surface,
+                tonalElevation = 0.dp,
                 modifier = Modifier
-                    .weight(1.25f)
-                    .combinedClickable(
-                        onClick = { onArticleClick(first) },
-                        onLongClick = { onLongPress(first) },
-                    )
-                    .testTag("article_card_${first.id}"),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
+                    .weight(1.22f)
+                    .border(1.dp, MaterialTheme.colorScheme.outline, EditorialCorner),
             ) {
-                if (first.hasValidImageUrl) {
+                Column(
+                    modifier = Modifier
+                        .combinedClickable(
+                            onClick = { onArticleClick(first) },
+                            onLongClick = { onLongPress(first) },
+                        )
+                        .padding(16.dp)
+                        .testTag("article_card_${first.id}"),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
                     ArticleImage(
                         imageUrl = first.imageUrl,
                         contentDescription = first.title,
                         credit = first.imageCredit,
+                        category = first.categoryEnum,
+                        summary = first.summary,
                         aspectRatio = 4f / 3f,
                     )
-                }
-                KickerLabel(text = first.categoryEnum.labelHebrew)
-                Text(
-                    text = first.title,
-                    style = MaterialTheme.typography.headlineMedium,
-                    color = MaterialTheme.colorScheme.onBackground,
-                )
-                if (first.summary.isNotBlank()) {
+                    KickerLabel(text = first.categoryEnum.labelHebrew, accentColor = firstAccent)
                     Text(
-                        text = first.summary,
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 3,
-                        overflow = TextOverflow.Ellipsis,
+                        text = first.title,
+                        style = MaterialTheme.typography.headlineMedium,
+                        color = MaterialTheme.colorScheme.onBackground,
+                    )
+                    if (first.summary.isNotBlank()) {
+                        Text(
+                            text = first.summary,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 3,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    ArticleBylineRow(
+                        article = first,
+                        saved = isArticleSaved(first),
+                        onSave = { onSaveClick(first) },
                     )
                 }
-                ArticleBylineRow(
-                    article = first,
-                    saved = isArticleSaved(first),
-                    onSave = { onSaveClick(first) },
-                )
             }
-
-            VerticalDivider(
-                thickness = 1.dp,
-                color = MaterialTheme.colorScheme.outline,
-                modifier = Modifier.height(290.dp),
-            )
 
             Column(
                 modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(16.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp),
             ) {
-                rest.forEachIndexed { idx, article ->
-                    if (idx > 0) HairlineRule()
-                    EditorialRowStory(
-                        article = article,
-                        saved = isArticleSaved(article),
-                        onClick = { onArticleClick(article) },
-                        onSave = { onSaveClick(article) },
-                        onLongPress = { onLongPress(article) },
-                    )
+                rest.forEach { article ->
+                    Surface(
+                        color = MaterialTheme.colorScheme.surface,
+                        tonalElevation = 0.dp,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .border(1.dp, MaterialTheme.colorScheme.outline, EditorialCorner),
+                    ) {
+                        Box(modifier = Modifier.padding(16.dp)) {
+                            EditorialRowStory(
+                                article = article,
+                                darkMode = darkMode,
+                                saved = isArticleSaved(article),
+                                onClick = { onArticleClick(article) },
+                                onSave = { onSaveClick(article) },
+                                onLongPress = { onLongPress(article) },
+                            )
+                        }
+                    }
                 }
             }
         }
     } else {
-        Column(verticalArrangement = Arrangement.spacedBy(18.dp)) {
+        Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
             articles.forEachIndexed { idx, article ->
-                if (idx > 0) HairlineRule()
-                if (idx == 0 && article.hasValidImageUrl) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .combinedClickable(
-                                onClick = { onArticleClick(article) },
-                                onLongClick = { onLongPress(article) },
+                Surface(
+                    color = MaterialTheme.colorScheme.surface,
+                    tonalElevation = 0.dp,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .border(1.dp, MaterialTheme.colorScheme.outline, EditorialCorner),
+                ) {
+                    if (idx == 0) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .combinedClickable(
+                                    onClick = { onArticleClick(article) },
+                                    onLongClick = { onLongPress(article) },
+                                )
+                                .padding(16.dp)
+                                .testTag("article_card_${article.id}"),
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            ArticleImage(
+                                imageUrl = article.imageUrl,
+                                contentDescription = article.title,
+                                credit = article.imageCredit,
+                                category = article.categoryEnum,
+                                summary = article.summary,
+                                aspectRatio = 16f / 10f,
                             )
-                            .testTag("article_card_${article.id}"),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        ArticleImage(
-                            imageUrl = article.imageUrl,
-                            contentDescription = article.title,
-                            credit = article.imageCredit,
-                            aspectRatio = 16f / 10f,
-                        )
-                        KickerLabel(text = article.categoryEnum.labelHebrew)
-                        Text(
-                            text = article.title,
-                            style = MaterialTheme.typography.headlineSmall,
-                            color = MaterialTheme.colorScheme.onBackground,
-                        )
-                        ArticleBylineRow(
-                            article = article,
-                            saved = isArticleSaved(article),
-                            onSave = { onSaveClick(article) },
-                        )
+                            KickerLabel(
+                                text = article.categoryEnum.labelHebrew,
+                                accentColor = categoryAccentColor(article.categoryEnum, darkMode),
+                            )
+                            Text(
+                                text = article.title,
+                                style = MaterialTheme.typography.headlineSmall,
+                                color = MaterialTheme.colorScheme.onBackground,
+                            )
+                            ArticleBylineRow(
+                                article = article,
+                                saved = isArticleSaved(article),
+                                onSave = { onSaveClick(article) },
+                            )
+                        }
+                    } else {
+                        Box(modifier = Modifier.padding(16.dp)) {
+                            EditorialRowStory(
+                                article = article,
+                                darkMode = darkMode,
+                                saved = isArticleSaved(article),
+                                onClick = { onArticleClick(article) },
+                                onSave = { onSaveClick(article) },
+                                onLongPress = { onLongPress(article) },
+                            )
+                        }
                     }
-                } else {
-                    EditorialRowStory(
-                        article = article,
-                        saved = isArticleSaved(article),
-                        onClick = { onArticleClick(article) },
-                        onSave = { onSaveClick(article) },
-                        onLongPress = { onLongPress(article) },
-                    )
                 }
             }
         }
@@ -986,11 +1242,13 @@ private fun AsymmetricTrioSection(
 @Composable
 private fun EditorialRowStory(
     article: NewsArticle,
+    darkMode: Boolean,
     saved: Boolean,
     onClick: () -> Unit,
     onSave: () -> Unit,
     onLongPress: () -> Unit,
 ) {
+    val accent = categoryAccentColor(article.categoryEnum, darkMode)
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -1004,9 +1262,9 @@ private fun EditorialRowStory(
     ) {
         Column(
             modifier = Modifier.weight(1f),
-            verticalArrangement = Arrangement.spacedBy(5.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            KickerLabel(text = article.categoryEnum.labelHebrew)
+            KickerLabel(text = article.categoryEnum.labelHebrew, accentColor = accent)
             Text(
                 text = article.title,
                 style = MaterialTheme.typography.titleMedium,
@@ -1026,57 +1284,75 @@ private fun EditorialRowStory(
             ArticleBylineRow(article = article, saved = saved, onSave = onSave)
         }
 
-        if (article.hasValidImageUrl) {
-            ArticleImage(
-                imageUrl = article.imageUrl,
-                contentDescription = article.title,
-                aspectRatio = 4f / 3f,
-                modifier = Modifier.width(108.dp),
-            )
-        }
+        ArticleImage(
+            imageUrl = article.imageUrl,
+            contentDescription = article.title,
+            category = article.categoryEnum,
+            summary = article.summary,
+            aspectRatio = 4f / 3f,
+            showCredit = false,
+            modifier = Modifier.width(106.dp),
+        )
     }
 }
 
 @Composable
 private fun MostReadBlock(
     articles: List<NewsArticle>,
+    darkMode: Boolean,
     onArticleClick: (NewsArticle) -> Unit,
 ) {
-    Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
-        SectionHeading(title = "הנקראים ביותר", subtitle = "דירוג עורכים")
-        articles.forEachIndexed { index, article ->
-            if (index > 0) HairlineRule()
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clickable { onArticleClick(article) }
-                    .padding(vertical = 4.dp)
-                    .testTag("most_read_$index"),
-                verticalAlignment = Alignment.Top,
-                horizontalArrangement = Arrangement.spacedBy(14.dp),
-            ) {
-                Text(
-                    text = String.format("%02d", index + 1),
-                    style = EditorialRankStyle,
-                    color = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.width(34.dp),
-                )
-                Column(
-                    modifier = Modifier.weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(3.dp),
+    Surface(
+        color = MaterialTheme.colorScheme.surface,
+        tonalElevation = 0.dp,
+        modifier = Modifier
+            .fillMaxWidth()
+            .border(1.dp, MaterialTheme.colorScheme.outline, EditorialCorner),
+    ) {
+        Column(
+            modifier = Modifier.padding(18.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            SectionHeading(
+                title = "הנקראים ביותר",
+                subtitle = "דירוג עורכים",
+                accentColor = categoryAccentColor(NewsCategory.AI, darkMode),
+            )
+            articles.forEachIndexed { index, article ->
+                val accent = categoryAccentColor(article.categoryEnum, darkMode)
+                if (index > 0) HairlineRule()
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { onArticleClick(article) }
+                        .padding(vertical = 4.dp)
+                        .testTag("most_read_$index"),
+                    verticalAlignment = Alignment.Top,
+                    horizontalArrangement = Arrangement.spacedBy(14.dp),
                 ) {
                     Text(
-                        text = article.title,
-                        style = MaterialTheme.typography.titleMedium,
-                        color = MaterialTheme.colorScheme.onBackground,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
+                        text = String.format("%02d", index + 1),
+                        style = EditorialRankStyle,
+                        color = accent,
+                        modifier = Modifier.width(38.dp),
                     )
-                    Text(
-                        text = "${article.sourceName}  ·  ${article.readTimeMinutes} דקות קריאה",
-                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Normal),
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Text(
+                            text = article.title,
+                            style = MaterialTheme.typography.titleMedium,
+                            color = MaterialTheme.colorScheme.onBackground,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            text = "${article.sourceName}  ·  ${article.readTimeMinutes} דקות קריאה",
+                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Normal),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
                 }
             }
         }
@@ -1087,45 +1363,65 @@ private fun MostReadBlock(
 private fun LongReadBlock(
     articles: List<NewsArticle>,
     isWide: Boolean,
+    darkMode: Boolean,
     onArticleClick: (NewsArticle) -> Unit,
 ) {
-    Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
-        SectionHeading(title = "המבט הארוך", subtitle = "קריאת עומק")
-        val chunkSize = if (isWide) 2 else 1
-        articles.chunked(chunkSize).forEachIndexed { rowIdx, row ->
-            if (rowIdx > 0) HairlineRule()
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(20.dp),
-            ) {
-                row.forEach { article ->
-                    Column(
-                        modifier = Modifier
-                            .weight(1f)
-                            .clickable { onArticleClick(article) }
-                            .padding(vertical = 4.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        KickerLabel(text = "${article.categoryEnum.labelHebrew}  ·  ${article.readTimeMinutes} דקות")
-                        Text(
-                            text = article.title,
-                            style = MaterialTheme.typography.titleLarge,
-                            color = MaterialTheme.colorScheme.onBackground,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        if (article.summary.isNotBlank()) {
+    Surface(
+        color = categoryTintSurface(NewsCategory.MODELS, darkMode),
+        tonalElevation = 0.dp,
+        modifier = Modifier
+            .fillMaxWidth()
+            .border(1.dp, MaterialTheme.colorScheme.outline, EditorialCorner),
+    ) {
+        Column(
+            modifier = Modifier.padding(18.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            SectionHeading(
+                title = "המבט הארוך",
+                subtitle = "קריאת עומק",
+                accentColor = categoryAccentColor(NewsCategory.MODELS, darkMode),
+            )
+            val chunkSize = if (isWide) 2 else 1
+            articles.chunked(chunkSize).forEachIndexed { rowIdx, row ->
+                if (rowIdx > 0) HairlineRule()
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(18.dp),
+                ) {
+                    row.forEach { article ->
+                        val accent = categoryAccentColor(article.categoryEnum, darkMode)
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clickable { onArticleClick(article) }
+                                .padding(vertical = 4.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            KickerLabel(
+                                text = "${article.categoryEnum.labelHebrew}  ·  ${article.readTimeMinutes} דקות",
+                                accentColor = accent,
+                            )
                             Text(
-                                text = article.summary,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                text = article.title,
+                                style = MaterialTheme.typography.titleLarge,
+                                color = MaterialTheme.colorScheme.onBackground,
                                 maxLines = 2,
                                 overflow = TextOverflow.Ellipsis,
                             )
+                            if (article.summary.isNotBlank()) {
+                                Text(
+                                    text = article.summary,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
                         }
                     }
+                    if (row.size < chunkSize) Spacer(Modifier.weight(1f))
                 }
-                if (row.size < chunkSize) Spacer(Modifier.weight(1f))
             }
         }
     }
@@ -1138,39 +1434,44 @@ private fun GlossaryBlock(
     onToggleExpand: () -> Unit,
 ) {
     val shown = if (expanded) terms else terms.take(4)
-    Column(
+    Surface(
+        color = MaterialTheme.colorScheme.surface,
+        tonalElevation = 0.dp,
         modifier = Modifier
             .fillMaxWidth()
-            .border(1.dp, MaterialTheme.colorScheme.outline, EditorialCorner)
-            .padding(20.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+            .border(1.dp, MaterialTheme.colorScheme.outline, EditorialCorner),
     ) {
-        SectionHeading(title = "מילון המונחים", subtitle = "${terms.size} מונחים שנאספו")
-        shown.forEachIndexed { idx, entry ->
-            if (idx > 0) HairlineRule()
-            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(
-                    text = entry.term,
-                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
-                    color = MaterialTheme.colorScheme.primary,
-                )
-                Text(
-                    text = entry.simple,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurface,
-                )
+        Column(
+            modifier = Modifier.padding(18.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            SectionHeading(title = "מילון המונחים", subtitle = "${terms.size} מונחים שנאספו")
+            shown.forEachIndexed { idx, entry ->
+                if (idx > 0) HairlineRule()
+                Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    Text(
+                        text = entry.term,
+                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                    Text(
+                        text = entry.simple,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                }
             }
-        }
-        if (terms.size > 4) {
-            TextButton(
-                onClick = onToggleExpand,
-                modifier = Modifier.testTag("glossary_toggle_button"),
-            ) {
-                Text(
-                    text = if (expanded) "הצג פחות" else "הצג את כל ${terms.size} המונחים",
-                    style = MaterialTheme.typography.labelLarge,
-                    color = MaterialTheme.colorScheme.onBackground,
-                )
+            if (terms.size > 4) {
+                TextButton(
+                    onClick = onToggleExpand,
+                    modifier = Modifier.testTag("glossary_toggle_button"),
+                ) {
+                    Text(
+                        text = if (expanded) "הצג פחות" else "הצג את כל ${terms.size} המונחים",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.onBackground,
+                    )
+                }
             }
         }
     }
@@ -1210,7 +1511,7 @@ private fun ArticleBylineRow(
                 imageVector = if (saved) Icons.Rounded.Bookmark else Icons.Rounded.BookmarkBorder,
                 contentDescription = if (saved) "נשמר" else "שמור",
                 tint = if (saved) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.size(18.dp),
+                modifier = Modifier.size(20.dp),
             )
         }
     }
@@ -1219,7 +1520,9 @@ private fun ArticleBylineRow(
 @Composable
 private fun EmptyEditionState(
     hasAnyArticles: Boolean,
+    isSearching: Boolean,
     selectedCategory: NewsCategory,
+    darkMode: Boolean,
     onRefresh: () -> Unit,
     onResetCategory: () -> Unit,
 ) {
@@ -1229,46 +1532,134 @@ private fun EmptyEditionState(
             .padding(24.dp),
         contentAlignment = Alignment.Center,
     ) {
-        Column(
+        Surface(
+            color = MaterialTheme.colorScheme.surface,
+            tonalElevation = 0.dp,
             modifier = Modifier
                 .fillMaxWidth()
                 .widthIn(max = 520.dp)
-                .border(1.dp, MaterialTheme.colorScheme.outline, EditorialCorner)
-                .padding(28.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(14.dp),
+                .border(1.dp, MaterialTheme.colorScheme.outline, EditorialCorner),
         ) {
-            KickerLabel(text = if (hasAnyArticles) selectedCategory.labelHebrew else "מהדורת היום")
-            Text(
-                text = if (hasAnyArticles) {
-                    "אין כרגע כתבות במדור זה"
-                } else {
-                    "אין כתבות במטמון המכשיר"
-                },
-                style = MaterialTheme.typography.headlineSmall,
-                color = MaterialTheme.colorScheme.onBackground,
-                textAlign = TextAlign.Center,
-            )
-            Text(
-                text = if (hasAnyArticles) {
-                    "ניתן לחזור למדור הכול כדי לקרוא את יתר הידיעות העדכניות."
-                } else {
-                    "לחצו על רענון או משכו למטה כדי לטעון את 20 הכתבות העדכניות מהשרת."
-                },
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                textAlign = TextAlign.Center,
-            )
-            Button(
-                onClick = if (hasAnyArticles) onResetCategory else onRefresh,
-                shape = EditorialCorner,
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = MaterialTheme.colorScheme.onBackground,
-                    contentColor = MaterialTheme.colorScheme.background,
-                ),
-                modifier = Modifier.height(48.dp),
+            Column(
+                modifier = Modifier.padding(28.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(14.dp),
             ) {
-                Text(if (hasAnyArticles) "לכל המדורים" else "רענון")
+                KickerLabel(
+                    text = if (isSearching) "חיפוש בגיליון" else if (hasAnyArticles) selectedCategory.labelHebrew else "מהדורת היום",
+                    accentColor = categoryAccentColor(selectedCategory, darkMode),
+                )
+                Text(
+                    text = when {
+                        isSearching -> "לא נמצאו כתבות תואמות לחיפוש"
+                        hasAnyArticles -> "אין כרגע כתבות במדור זה"
+                        else -> "אין כתבות במטמון המכשיר"
+                    },
+                    style = MaterialTheme.typography.headlineSmall,
+                    color = MaterialTheme.colorScheme.onBackground,
+                    textAlign = TextAlign.Center,
+                )
+                Text(
+                    text = when {
+                        isSearching -> "נסו מילה קצרה יותר או נקו את החיפוש כדי לחזור לגיליון."
+                        hasAnyArticles -> "ניתן לחזור למדור הכול כדי לקרוא את יתר הידיעות העדכניות."
+                        else -> "לחצו על רענון או משכו למטה כדי לטעון את 20 הכתבות העדכניות מהשרת."
+                    },
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    textAlign = TextAlign.Center,
+                )
+                Button(
+                    onClick = if (isSearching || hasAnyArticles) onResetCategory else onRefresh,
+                    shape = EditorialCorner,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.onBackground,
+                        contentColor = MaterialTheme.colorScheme.background,
+                    ),
+                    modifier = Modifier.height(48.dp),
+                ) {
+                    Text(
+                        when {
+                            isSearching -> "נקה חיפוש"
+                            hasAnyArticles -> "לכל המדורים"
+                            else -> "רענון"
+                        }
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DailyBriefingCard(
+    articles: List<NewsArticle>,
+    darkMode: Boolean,
+    onArticleClick: (NewsArticle) -> Unit,
+) {
+    val accent = categoryAccentColor(NewsCategory.AI, darkMode)
+    val bg = categoryTintSurface(NewsCategory.TOOLS, darkMode)
+
+    Surface(
+        color = bg,
+        tonalElevation = 0.dp,
+        modifier = Modifier
+            .fillMaxWidth()
+            .border(1.dp, MaterialTheme.colorScheme.outline, EditorialCorner)
+            .testTag("daily_briefing_card"),
+    ) {
+        Column(
+            modifier = Modifier.padding(18.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            SectionHeading(
+                title = "תקציר היום ב-3 כותרות",
+                subtitle = "הידיעות המרכזיות",
+                accentColor = accent,
+            )
+            articles.forEachIndexed { idx, article ->
+                val itemAccent = categoryAccentColor(article.categoryEnum, darkMode)
+                if (idx > 0) HairlineRule()
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .clickable { onArticleClick(article) }
+                        .padding(vertical = 4.dp)
+                        .testTag("daily_briefing_item_$idx"),
+                    verticalAlignment = Alignment.Top,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Text(
+                        text = "${idx + 1}",
+                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Black),
+                        color = itemAccent,
+                        modifier = Modifier.width(20.dp),
+                    )
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(3.dp),
+                    ) {
+                        Text(
+                            text = article.title,
+                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                            color = MaterialTheme.colorScheme.onBackground,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            text = buildString {
+                                append(article.categoryEnum.labelHebrew)
+                                if (article.sourceName.isNotBlank()) append("  ·  ${article.sourceName}")
+                                if (article.publishedTimeLabel.isNotBlank()) append("  ·  ${article.publishedTimeLabel}")
+                            },
+                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Normal),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
             }
         }
     }

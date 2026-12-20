@@ -161,7 +161,7 @@ fun AccountAvatarMenu(
             expanded = expanded,
             onDismissRequest = { expanded = false },
             modifier = Modifier
-                .background(MaterialTheme.colorScheme.background)
+                .background(MaterialTheme.colorScheme.surface)
                 .border(1.dp, MaterialTheme.colorScheme.outline, EditorialCorner),
         ) {
             // Account header row
@@ -278,7 +278,7 @@ fun AccountAvatarMenu(
         AlertDialog(
             onDismissRequest = { showAccountDialog = false },
             shape = EditorialCorner,
-            containerColor = MaterialTheme.colorScheme.background,
+            containerColor = MaterialTheme.colorScheme.surface,
             title = { Text("החשבון שלי") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -330,7 +330,7 @@ fun AccountAvatarMenu(
         AlertDialog(
             onDismissRequest = { showClearCacheConfirm = false },
             shape = EditorialCorner,
-            containerColor = MaterialTheme.colorScheme.background,
+            containerColor = MaterialTheme.colorScheme.surface,
             title = { Text("ניקוי כתבות מהמכשיר") },
             text = {
                 Text(

@@ -9,6 +9,7 @@ import com.google.firebase.Timestamp
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.FirebaseUser
 import com.google.firebase.auth.auth
+import com.google.firebase.firestore.AggregateSource
 import com.google.firebase.firestore.DocumentSnapshot
 import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
@@ -25,10 +26,18 @@ import kotlinx.coroutines.tasks.await
 
 const val ADMIN_EMAIL = "d0527102665@gmail.com"
 const val ARTICLES_PAGE_SIZE = 20
+const val COMMENTS_PAGE_SIZE = 20
+const val COMMENT_MAX_LENGTH = 1000
 
 data class ArticlesPageResult(
     val articles: List<NewsArticle>,
     val lastPublishedAtMs: Long?,
+    val hasMore: Boolean,
+)
+
+data class CommentsPageResult(
+    val comments: List<ArticleComment>,
+    val lastSnapshot: DocumentSnapshot?,
     val hasMore: Boolean,
 )
 
@@ -208,6 +217,148 @@ class AiPulseRepository(
             throw e
         } catch (e: Exception) {
             handleFirestoreError(e, OperationType.LIST, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun fetchServerHealthForAdmin(): Result<ServerHealth?> {
+        val docPath = "meta/health"
+        return try {
+            val currentEmail = auth.currentUser?.email
+            if (!currentEmail.equals(ADMIN_EMAIL, ignoreCase = true)) {
+                return Result.failure(SecurityException("אין הרשאת מנהל לצפייה במצב השרת."))
+            }
+            val snap = db.collection("meta").document("health").get().await()
+            val health = if (snap.exists()) snap.toObject(ServerHealth::class.java) else null
+            Result.success(health)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.GET, docPath)
+            Result.failure(e)
+        }
+    }
+
+    // ---- Open Article Comments (NO content moderation; technical limits only) ----
+
+    suspend fun fetchCommentsPage(
+        articleId: String,
+        startAfter: DocumentSnapshot? = null,
+        pageSize: Int = COMMENTS_PAGE_SIZE,
+    ): Result<CommentsPageResult> {
+        val path = "articles/$articleId/comments"
+        return try {
+            var query: Query = db.collection("articles")
+                .document(articleId)
+                .collection("comments")
+                .orderBy("createdAt", Query.Direction.DESCENDING)
+                .limit(pageSize.toLong())
+            if (startAfter != null) {
+                query = query.startAfter(startAfter)
+            }
+            val snap = query.get().await()
+            val list = snap.toObjects(
+                ArticleComment::class.java,
+                DocumentSnapshot.ServerTimestampBehavior.ESTIMATE,
+            ).filter { it.text.isNotBlank() }
+            Result.success(
+                CommentsPageResult(
+                    comments = list,
+                    lastSnapshot = snap.documents.lastOrNull(),
+                    hasMore = snap.documents.size >= pageSize,
+                )
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.LIST, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun fetchCommentsCount(articleId: String): Int? {
+        return try {
+            val snap = db.collection("articles")
+                .document(articleId)
+                .collection("comments")
+                .count()
+                .get(AggregateSource.SERVER)
+                .await()
+            snap.count.toInt()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    suspend fun postComment(articleId: String, rawText: String): Result<ArticleComment> {
+        var docPath = "articles/$articleId/comments"
+        return try {
+            val user = auth.currentUser
+                ?: throw IllegalStateException("יש להתחבר עם Google כדי להגיב.")
+            val trimmed = rawText.trim()
+            require(trimmed.isNotEmpty()) { "התגובה ריקה." }
+            require(trimmed.length <= COMMENT_MAX_LENGTH) { "אורך התגובה המרבי הוא $COMMENT_MAX_LENGTH תווים." }
+
+            val displayName = user.displayName?.trim().takeUnless { it.isNullOrBlank() }
+                ?: user.email?.substringBefore("@")?.take(40)
+                ?: "קורא"
+            val photoUrl = user.photoUrl?.toString()?.trim().orEmpty().take(1000)
+
+            val docRef = db.collection("articles")
+                .document(articleId)
+                .collection("comments")
+                .document()
+            docPath = docRef.path
+
+            val payload = mutableMapOf<String, Any>(
+                "articleId" to articleId,
+                "authorUid" to user.uid,
+                "authorName" to displayName.take(120),
+                "text" to trimmed,
+                "createdAt" to FieldValue.serverTimestamp(),
+            )
+            if (photoUrl.isNotEmpty()) {
+                payload["authorPhotoUrl"] = photoUrl
+            }
+            docRef.set(payload).await()
+
+            Result.success(
+                ArticleComment(
+                    id = docRef.id,
+                    articleId = articleId,
+                    authorUid = user.uid,
+                    authorName = displayName.take(120),
+                    authorPhotoUrl = photoUrl,
+                    text = trimmed,
+                    createdAt = Timestamp.now(),
+                )
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.CREATE, docPath)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun deleteComment(articleId: String, commentId: String): Result<Unit> {
+        val docPath = "articles/$articleId/comments/$commentId"
+        return try {
+            requireUserId()
+            require(commentId.isNotBlank()) { "מזהה תגובה חסר." }
+            db.collection("articles")
+                .document(articleId)
+                .collection("comments")
+                .document(commentId)
+                .delete()
+                .await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.DELETE, docPath)
             Result.failure(e)
         }
     }

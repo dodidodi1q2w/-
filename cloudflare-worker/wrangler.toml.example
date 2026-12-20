@@ -1,0 +1,17 @@
+name = "ai-pulse-watchdog"
+main = "watchdog-worker.js"
+compatibility_date = "2026-01-01"
+
+[triggers]
+# Runs free every 15 minutes (only dispatches GitHub Actions if news.yml hasn't run in 20+ minutes)
+crons = ["*/15 * * * *"]
+
+[vars]
+GITHUB_BRANCH = "main"
+STALE_THRESHOLD_MINUTES = "20"
+
+# DO NOT put tokens here! Run:
+#   npx wrangler secret put GITHUB_OWNER
+#   npx wrangler secret put GITHUB_REPO
+#   npx wrangler secret put GITHUB_TOKEN
+#   npx wrangler secret put MANUAL_SECRET   # optional

@@ -17,12 +17,14 @@ data class CachedFeedSnapshot(
     val hiddenIds: Set<String>,
     val lastSyncedAtMs: Long,
     val prunedCount: Int = 0,
+    val recoveredFromCorrupt: Boolean = false,
 )
 
 /**
  * Device-local JSON cache for AI Pulse articles.
  * - Never deletes or modifies Firestore documents.
  * - Auto-prunes cached entries older than 30 days or above 300 total articles.
+ * - Auto-recovers by deleting a corrupted cache file so future launches stay clean.
  * - Tracks per-device hidden article IDs (manual swipe/long-press removal with undo).
  */
 class LocalArticleCache(context: Context) {
@@ -30,7 +32,7 @@ class LocalArticleCache(context: Context) {
 
     suspend fun load(): CachedFeedSnapshot = withContext(Dispatchers.IO) {
         if (!cacheFile.exists()) {
-            return@withContext CachedFeedSnapshot(emptyList(), emptySet(), 0L, 0)
+            return@withContext CachedFeedSnapshot(emptyList(), emptySet(), 0L, 0, false)
         }
         try {
             val raw = cacheFile.readText(Charsets.UTF_8)
@@ -85,10 +87,15 @@ class LocalArticleCache(context: Context) {
             if (removedCount > 0) {
                 writeInternal(pruned, hiddenSet, lastSynced)
             }
-            CachedFeedSnapshot(pruned, hiddenSet, lastSynced, removedCount)
+            CachedFeedSnapshot(pruned, hiddenSet, lastSynced, removedCount, false)
         } catch (e: Exception) {
-            Log.w("LocalArticleCache", "Failed reading cache, starting clean", e)
-            CachedFeedSnapshot(emptyList(), emptySet(), 0L, 0)
+            Log.w("LocalArticleCache", "Corrupted cache detected, deleting and recovering cleanly", e)
+            try {
+                if (cacheFile.exists()) cacheFile.delete()
+            } catch (delErr: Exception) {
+                Log.w("LocalArticleCache", "Failed deleting corrupted cache file", delErr)
+            }
+            CachedFeedSnapshot(emptyList(), emptySet(), 0L, 0, recoveredFromCorrupt = true)
         }
     }
 

@@ -1,0 +1,63 @@
+name: AI Pulse News Watchdog
+
+on:
+  schedule:
+    # Offset from main */5 cron: checks every 15 minutes at :03, :18, :33, :48
+    - cron: "3,18,33,48 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+  actions: write
+
+concurrency:
+  group: ai-pulse-news-watchdog
+  cancel-in-progress: false
+
+jobs:
+  check-and-recover:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Authenticate to Google Cloud (Workload Identity Federation)
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: projects/443905862511/locations/global/workloadIdentityPools/github-ai-pulse/providers/github
+          service_account: firebase-adminsdk-fbsvc@gen-lang-client-0655823956.iam.gserviceaccount.com
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install server dependencies
+        working-directory: server
+        run: npm install --omit=dev --no-audit --no-fund
+
+      - name: Inspect meta/health staleness
+        id: check
+        working-directory: server
+        env:
+          STALE_THRESHOLD_MINUTES: "20"
+        run: |
+          OUTPUT=$(node check-health-watchdog.mjs)
+          echo "$OUTPUT"
+          if echo "$OUTPUT" | grep -q "SHOULD_TRIGGER=true"; then
+            echo "trigger=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "trigger=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Trigger main news workflow if stale
+        if: steps.check.outputs.trigger == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Main workflow uses concurrency group ai-pulse-news-fetch + atomic Firestore create() so no duplicates or double pushes
+          gh workflow run news.yml --ref "${{ github.ref_name }}"
+          echo "Dispatched news.yml recovery run."

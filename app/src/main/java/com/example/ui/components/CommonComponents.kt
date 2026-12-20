@@ -2,10 +2,10 @@ package com.example.ui.components
 
 import android.icu.util.HebrewCalendar
 import android.os.Build
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -15,36 +15,48 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowLeft
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import coil.compose.AsyncImagePainter
-import coil.compose.SubcomposeAsyncImage
-import coil.compose.SubcomposeAsyncImageContent
+import androidx.compose.ui.unit.sp
+import coil.compose.AsyncImage
+import coil.request.ImageRequest
 import com.example.data.NewsArticle
 import com.example.data.NewsCategory
 import com.example.ui.theme.EditorialCorner
 import com.example.ui.theme.HeeboFontFamily
+import com.example.ui.theme.TickerAccentDark
+import com.example.ui.theme.TickerAccentLight
 import com.example.ui.theme.TickerBackgroundDark
 import com.example.ui.theme.TickerBackgroundLight
 import com.example.ui.theme.TickerForegroundDark
@@ -52,8 +64,6 @@ import com.example.ui.theme.TickerForegroundLight
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
-
-private val SharpCorner = RoundedCornerShape(2.dp)
 
 private val HEBREW_MONTHS = arrayOf(
     "תשרי", "חשוון", "כסלו", "טבת", "שבט", "אדר א׳",
@@ -144,25 +154,39 @@ fun formatMastheadDateLine(date: Date = Date()): String {
 }
 
 /**
- * Restrained magazine section kicker — crimson typography only, zero pills or boxes.
+ * Restrained magazine section kicker with a subtle colored square marker.
+ * Zero loud pills, crisp contrast on both white and slate surfaces.
  */
 @Composable
 fun KickerLabel(
     text: String,
     modifier: Modifier = Modifier,
     emphasized: Boolean = true,
+    accentColor: Color = MaterialTheme.colorScheme.primary,
 ) {
-    Text(
-        text = text,
-        style = MaterialTheme.typography.labelSmall.copy(
-            fontFamily = HeeboFontFamily,
-            fontWeight = FontWeight.Bold,
-        ),
-        color = if (emphasized) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-        maxLines = 1,
-        overflow = TextOverflow.Ellipsis,
+    Row(
         modifier = modifier,
-    )
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        if (emphasized) {
+            Box(
+                modifier = Modifier
+                    .size(6.dp)
+                    .background(accentColor, RoundedCornerShape(1.dp))
+            )
+        }
+        Text(
+            text = text,
+            style = MaterialTheme.typography.labelSmall.copy(
+                fontFamily = HeeboFontFamily,
+                fontWeight = FontWeight.Bold,
+            ),
+            color = if (emphasized) accentColor else MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
 }
 
 /**
@@ -178,7 +202,9 @@ fun HairlineRule(modifier: Modifier = Modifier) {
 }
 
 /**
- * Minimal ink ticker bar with latest factual news lines. No blinking dots or emojis.
+ * Static, spacious, high-contrast breaking headline banner (NO horizontal scrolling,
+ * NO sliding/fading animations that cause smearing or ghosting).
+ * Readers can tap the headline to open it, or tap prev/next arrows to browse.
  */
 @Composable
 fun BreakingTickerStrip(
@@ -191,70 +217,102 @@ fun BreakingTickerStrip(
 
     val bg = if (darkMode) TickerBackgroundDark else TickerBackgroundLight
     val fg = if (darkMode) TickerForegroundDark else TickerForegroundLight
-    val scrollState = rememberScrollState()
+    val accent = if (darkMode) TickerAccentDark else TickerAccentLight
 
-    Row(
-        modifier = modifier
-            .fillMaxWidth()
-            .background(bg)
-            .padding(vertical = 8.dp, horizontal = 16.dp),
-        verticalAlignment = Alignment.CenterVertically,
+    var currentIndex by remember(headlines.size) { mutableIntStateOf(0) }
+    val safeIndex = currentIndex.coerceIn(0, headlines.lastIndex)
+    val article = headlines[safeIndex]
+
+    Surface(
+        color = bg,
+        tonalElevation = 0.dp,
+        modifier = modifier.fillMaxWidth(),
     ) {
-        Text(
-            text = "מבזקים",
-            style = MaterialTheme.typography.labelSmall.copy(
-                fontFamily = HeeboFontFamily,
-                fontWeight = FontWeight.Bold,
-            ),
-            color = MaterialTheme.colorScheme.primary,
-            maxLines = 1,
-        )
-        Spacer(Modifier.width(12.dp))
-        Box(
-            modifier = Modifier
-                .width(1.dp)
-                .height(14.dp)
-                .background(fg.copy(alpha = 0.25f))
-        )
-        Spacer(Modifier.width(12.dp))
-
         Row(
             modifier = Modifier
-                .weight(1f)
-                .horizontalScroll(scrollState),
+                .fillMaxWidth()
+                .heightIn(min = 54.dp)
+                .padding(start = 16.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(18.dp),
         ) {
-            headlines.forEachIndexed { index, article ->
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .clickable { onHeadlineClick(article) }
+                    .padding(vertical = 4.dp)
+                    .testTag("ticker_item_$safeIndex"),
+                verticalArrangement = Arrangement.spacedBy(3.dp),
+            ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier
-                        .clip(SharpCorner)
-                        .clickable { onHeadlineClick(article) }
-                        .padding(vertical = 2.dp)
-                        .testTag("ticker_item_$index"),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
+                    Box(
+                        modifier = Modifier
+                            .size(6.dp)
+                            .background(accent, RoundedCornerShape(1.dp))
+                    )
+                    Text(
+                        text = "מבזק  ·  ${safeIndex + 1}/${headlines.size}",
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontFamily = HeeboFontFamily,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 12.sp,
+                        ),
+                        color = accent,
+                        maxLines = 1,
+                    )
                     if (article.publishedTimeLabel.isNotBlank()) {
                         Text(
-                            text = article.publishedTimeLabel,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = fg.copy(alpha = 0.65f),
+                            text = "·  ${article.publishedTimeLabel}",
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontWeight = FontWeight.Normal,
+                                fontSize = 12.sp,
+                            ),
+                            color = fg.copy(alpha = 0.78f),
+                            maxLines = 1,
                         )
-                        Spacer(Modifier.width(6.dp))
                     }
-                    Text(
-                        text = article.title,
-                        style = MaterialTheme.typography.labelMedium,
-                        color = fg,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    if (index < headlines.lastIndex) {
-                        Spacer(Modifier.width(16.dp))
-                        Text(
-                            text = "|",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = fg.copy(alpha = 0.28f),
+                }
+                Text(
+                    text = article.title,
+                    style = MaterialTheme.typography.bodyMedium.copy(
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 15.sp,
+                        lineHeight = 22.sp,
+                    ),
+                    color = fg,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+
+            if (headlines.size > 1) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(
+                        onClick = {
+                            currentIndex = if (safeIndex == 0) headlines.lastIndex else safeIndex - 1
+                        },
+                        modifier = Modifier.testTag("ticker_prev_button"),
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                            contentDescription = "מבזק קודם",
+                            tint = fg,
+                            modifier = Modifier.size(22.dp),
+                        )
+                    }
+                    IconButton(
+                        onClick = {
+                            currentIndex = (safeIndex + 1) % headlines.size
+                        },
+                        modifier = Modifier.testTag("ticker_next_button"),
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowLeft,
+                            contentDescription = "מבזק הבא",
+                            tint = fg,
+                            modifier = Modifier.size(22.dp),
                         )
                     }
                 }
@@ -264,53 +322,82 @@ fun BreakingTickerStrip(
 }
 
 /**
- * Editorial photography with consistent aspect ratio, quiet gray skeleton while loading,
- * minimal credit underneath, and complete collapse if missing or failed (no empty boxes).
+ * High-performance editorial image using Coil AsyncImage (NO SubcomposeAsyncImage
+ * to prevent flickering, layout jumps, and ghosting during fast scrolling).
+ * Automatically falls back to bespoke zero-people local tech artwork when the
+ * server URL is missing, generic stock/people, or fails to load.
  */
 @Composable
 fun ArticleImage(
     imageUrl: String,
     contentDescription: String,
     credit: String = "",
+    category: NewsCategory = NewsCategory.AI,
+    summary: String = "",
     aspectRatio: Float = 16f / 9f,
+    showCredit: Boolean = true,
     modifier: Modifier = Modifier,
 ) {
-    val safeUrl = remember(imageUrl) {
-        imageUrl.trim().takeIf { it.startsWith("https://", ignoreCase = true) }
+    val context = LocalContext.current
+    val resolved = remember(imageUrl, credit, category, contentDescription, summary) {
+        resolveArticleImage(
+            rawUrl = imageUrl,
+            rawCredit = credit,
+            category = category,
+            title = contentDescription,
+            summary = summary,
+        )
     }
-    var loadFailed by remember(safeUrl) { mutableStateOf(false) }
-
-    if (safeUrl == null || loadFailed) return
+    var remoteFailed by remember(resolved.remoteUrl) { mutableStateOf(false) }
 
     Column(modifier = modifier.fillMaxWidth()) {
-        SubcomposeAsyncImage(
-            model = safeUrl,
-            contentDescription = contentDescription,
-            contentScale = ContentScale.Crop,
+        Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .aspectRatio(aspectRatio)
-                .clip(EditorialCorner),
+                .clip(EditorialCorner)
+                .background(MaterialTheme.colorScheme.surfaceVariant),
         ) {
-            when (painter.state) {
-                is AsyncImagePainter.State.Loading -> {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .background(MaterialTheme.colorScheme.surfaceVariant)
-                    )
+            if (resolved.remoteUrl != null && !remoteFailed) {
+                val request = remember(resolved.remoteUrl, context) {
+                    ImageRequest.Builder(context)
+                        .data(resolved.remoteUrl)
+                        .crossfade(false) // Zero crossfade ghosting during fast scrolling
+                        .build()
                 }
-                is AsyncImagePainter.State.Error -> {
-                    loadFailed = true
-                }
-                else -> SubcomposeAsyncImageContent()
+                AsyncImage(
+                    model = request,
+                    contentDescription = contentDescription,
+                    contentScale = ContentScale.Crop,
+                    placeholder = painterResource(resolved.fallbackResId),
+                    error = painterResource(resolved.fallbackResId),
+                    fallback = painterResource(resolved.fallbackResId),
+                    onError = { remoteFailed = true },
+                    modifier = Modifier.fillMaxSize(),
+                )
+            } else {
+                Image(
+                    painter = painterResource(resolved.fallbackResId),
+                    contentDescription = contentDescription,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize(),
+                )
             }
         }
-        if (credit.isNotBlank() && !loadFailed) {
-            Spacer(Modifier.height(5.dp))
+
+        val finalCredit = if (remoteFailed || resolved.isUsingLocalFallback) {
+            "איור מערכת: AI Pulse"
+        } else {
+            resolved.creditLabel
+        }
+        if (showCredit && finalCredit.isNotBlank()) {
+            Spacer(Modifier.height(6.dp))
             Text(
-                text = credit,
-                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Normal),
+                text = finalCredit,
+                style = MaterialTheme.typography.labelSmall.copy(
+                    fontWeight = FontWeight.Normal,
+                    fontSize = 11.5.sp,
+                ),
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
@@ -320,17 +407,18 @@ fun ArticleImage(
 }
 
 /**
- * Editorial section header with thick hairline accent bar above and thin rule underneath.
+ * Editorial section header with crisp top accent bar and optional subtitle.
  */
 @Composable
 fun SectionHeading(
     title: String,
     subtitle: String? = null,
+    accentColor: Color = MaterialTheme.colorScheme.primary,
     modifier: Modifier = Modifier,
 ) {
     Column(modifier = modifier.fillMaxWidth()) {
-        HorizontalDivider(thickness = 2.dp, color = MaterialTheme.colorScheme.onBackground)
-        Spacer(Modifier.height(8.dp))
+        HorizontalDivider(thickness = 2.dp, color = accentColor)
+        Spacer(Modifier.height(9.dp))
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.Bottom,
@@ -339,7 +427,7 @@ fun SectionHeading(
             Text(
                 text = title,
                 style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
-                color = MaterialTheme.colorScheme.primary,
+                color = accentColor,
             )
             if (!subtitle.isNullOrBlank()) {
                 Text(
@@ -353,7 +441,7 @@ fun SectionHeading(
 }
 
 /**
- * Quiet, polite editorial error notice with hairline top rule.
+ * Opaque, crisp editorial error notice with hairline border.
  */
 @Composable
 fun ErrorRetryCard(
@@ -361,33 +449,37 @@ fun ErrorRetryCard(
     onRetry: (() -> Unit)?,
     modifier: Modifier = Modifier,
 ) {
-    Column(
+    Surface(
+        color = MaterialTheme.colorScheme.surface,
+        tonalElevation = 0.dp,
         modifier = modifier
             .fillMaxWidth()
-            .background(MaterialTheme.colorScheme.surfaceVariant, EditorialCorner)
-            .border(1.dp, MaterialTheme.colorScheme.outline, EditorialCorner)
-            .padding(20.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+            .border(1.dp, MaterialTheme.colorScheme.outline, EditorialCorner),
     ) {
-        KickerLabel(text = "הודעת מערכת")
-        Text(
-            text = message,
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurface,
-        )
-        if (onRetry != null) {
-            Button(
-                onClick = onRetry,
-                shape = EditorialCorner,
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = MaterialTheme.colorScheme.onBackground,
-                    contentColor = MaterialTheme.colorScheme.background,
-                ),
-                modifier = Modifier
-                    .height(48.dp)
-                    .testTag("retry_button"),
-            ) {
-                Text("נסו שוב", style = MaterialTheme.typography.labelLarge)
+        Column(
+            modifier = Modifier.padding(22.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            KickerLabel(text = "הודעת מערכת")
+            Text(
+                text = message,
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurface,
+            )
+            if (onRetry != null) {
+                Button(
+                    onClick = onRetry,
+                    shape = EditorialCorner,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.onBackground,
+                        contentColor = MaterialTheme.colorScheme.background,
+                    ),
+                    modifier = Modifier
+                        .height(48.dp)
+                        .testTag("retry_button"),
+                ) {
+                    Text("נסו שוב", style = MaterialTheme.typography.labelLarge)
+                }
             }
         }
     }

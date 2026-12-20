@@ -26,12 +26,16 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Bookmark
 import androidx.compose.material.icons.rounded.BookmarkBorder
+import androidx.compose.material.icons.rounded.ChatBubbleOutline
+import androidx.compose.material.icons.rounded.FormatSize
+import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -39,30 +43,51 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.testTag
+import kotlinx.coroutines.launch
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.data.ArticleComment
 import com.example.data.NewsArticle
 import com.example.ui.components.ArticleImage
+import com.example.ui.components.CommentsSection
 import com.example.ui.components.HairlineRule
 import com.example.ui.components.KickerLabel
 import com.example.ui.components.MarkdownText
 import com.example.ui.theme.EditorialCorner
 import com.example.ui.theme.EditorialDeckStyle
+import com.example.ui.theme.categoryAccentColor
+import com.example.ui.theme.categoryTintSurface
+import com.example.viewmodel.DataState
 import java.net.URLEncoder
 
 @Composable
 fun ArticleReaderScreen(
     article: NewsArticle,
+    darkMode: Boolean,
     isSaved: Boolean,
     initialScrollFraction: Float,
+    commentsState: DataState<List<ArticleComment>>,
+    commentsCount: Int,
+    commentsHasMore: Boolean,
+    isLoadingMoreComments: Boolean,
+    isPostingComment: Boolean,
+    currentUserUid: String?,
+    isAdmin: Boolean,
+    onPostComment: (String, () -> Unit) -> Unit,
+    onDeleteComment: (String) -> Unit,
+    onLoadMoreComments: () -> Unit,
+    onRetryComments: () -> Unit,
     onSaveScrollFraction: (Float) -> Unit,
+    textScaleLabel: String,
+    onCycleTextScale: () -> Unit,
     onBack: () -> Unit,
     onSave: () -> Unit,
 ) {
@@ -71,6 +96,18 @@ fun ArticleReaderScreen(
     val context = LocalContext.current
     val uriHandler = LocalUriHandler.current
     val scrollState = rememberScrollState()
+    val coroutineScope = rememberCoroutineScope()
+    val accent = categoryAccentColor(article.categoryEnum, darkMode)
+    val softTint = categoryTintSurface(article.categoryEnum, darkMode)
+
+    val shareArticle: () -> Unit = {
+        val sendIntent = Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_SUBJECT, article.title)
+            putExtra(Intent.EXTRA_TEXT, article.toShareText())
+        }
+        context.startActivity(Intent.createChooser(sendIntent, "שיתוף"))
+    }
 
     val readingProgress by remember {
         derivedStateOf {
@@ -95,16 +132,22 @@ fun ArticleReaderScreen(
         }
     }
 
+    Surface(
+        color = MaterialTheme.colorScheme.surface,
+        tonalElevation = 0.dp,
+        modifier = Modifier.fillMaxSize(),
+    ) {
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(MaterialTheme.colorScheme.background),
+            .background(MaterialTheme.colorScheme.surface),
     ) {
-        // Minimal editorial header
+        // Minimal opaque editorial header with quick text-size, share, and save controls
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 8.dp, vertical = 4.dp),
+                .background(MaterialTheme.colorScheme.surface)
+                .padding(horizontal = 4.dp, vertical = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             IconButton(
@@ -118,11 +161,35 @@ fun ArticleReaderScreen(
                 )
             }
             Text(
-                text = "קריאה",
+                text = "קריאה  ·  $textScaleLabel",
                 style = MaterialTheme.typography.titleSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
             )
+            IconButton(
+                onClick = onCycleTextScale,
+                modifier = Modifier.testTag("reader_text_size_button"),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.FormatSize,
+                    contentDescription = "שינוי גודל טקסט ($textScaleLabel)",
+                    tint = MaterialTheme.colorScheme.onBackground,
+                    modifier = Modifier.size(22.dp),
+                )
+            }
+            IconButton(
+                onClick = shareArticle,
+                modifier = Modifier.testTag("reader_top_share_button"),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Share,
+                    contentDescription = "שיתוף",
+                    tint = MaterialTheme.colorScheme.onBackground,
+                    modifier = Modifier.size(21.dp),
+                )
+            }
             IconButton(
                 onClick = onSave,
                 modifier = Modifier.testTag("reader_save_icon"),
@@ -139,14 +206,14 @@ fun ArticleReaderScreen(
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(2.dp)
+                .height(3.dp)
                 .background(MaterialTheme.colorScheme.outline),
         ) {
             Box(
                 modifier = Modifier
                     .fillMaxWidth(readingProgress)
                     .fillMaxHeight()
-                    .background(MaterialTheme.colorScheme.primary),
+                    .background(accent),
             )
         }
 
@@ -169,7 +236,7 @@ fun ArticleReaderScreen(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    KickerLabel(text = article.categoryEnum.labelHebrew)
+                    KickerLabel(text = article.categoryEnum.labelHebrew, accentColor = accent)
                     if (article.importance >= 8) {
                         Text(
                             text = "·  ידיעה מרכזית",
@@ -197,50 +264,86 @@ fun ArticleReaderScreen(
 
                 HairlineRule()
 
-                // Quiet newspaper byline & update date
-                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Text(
-                        text = "מערכת AI Pulse  ·  מקור: ${article.sourceName.ifBlank { "מקור חיצוני" }}",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onBackground,
-                    )
-                    Text(
-                        text = buildString {
-                            if (article.publishedDateLabel.isNotBlank()) {
-                                append("עודכן: ${article.publishedDateLabel}")
+                // Quiet newspaper byline, update date, and jump-to-comments button
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        Text(
+                            text = "מערכת AI Pulse  ·  מקור: ${article.sourceName.ifBlank { "מקור חיצוני" }}",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onBackground,
+                        )
+                        Text(
+                            text = buildString {
+                                if (article.publishedDateLabel.isNotBlank()) {
+                                    append("עודכן: ${article.publishedDateLabel}")
+                                }
+                                if (article.publishedTimeLabel.isNotBlank()) {
+                                    append(" בשעה ${article.publishedTimeLabel}")
+                                }
+                                if (isNotEmpty()) append("  ·  ")
+                                append("${article.readTimeMinutes} דקות קריאה")
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Row(
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .background(MaterialTheme.colorScheme.surfaceVariant, EditorialCorner)
+                            .border(1.dp, MaterialTheme.colorScheme.outline, EditorialCorner)
+                            .clickable {
+                                coroutineScope.launch {
+                                    scrollState.animateScrollTo(scrollState.maxValue)
+                                }
                             }
-                            if (article.publishedTimeLabel.isNotBlank()) {
-                                append(" בשעה ${article.publishedTimeLabel}")
-                            }
-                            if (isNotEmpty()) append("  ·  ")
-                            append("${article.readTimeMinutes} דקות קריאה")
-                        },
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
+                            .padding(horizontal = 12.dp, vertical = 8.dp)
+                            .testTag("jump_to_comments_button"),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.ChatBubbleOutline,
+                            contentDescription = "קפוץ לתגובות",
+                            tint = accent,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Text(
+                            text = if (commentsCount > 0) "תגובות ($commentsCount)" else "תגובות",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onBackground,
+                        )
+                    }
                 }
 
-                // High-resolution photography with minimal credit (collapses completely if missing/error)
-                if (article.hasValidImageUrl) {
-                    ArticleImage(
-                        imageUrl = article.imageUrl,
-                        contentDescription = article.title,
-                        credit = article.imageCredit,
-                        aspectRatio = 16f / 9f,
-                    )
-                }
+                // High-resolution photography or clean zero-people tech fallback illustration
+                ArticleImage(
+                    imageUrl = article.imageUrl,
+                    contentDescription = article.title,
+                    credit = article.imageCredit,
+                    category = article.categoryEnum,
+                    summary = article.summary,
+                    aspectRatio = 16f / 9f,
+                )
 
                 // Section 1: מה קרה (factual summary)
                 if (article.summary.isNotBlank()) {
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .background(MaterialTheme.colorScheme.surfaceVariant, EditorialCorner)
+                            .background(softTint, EditorialCorner)
                             .border(1.dp, MaterialTheme.colorScheme.outline, EditorialCorner)
                             .padding(16.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        KickerLabel(text = "מה קרה")
+                        KickerLabel(text = "מה קרה", accentColor = accent)
                         Text(
                             text = article.summary,
                             style = MaterialTheme.typography.bodyMedium,
@@ -254,7 +357,7 @@ fun ArticleReaderScreen(
                     val isLong = article.readTimeMinutes >= 2 || article.bodyMarkdown.length >= 260
                     MarkdownText(
                         markdown = article.bodyMarkdown,
-                        accentColor = MaterialTheme.colorScheme.primary,
+                        accentColor = accent,
                         enableDropCap = isLong,
                     )
                 }
@@ -266,15 +369,18 @@ fun ArticleReaderScreen(
                             .fillMaxWidth()
                             .padding(top = 6.dp),
                     ) {
-                        Row(modifier = Modifier.fillMaxWidth()) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
                             Box(
                                 modifier = Modifier
-                                    .width(2.dp)
-                                    .height(24.dp)
-                                    .background(MaterialTheme.colorScheme.primary)
+                                    .width(3.dp)
+                                    .height(22.dp)
+                                    .background(accent)
                             )
-                            Spacer(Modifier.width(12.dp))
-                            KickerLabel(text = "הסבר בפשטות  ·  מושגים מהכתבה")
+                            Spacer(Modifier.width(10.dp))
+                            KickerLabel(text = "הסבר בפשטות  ·  מושגים מהכתבה", accentColor = accent)
                         }
                         Spacer(Modifier.height(10.dp))
                         Column(
@@ -412,8 +518,26 @@ fun ArticleReaderScreen(
                     }
                 }
 
-                Spacer(Modifier.height(24.dp))
+                Spacer(Modifier.height(10.dp))
+                HairlineRule()
+
+                CommentsSection(
+                    commentsState = commentsState,
+                    commentsCount = commentsCount,
+                    hasMore = commentsHasMore,
+                    isLoadingMore = isLoadingMoreComments,
+                    isPosting = isPostingComment,
+                    currentUserUid = currentUserUid,
+                    isAdmin = isAdmin,
+                    onPostComment = onPostComment,
+                    onDeleteComment = onDeleteComment,
+                    onLoadMore = onLoadMoreComments,
+                    onRetry = onRetryComments,
+                )
+
+                Spacer(Modifier.height(28.dp))
             }
         }
+    }
     }
 }

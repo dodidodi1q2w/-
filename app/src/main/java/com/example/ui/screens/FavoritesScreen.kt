@@ -2,7 +2,6 @@ package com.example.ui.screens
 
 import android.content.Intent
 import androidx.activity.compose.BackHandler
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -22,6 +21,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -125,10 +125,18 @@ fun FavoritesScreen(
                             val isExpanded = expandedId == fav.id
                             val category = NewsCategory.fromId(fav.section)
 
+                            Surface(
+                                color = MaterialTheme.colorScheme.surface,
+                                tonalElevation = 0.dp,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .border(1.dp, MaterialTheme.colorScheme.outline, EditorialCorner),
+                            ) {
                             Column(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .clickable { expandedId = if (isExpanded) null else fav.id }
+                                    .padding(16.dp)
                                     .testTag("favorite_item_${fav.id}"),
                             ) {
                                 Row(
@@ -175,15 +183,13 @@ fun FavoritesScreen(
                                     overflow = TextOverflow.Ellipsis,
                                 )
 
-                                AnimatedVisibility(visible = isExpanded) {
+                                if (isExpanded) {
                                     Column(modifier = Modifier.padding(top = 14.dp)) {
                                         MarkdownText(markdown = fav.content)
                                         SourceLinksRow(sources = fav.sources)
                                     }
                                 }
-
-                                Spacer(Modifier.height(16.dp))
-                                HairlineRule()
+                            }
                             }
                         }
                     }
