@@ -1,6 +1,6 @@
 # AI Pulse — עיתון AI וטכנולוגיה (100% חינם, Firebase Spark)
 
-אפליקציית אנדרואיד בעברית מלאה (RTL) לקריאת חדשות טכנולוגיה ובינה מלאכותית בזמן אמת מ-Firestore — ללא צ'אט, ללא כרטיס אשראי, ללא Cloud Functions, ללא Cloud Scheduler וללא Firebase Storage.
+אפליקציית אנדרואיד בעברית מלאה (RTL) לקריאת חדשות טכנולוגיה ובינה מלאכותית בזמן אמת מ-Firestore — ללא צ'אט AI ציבורי, ללא כרטיס אשראי, ללא Cloud Functions, ללא Cloud Scheduler וללא Firebase Storage. עוזר ה-AI הפרטי למנהל מופעל דרך GitHub Actions.
 
 ## איך המערכת החינמית עובדת?
 1. **GitHub Actions** מריץ כל 15 דקות את `server/fetch-news.mjs` (דרך `.github/workflows/news.yml`).
@@ -20,3 +20,8 @@
 5. תראה נקודה ירוקה ליד הריצה, והכתבות יתחילו להופיע בזמן אמת באפליקציה תוך שניות!
 
 > **הערה שקופה לגבי FCM**: מאחר שזו אפליקציית אנדרואיד אמיתית (Kotlin), ההתראות משתמשות ב-**`FirebaseMessagingService`** מובנה של אנדרואיד ולא ב-`service worker` של דפדפן.
+
+## עוזר מנהל ושיחות שמורות
+- בקשות המנהל נשמרות ב-`adminAiRequests` ומעובדות על ידי `.github/workflows/admin-ai.yml` כל חמש דקות או בהפעלה ידנית.
+- שיחות חדשות והיסטוריה נשמרות ב-`adminAiChats/{chatId}/messages` ונגישות רק למנהל המאומת; תשובות השרת מוזרמות למסך דרך Firestore.
+- תהליך העיבוד תובע בקשות בטרנזקציה, מתקן בקשות `processing` שנתקעו ומעבד עד 8 בקשות בכל ריצה. מפתחות הספקים נשמרים ב-GitHub Actions Secrets בלבד.

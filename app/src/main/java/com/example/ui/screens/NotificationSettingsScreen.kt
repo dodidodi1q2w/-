@@ -154,7 +154,7 @@ fun NotificationSettingsScreen(
             LazyColumn(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .widthIn(max = 680.dp),
+                    .widthIn(max = 1000.dp),
                 contentPadding = PaddingValues(horizontal = 20.dp, vertical = 20.dp),
                 verticalArrangement = Arrangement.spacedBy(26.dp),
             ) {

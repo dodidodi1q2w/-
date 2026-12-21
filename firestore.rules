@@ -193,7 +193,8 @@ service cloud.firestore {
              data.keys().hasOnly([
                'type', 'question', 'articleId', 'articleContext',
                'adminEmail', 'adminUid', 'status',
-               'approved', 'actionType', 'actionLabel', 'commentId', 'createdAt'
+               'approved', 'actionType', 'actionLabel', 'commentId',
+               'chatId', 'messageId', 'createdAt'
              ]) &&
              data.adminEmail is string &&
              data.adminEmail == 'd0527102665@gmail.com' &&
@@ -209,6 +210,8 @@ service cloud.firestore {
              (data.type != 'question' || data.question.size() >= 1) &&
              (!('articleId' in data) || isValidId(data.articleId)) &&
              (!('articleContext' in data) || (data.articleContext is string && data.articleContext.size() <= 2000)) &&
+             (!('chatId' in data) || isValidId(data.chatId)) &&
+             (!('messageId' in data) || isValidId(data.messageId)) &&
              (!('commentId' in data) || isValidId(data.commentId)) &&
              (!('actionLabel' in data) || (data.actionLabel is string && data.actionLabel.size() <= 160)) &&
              (!('approved' in data) || data.approved is bool) &&
@@ -222,12 +225,22 @@ service cloud.firestore {
              );
     }
 
+    function isValidLegacyAdminAiRequestCreate(data) {
+      return data.keys().hasAll(['prompt', 'status', 'requestedBy', 'createdAt']) &&
+             data.keys().hasOnly(['prompt', 'status', 'requestedBy', 'createdAt']) &&
+             data.prompt is string && data.prompt.size() >= 1 && data.prompt.size() <= 2000 &&
+             data.status == 'pending' &&
+             data.requestedBy is string &&
+             data.requestedBy in [request.auth.uid, 'd0527102665@gmail.com'] &&
+             isValidTimestamp(data.createdAt);
+    }
+
     function isValidAdminAiRequestUpdate(data, prev) {
       return data.keys().hasOnly([
                'type', 'question', 'articleId', 'articleContext',
                'adminEmail', 'adminUid', 'status',
                'approved', 'actionType', 'actionLabel', 'commentId',
-               'createdAt', 'completedAt', 'answer', 'provider', 'errorMessage',
+               'chatId', 'messageId', 'createdAt', 'completedAt', 'answer', 'provider', 'errorMessage',
                'suggestedActionType', 'suggestedActionLabel', 'suggestedArticleId'
              ]) &&
              data.adminEmail == prev.adminEmail &&
@@ -241,6 +254,8 @@ service cloud.firestore {
              (!('actionType' in prev) || (('actionType' in data) && data.actionType == prev.actionType)) &&
              (!('articleId' in prev) || (('articleId' in data) && data.articleId == prev.articleId)) &&
              (!('commentId' in prev) || (('commentId' in data) && data.commentId == prev.commentId)) &&
+             (!('chatId' in prev) || (('chatId' in data) && data.chatId == prev.chatId)) &&
+             (!('messageId' in prev) || (('messageId' in data) && data.messageId == prev.messageId)) &&
              (!('answer' in data) || (data.answer is string && data.answer.size() <= 12000)) &&
              (!('provider' in data) || (data.provider is string && data.provider.size() <= 120)) &&
              (!('errorMessage' in data) || (data.errorMessage is string && data.errorMessage.size() <= 1000)) &&
@@ -256,17 +271,81 @@ service cloud.firestore {
 
     // Private Admin-only AI requests & explicitly approved management actions.
     // Processed by GitHub Actions (server/admin-ai.mjs) using existing GEMINI_API_KEY / GROQ_API_KEY.
+    function ownsAdminAiRequest(data) {
+      return isAdmin() &&
+             (('adminUid' in data && data.adminUid == request.auth.uid) ||
+              ('requestedBy' in data &&
+               (data.requestedBy == request.auth.uid || data.requestedBy == 'd0527102665@gmail.com')));
+    }
+
     match /adminAiRequests/{requestId} {
-      allow list: if isAdmin() && existing().adminUid == request.auth.uid;
-      allow get: if isAdmin() && isValidId(requestId) && existing().adminUid == request.auth.uid;
+      allow list: if ownsAdminAiRequest(existing());
+      allow get: if isValidId(requestId) && ownsAdminAiRequest(existing());
       allow create: if isAdmin() &&
                        isValidId(requestId) &&
-                       isValidAdminAiRequestCreate(incoming());
+                       (isValidAdminAiRequestCreate(incoming()) || isValidLegacyAdminAiRequestCreate(incoming()));
       allow update: if isAdmin() &&
                        isValidId(requestId) &&
                        existing().adminUid == request.auth.uid &&
                        isValidAdminAiRequestUpdate(incoming(), existing());
-      allow delete: if isAdmin() && isValidId(requestId) && existing().adminUid == request.auth.uid;
+      allow delete: if isValidId(requestId) && ownsAdminAiRequest(existing());
+    }
+
+    function ownsAdminAiChat(chatId) {
+      return isAdmin() &&
+             exists(/databases/$(database)/documents/adminAiChats/$(chatId)) &&
+             get(/databases/$(database)/documents/adminAiChats/$(chatId)).data.adminUid == request.auth.uid;
+    }
+
+    function ownsAdminAiChatAfter(chatId) {
+      return isAdmin() &&
+             existsAfter(/databases/$(database)/documents/adminAiChats/$(chatId)) &&
+             getAfter(/databases/$(database)/documents/adminAiChats/$(chatId)).data.adminUid == request.auth.uid;
+    }
+
+    function isValidAdminAiChat(data) {
+      return data.adminUid is string &&
+             data.adminUid == request.auth.uid &&
+             data.title is string && data.title.size() >= 1 && data.title.size() <= 120 &&
+             data.lastMessagePreview is string && data.lastMessagePreview.size() <= 240 &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    match /adminAiChats/{chatId} {
+      allow list: if isAdmin() && existing().adminUid == request.auth.uid;
+      allow get: if ownsAdminAiChat(chatId) && isValidId(chatId);
+      allow create: if isAdmin() &&
+                       isValidId(chatId) &&
+                       incoming().keys().hasAll(['adminUid', 'title', 'lastMessagePreview', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['adminUid', 'title', 'lastMessagePreview', 'createdAt', 'updatedAt']) &&
+                       isValidAdminAiChat(incoming());
+      allow update: if ownsAdminAiChat(chatId) &&
+                       isValidAdminAiChat(incoming()) &&
+                       incoming().adminUid == existing().adminUid &&
+                       incoming().title == existing().title &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().diff(existing()).affectedKeys().hasOnly(['lastMessagePreview', 'updatedAt']);
+      allow delete: if ownsAdminAiChat(chatId) && isValidId(chatId);
+
+      match /messages/{messageId} {
+        allow list: if ownsAdminAiChat(chatId);
+        allow get: if ownsAdminAiChat(chatId) && isValidId(messageId);
+        allow create: if ownsAdminAiChatAfter(chatId) &&
+                         isValidId(chatId) &&
+                         isValidId(messageId) &&
+                         incoming().keys().hasAll(['role', 'content', 'status', 'errorMessage', 'requestId', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['role', 'content', 'status', 'errorMessage', 'requestId', 'createdAt', 'updatedAt']) &&
+                         incoming().role == 'user' &&
+                         incoming().content is string && incoming().content.size() >= 1 && incoming().content.size() <= 2000 &&
+                         incoming().status == 'pending' &&
+                         incoming().errorMessage == '' &&
+                         isValidId(incoming().requestId) &&
+                         isValidTimestamp(incoming().createdAt) &&
+                         isValidTimestamp(incoming().updatedAt);
+        allow update: if false;
+        allow delete: if ownsAdminAiChat(chatId) && isValidId(messageId);
+      }
     }
 
     // User profile records (no passwords, no location).

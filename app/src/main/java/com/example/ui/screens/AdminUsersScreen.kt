@@ -2,6 +2,7 @@ package com.example.ui.screens
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -12,20 +13,32 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -38,17 +51,22 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.focus.onFocusEvent
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.data.AdminAiRequest
+import com.example.data.AdminAiChat
+import com.example.data.AdminAiChatMessage
 import com.example.data.AdminSuggestedAction
 import com.example.data.ArticleReport
 import com.example.data.ServerHealth
@@ -69,6 +87,7 @@ import java.util.Calendar
 import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
+import kotlinx.coroutines.launch
 
 @Composable
 fun AdminUsersScreen(
@@ -76,8 +95,16 @@ fun AdminUsersScreen(
     serverHealthState: DataState<ServerHealth?>,
     reportsState: DataState<List<ArticleReport>>,
     adminAiRequests: List<AdminAiRequest>,
+    adminAiChats: List<AdminAiChat>,
+    adminAiChatMessages: List<AdminAiChatMessage>,
+    selectedAdminAiChatId: String?,
     isSubmittingAdminAi: Boolean,
-    onAskAdminAi: (String) -> Unit,
+    adminAiSubmissionError: String?,
+    onAskAdminAi: (String, () -> Unit) -> Unit,
+    onSelectAdminAiChat: (String?) -> Unit,
+    onNewAdminAiChat: () -> Unit,
+    onDeleteAdminAiChat: (String) -> Unit,
+    onRetryAdminAiMessage: (String) -> Unit,
     onConfirmAdminAction: (String, String?, String?, String?) -> Unit,
     onUpdateReportStatus: (String, Boolean) -> Unit,
     onDeleteReport: (String) -> Unit,
@@ -88,7 +115,12 @@ fun AdminUsersScreen(
 
     var searchQuery by remember { mutableStateOf("") }
     var aiPrompt by remember { mutableStateOf("") }
+    var pendingAdminAiPrompt by remember { mutableStateOf<String?>(null) }
     var pendingAction by remember { mutableStateOf<AdminSuggestedAction?>(null) }
+
+    LaunchedEffect(adminAiSubmissionError) {
+        if (adminAiSubmissionError != null) pendingAdminAiPrompt = null
+    }
 
     LaunchedEffect(Unit) {
         onRefresh()
@@ -110,7 +142,7 @@ fun AdminUsersScreen(
     Surface(
         color = MaterialTheme.colorScheme.background,
         tonalElevation = 0.dp,
-        modifier = Modifier.fillMaxSize(),
+        modifier = Modifier.fillMaxSize().imePadding().navigationBarsPadding(),
     ) {
     Column(
         modifier = Modifier
@@ -192,7 +224,7 @@ fun AdminUsersScreen(
                     LazyColumn(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .widthIn(max = 760.dp),
+                            .widthIn(max = 1120.dp),
                         contentPadding = PaddingValues(horizontal = 20.dp, vertical = 20.dp),
                         verticalArrangement = Arrangement.spacedBy(18.dp),
                     ) {
@@ -206,19 +238,34 @@ fun AdminUsersScreen(
                         item(key = "admin_ai_assistant") {
                             AdminAiAssistantCard(
                                 requests = adminAiRequests,
+                                chats = adminAiChats,
+                                messages = adminAiChatMessages,
+                                selectedChatId = selectedAdminAiChatId,
                                 isSubmitting = isSubmittingAdminAi,
+                                submissionError = adminAiSubmissionError,
                                 dateFmt = dateFmt,
                                 prompt = aiPrompt,
+                                optimisticPrompt = pendingAdminAiPrompt,
                                 onPromptChange = { aiPrompt = it },
                                 onSendPrompt = {
                                     val clean = aiPrompt.trim()
                                     if (clean.isNotEmpty()) {
-                                        onAskAdminAi(clean)
-                                        aiPrompt = ""
+                                        pendingAdminAiPrompt = clean
+                                        onAskAdminAi(clean) {
+                                            aiPrompt = ""
+                                            pendingAdminAiPrompt = null
+                                        }
                                     }
                                 },
-                                onQuickPrompt = { quick -> onAskAdminAi(quick) },
+                                onQuickPrompt = { quick ->
+                                    pendingAdminAiPrompt = quick
+                                    onAskAdminAi(quick) { pendingAdminAiPrompt = null }
+                                },
                                 onRequestAction = { action -> pendingAction = action },
+                                onSelectChat = onSelectAdminAiChat,
+                                onNewChat = onNewAdminAiChat,
+                                onDeleteChat = onDeleteAdminAiChat,
+                                onRetryMessage = onRetryAdminAiMessage,
                             )
                         }
 
@@ -396,15 +443,30 @@ fun AdminUsersScreen(
 @Composable
 private fun AdminAiAssistantCard(
     requests: List<AdminAiRequest>,
+    chats: List<AdminAiChat>,
+    messages: List<AdminAiChatMessage>,
+    selectedChatId: String?,
     isSubmitting: Boolean,
+    submissionError: String?,
     dateFmt: SimpleDateFormat,
     prompt: String,
+    optimisticPrompt: String?,
     onPromptChange: (String) -> Unit,
     onSendPrompt: () -> Unit,
     onQuickPrompt: (String) -> Unit,
     onRequestAction: (AdminSuggestedAction) -> Unit,
+    onSelectChat: (String?) -> Unit,
+    onNewChat: () -> Unit,
+    onDeleteChat: (String) -> Unit,
+    onRetryMessage: (String) -> Unit,
 ) {
-    val hasWaiting = remember(requests) { requests.any { it.isWaiting } }
+    val hasWaiting = remember(messages, requests) {
+        messages.any { it.role == "user" && it.status in setOf("pending", "processing") } ||
+            requests.any { it.chatId.isBlank() && it.isWaiting }
+    }
+    var pendingDeleteChat by remember { mutableStateOf<AdminAiChat?>(null) }
+    val bringIntoViewRequester = remember { BringIntoViewRequester() }
+    val scope = rememberCoroutineScope()
 
     Surface(
         color = MaterialTheme.colorScheme.surfaceVariant,
@@ -423,11 +485,82 @@ private fun AdminAiAssistantCard(
             SectionHeading(
                 title = "עוזר AI למנהל",
                 subtitle = if (hasWaiting) {
-                    "ה-AI חושב… ממתין לעדכון אוטומטי מ-GitHub Actions"
+                    "נשלח, ה-AI חושב וממתין לעדכון מהשרת"
                 } else {
-                    "מופעל דרך Firestore ו-GitHub Actions · ללא מפתחות באפליקציה"
+                    "שיחות שמורות בחשבון המנהל · ללא מפתחות באפליקציה"
                 },
             )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text("שיחות קודמות", style = MaterialTheme.typography.titleSmall)
+                OutlinedButton(
+                    onClick = onNewChat,
+                    shape = EditorialPillCorner,
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
+                    Icon(Icons.Rounded.Add, contentDescription = null)
+                    Spacer(Modifier.width(6.dp))
+                    Text("שיחה חדשה")
+                }
+            }
+
+            androidx.compose.foundation.layout.BoxWithConstraints(Modifier.fillMaxWidth()) {
+                if (maxWidth >= 680.dp) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                        ChatHistoryList(
+                            chats, selectedChatId, dateFmt, onSelectChat,
+                            { pendingDeleteChat = it }, Modifier.weight(0.35f),
+                        )
+                        ChatTranscript(
+                            messages, isSubmitting, optimisticPrompt, onRetryMessage, Modifier.weight(0.65f),
+                        )
+                    }
+                } else {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        ChatHistoryList(
+                            chats, selectedChatId, dateFmt, onSelectChat,
+                            { pendingDeleteChat = it }, Modifier.fillMaxWidth(),
+                        )
+                        ChatTranscript(
+                            messages, isSubmitting, optimisticPrompt, onRetryMessage, Modifier.fillMaxWidth(),
+                        )
+                    }
+                }
+            }
+
+            if (chats.isEmpty() && requests.any { it.chatId.isBlank() }) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("בקשות ישנות", style = MaterialTheme.typography.titleSmall)
+                    requests.filter { it.chatId.isBlank() }.take(3).forEach { request ->
+                        Surface(
+                            color = MaterialTheme.colorScheme.surface,
+                            shape = EditorialCorner,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Text(
+                                    request.question.ifBlank { request.prompt.ifBlank { request.actionLabel } },
+                                    style = MaterialTheme.typography.bodySmall,
+                                )
+                                Text(
+                                    text = when (request.status) {
+                                        "pending" -> "ממתין לעיבוד"
+                                        "processing" -> "בעיבוד"
+                                        "done" -> request.answer.ifBlank { request.response.ifBlank { "הושלם" } }
+                                        else -> adminAiErrorMessage(request.errorMessage)
+                                    },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
 
             // Confirmed management actions (NEVER run without confirmation dialog)
             Row(
@@ -463,10 +596,10 @@ private fun AdminAiAssistantCard(
                 }
             }
 
-            if (requests.isNotEmpty()) {
+            if (requests.any { it.type == "action" || it.chatId.isBlank() }) {
                 HairlineRule()
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    requests.take(6).forEach { req ->
+                    requests.filter { it.type == "action" || it.chatId.isBlank() }.take(6).forEach { req ->
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -499,7 +632,7 @@ private fun AdminAiAssistantCard(
                             }
 
                             Text(
-                                text = req.question.ifBlank { req.actionLabel },
+                                text = req.question.ifBlank { req.prompt.ifBlank { req.actionLabel } },
                                 style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Bold),
                                 color = MaterialTheme.colorScheme.onBackground,
                             )
@@ -529,7 +662,7 @@ private fun AdminAiAssistantCard(
                                 }
                                 "error" -> {
                                     Text(
-                                        text = req.errorMessage.ifBlank { "עיבוד הבקשה נכשל בשרת. ניתן לשלוח שוב." },
+                                        text = adminAiErrorMessage(req.errorMessage),
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.primary,
                                     )
@@ -537,7 +670,7 @@ private fun AdminAiAssistantCard(
                                 else -> {
                                     if (req.answer.isNotBlank()) {
                                         Text(
-                                            text = req.answer,
+                                            text = req.answer.ifBlank { req.response },
                                             style = MaterialTheme.typography.bodySmall,
                                             color = MaterialTheme.colorScheme.onSurface,
                                         )
@@ -566,6 +699,21 @@ private fun AdminAiAssistantCard(
                 }
             }
 
+            if (submissionError != null) {
+                Surface(
+                    color = MaterialTheme.colorScheme.errorContainer,
+                    shape = EditorialCorner,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        text = "השליחה נכשלה: $submissionError\nהטיוטה נשמרה. לחצו על ״נסה שוב״ כדי לשלוח מחדש.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onErrorContainer,
+                        modifier = Modifier.padding(12.dp),
+                    )
+                }
+            }
+
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
@@ -576,7 +724,12 @@ private fun AdminAiAssistantCard(
                     onValueChange = onPromptChange,
                     placeholder = { Text("שאל את עוזר המנהל…") },
                     singleLine = true,
+                    enabled = !isSubmitting,
                     shape = EditorialPillCorner,
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                    keyboardActions = KeyboardActions(
+                        onSend = { if (prompt.isNotBlank() && !isSubmitting) onSendPrompt() },
+                    ),
                     colors = OutlinedTextFieldDefaults.colors(
                         focusedContainerColor = MaterialTheme.colorScheme.surface,
                         unfocusedContainerColor = MaterialTheme.colorScheme.surface,
@@ -585,21 +738,33 @@ private fun AdminAiAssistantCard(
                     ),
                     modifier = Modifier
                         .weight(1f)
+                        .heightIn(min = 56.dp)
+                        .bringIntoViewRequester(bringIntoViewRequester)
+                        .onFocusEvent { state ->
+                            if (state.isFocused) scope.launch { bringIntoViewRequester.bringIntoView() }
+                        }
                         .testTag("admin_ai_prompt_input"),
                 )
-                IconButton(
+                Button(
                     onClick = onSendPrompt,
                     enabled = prompt.isNotBlank() && !isSubmitting,
-                    modifier = Modifier.testTag("admin_ai_send_button"),
+                    shape = EditorialPillCorner,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.primary,
+                        contentColor = MaterialTheme.colorScheme.onPrimary,
+                    ),
+                    modifier = Modifier.heightIn(min = 56.dp).testTag("admin_ai_send_button"),
                 ) {
                     if (isSubmitting) {
-                        CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
-                    } else {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Rounded.Send,
-                            contentDescription = "שלח שאלה לעוזר המנהל",
-                            tint = MaterialTheme.colorScheme.onBackground,
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(20.dp),
+                            strokeWidth = 2.dp,
+                            color = MaterialTheme.colorScheme.onPrimary,
                         )
+                    } else {
+                        Icon(Icons.AutoMirrored.Rounded.Send, contentDescription = null)
+                        Spacer(Modifier.width(6.dp))
+                        Text(if (submissionError != null) "נסה שוב" else "שלח")
                     }
                 }
             }
@@ -625,9 +790,208 @@ private fun AdminAiAssistantCard(
                     Text("אבחון מקורות", style = MaterialTheme.typography.labelSmall)
                 }
             }
+
+            val deleteTarget = pendingDeleteChat
+            if (deleteTarget != null) {
+                AlertDialog(
+                    onDismissRequest = { pendingDeleteChat = null },
+                    shape = EditorialDialogCorner,
+                    title = { Text("מחיקת שיחה") },
+                    text = { Text("למחוק לצמיתות את השיחה ״${deleteTarget.title}״ ואת כל ההודעות שבה?") },
+                    confirmButton = {
+                        Button(
+                            onClick = {
+                                pendingDeleteChat = null
+                                onDeleteChat(deleteTarget.id)
+                            },
+                            shape = EditorialPillCorner,
+                        ) { Text("מחק שיחה") }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = { pendingDeleteChat = null }) { Text("ביטול") }
+                    },
+                )
+            }
         }
     }
 }
+
+@Composable
+private fun ChatHistoryList(
+    chats: List<AdminAiChat>,
+    selectedChatId: String?,
+    dateFmt: SimpleDateFormat,
+    onSelectChat: (String?) -> Unit,
+    onDeleteChat: (AdminAiChat) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Column(
+        modifier = modifier
+            .heightIn(max = 280.dp)
+            .verticalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        if (chats.isEmpty()) {
+            Text(
+                "אין שיחות שמורות עדיין. שליחת שאלה תיצור שיחה חדשה.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        } else {
+            chats.forEach { chat ->
+                val selected = chat.id == selectedChatId
+                Surface(
+                    color = if (selected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surface,
+                    shape = EditorialCorner,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { onSelectChat(chat.id) },
+                ) {
+                    Row(
+                        modifier = Modifier.padding(start = 12.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            Text(
+                                chat.title.ifBlank { "שיחה ללא כותרת" },
+                                style = MaterialTheme.typography.labelLarge,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text = "${chat.updatedAt?.toDate()?.let(dateFmt::format) ?: "עכשיו"} · ${chat.lastMessagePreview}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        IconButton(
+                            onClick = { onDeleteChat(chat) },
+                            modifier = Modifier.size(48.dp),
+                        ) {
+                            Icon(Icons.Rounded.DeleteOutline, contentDescription = "מחיקת שיחה")
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ChatTranscript(
+    messages: List<AdminAiChatMessage>,
+    isSubmitting: Boolean,
+    optimisticPrompt: String?,
+    onRetryMessage: (String) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val scrollState = rememberScrollState()
+    LaunchedEffect(messages.size, scrollState.maxValue) {
+        scrollState.animateScrollTo(scrollState.maxValue)
+    }
+    Column(
+        modifier = modifier
+            .heightIn(min = 110.dp, max = 420.dp)
+            .verticalScroll(scrollState)
+            .background(MaterialTheme.colorScheme.surface, EditorialCorner)
+            .padding(10.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        if (messages.isEmpty()) {
+            Text(
+                "כתבו שאלה למנהל כדי להתחיל. ההודעות והתשובות יישמרו כאן.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        } else {
+            messages.forEach { message ->
+                val isUser = message.role == "user"
+                Surface(
+                    color = if (isUser) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant,
+                    shape = EditorialCorner,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Text(
+                            if (isUser) "דודי" else "AI Pulse · עוזר מנהל",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                        Text(message.content, style = MaterialTheme.typography.bodySmall)
+                        val isStuck = message.status in setOf("pending", "processing") &&
+                            message.createdAt?.toDate()?.time?.let {
+                                System.currentTimeMillis() - it > 10L * 60L * 1000L
+                            } == true
+                        when (message.status) {
+                            "pending" -> Text(
+                                if (isStuck) "הבקשה מתעכבת. אפשר לנסות שוב." else "נשלח, ה-AI חושב… ממתין לעיבוד",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (isStuck) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            "processing" -> Text(
+                                if (isStuck) "העיבוד נתקע. אפשר לנסות שוב." else "ה-AI מעבד את הבקשה…",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (isStuck) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            "error" -> {
+                                Text(
+                                    adminAiErrorMessage(message.errorMessage),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.error,
+                                )
+                                if (isUser) {
+                                    OutlinedButton(
+                                        onClick = { onRetryMessage(message.content) },
+                                        enabled = !isSubmitting,
+                                        shape = EditorialPillCorner,
+                                        modifier = Modifier.heightIn(min = 48.dp),
+                                    ) {
+                                        Text("נסה שוב")
+                                    }
+                                }
+                                if (isSubmitting && !optimisticPrompt.isNullOrBlank() &&
+                                    messages.none { it.role == "user" && it.content == optimisticPrompt }
+                                ) {
+                                    Surface(
+                                        color = MaterialTheme.colorScheme.primaryContainer,
+                                        shape = EditorialCorner,
+                                        modifier = Modifier.fillMaxWidth(),
+                                    ) {
+                                        Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                            Text("דודי", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                                            Text(optimisticPrompt, style = MaterialTheme.typography.bodySmall)
+                                            Text("נשלח, ה-AI חושב…", style = MaterialTheme.typography.labelSmall)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if (isStuck && isUser) {
+                            OutlinedButton(
+                                onClick = { onRetryMessage(message.content) },
+                                enabled = !isSubmitting,
+                                shape = EditorialPillCorner,
+                                modifier = Modifier.heightIn(min = 48.dp),
+                            ) { Text("נסה שוב") }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+private fun adminAiErrorMessage(raw: String): String =
+    raw.takeIf { message -> message.any { it in '\u0590'..'\u05FF' } }
+        ?: "עיבוד הבקשה נכשל בשרת. אפשר לנסות שוב."
 
 @Composable
 private fun AdminKpiBox(

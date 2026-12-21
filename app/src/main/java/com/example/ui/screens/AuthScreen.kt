@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
@@ -83,7 +84,7 @@ fun AuthScreen(
                 .padding(horizontal = 28.dp, vertical = 28.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            HorizontalDivider(thickness = 2.dp, color = MaterialTheme.colorScheme.onBackground)
+            HorizontalDivider(thickness = 4.dp, color = MaterialTheme.colorScheme.primary)
             Spacer(Modifier.height(18.dp))
 
             Text(
@@ -187,7 +188,7 @@ fun AuthScreen(
                 ),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(50.dp)
+                    .heightIn(min = 56.dp)
                     .testTag("google_sign_in_button"),
             ) {
                 if (isLoading) {

@@ -12,6 +12,8 @@ import com.example.data.ALL_INTEREST_IDS
 import com.example.data.ADMIN_EMAIL
 import com.example.data.ARTICLES_PAGE_SIZE
 import com.example.data.AdminAiRequest
+import com.example.data.AdminAiChat
+import com.example.data.AdminAiChatMessage
 import com.example.data.AiPulseRepository
 import com.example.data.ArticleComment
 import com.example.data.ArticleDeduplicator
@@ -89,6 +91,8 @@ class AiPulseViewModel(application: Application) : AndroidViewModel(application)
 
     private var favoritesListenerJob: Job? = null
     private var adminAiListenerJob: Job? = null
+    private var adminAiChatsListenerJob: Job? = null
+    private var adminAiMessagesListenerJob: Job? = null
     private var activeUserId: String? = null
 
     private var rawArticles: List<NewsArticle> = emptyList()
@@ -205,6 +209,18 @@ class AiPulseViewModel(application: Application) : AndroidViewModel(application)
 
     private val _adminAiRequests = MutableStateFlow<List<AdminAiRequest>>(emptyList())
     val adminAiRequests: StateFlow<List<AdminAiRequest>> = _adminAiRequests.asStateFlow()
+
+    private val _adminAiChats = MutableStateFlow<List<AdminAiChat>>(emptyList())
+    val adminAiChats: StateFlow<List<AdminAiChat>> = _adminAiChats.asStateFlow()
+
+    private val _adminAiChatMessages = MutableStateFlow<List<AdminAiChatMessage>>(emptyList())
+    val adminAiChatMessages: StateFlow<List<AdminAiChatMessage>> = _adminAiChatMessages.asStateFlow()
+
+    private val _selectedAdminAiChatId = MutableStateFlow<String?>(null)
+    val selectedAdminAiChatId: StateFlow<String?> = _selectedAdminAiChatId.asStateFlow()
+
+    private val _adminAiSubmissionError = MutableStateFlow<String?>(null)
+    val adminAiSubmissionError: StateFlow<String?> = _adminAiSubmissionError.asStateFlow()
 
     private val _isSubmittingAdminAi = MutableStateFlow(false)
     val isSubmittingAdminAi: StateFlow<Boolean> = _isSubmittingAdminAi.asStateFlow()
@@ -417,8 +433,27 @@ class AiPulseViewModel(application: Application) : AndroidViewModel(application)
                         _adminAiRequests.value = requests
                     }
             }
+            adminAiChatsListenerJob?.cancel()
+            adminAiChatsListenerJob = viewModelScope.launch {
+                repository.observeAdminAiChats()
+                    .catch { e -> Log.w("AiPulseVM", "observeAdminAiChats error", e) }
+                    .collect { chats ->
+                        _adminAiChats.value = chats
+                        val selected = _selectedAdminAiChatId.value
+                        if (selected == null || chats.none { it.id == selected }) {
+                            selectAdminAiChat(chats.firstOrNull()?.id)
+                        }
+                    }
+            }
         } else {
+            adminAiChatsListenerJob?.cancel()
+            adminAiChatsListenerJob = null
+            adminAiMessagesListenerJob?.cancel()
+            adminAiMessagesListenerJob = null
             _adminAiRequests.value = emptyList()
+            _adminAiChats.value = emptyList()
+            _adminAiChatMessages.value = emptyList()
+            _selectedAdminAiChatId.value = null
         }
     }
 
@@ -809,6 +844,10 @@ class AiPulseViewModel(application: Application) : AndroidViewModel(application)
         favoritesListenerJob = null
         adminAiListenerJob?.cancel()
         adminAiListenerJob = null
+        adminAiChatsListenerJob?.cancel()
+        adminAiChatsListenerJob = null
+        adminAiMessagesListenerJob?.cancel()
+        adminAiMessagesListenerJob = null
         commentsFetchJob?.cancel()
         commentsFetchJob = null
         activeUserId = null
@@ -827,6 +866,10 @@ class AiPulseViewModel(application: Application) : AndroidViewModel(application)
         _searchQuery.value = ""
         _searchFilterState.value = SearchFilterState()
         _adminAiRequests.value = emptyList()
+        _adminAiChats.value = emptyList()
+        _adminAiChatMessages.value = emptyList()
+        _selectedAdminAiChatId.value = null
+        _adminAiSubmissionError.value = null
         _isSubmittingAdminAi.value = false
         _statusBanner.value = null
         _lastHiddenArticleId.value = null
@@ -864,32 +907,81 @@ class AiPulseViewModel(application: Application) : AndroidViewModel(application)
 
     // ---- Admin AI Assistant & Confirmed Mutations via Firestore Queue (d0527102665@gmail.com only) ----
 
-    fun askAdminAi(question: String, article: NewsArticle? = null) {
+    fun askAdminAi(
+        question: String,
+        article: NewsArticle? = null,
+        onSubmitted: (() -> Unit)? = null,
+    ) {
         val clean = question.trim()
         if (clean.isEmpty() || _isSubmittingAdminAi.value) return
         val email = auth.currentUser?.email
         if (!email.equals(ADMIN_EMAIL, ignoreCase = true)) {
-            _statusBanner.value = "עוזר ה-AI זמין למנהל המערכת בלבד."
+            _adminAiSubmissionError.value = "עוזר ה-AI זמין למנהל המערכת בלבד."
+            _statusBanner.value = _adminAiSubmissionError.value
             return
         }
         if (!isNetworkAvailable()) {
             _isOffline.value = true
-            _statusBanner.value = "אין חיבור לאינטרנט לשליחת הבקשה לשרת."
+            _adminAiSubmissionError.value = "אין חיבור לאינטרנט לשליחת הבקשה לשרת."
+            _statusBanner.value = _adminAiSubmissionError.value
             return
         }
 
         viewModelScope.launch {
             _isSubmittingAdminAi.value = true
+            _adminAiSubmissionError.value = null
             val res = repository.submitAdminAiQuestion(
                 question = clean,
+                chatId = _selectedAdminAiChatId.value,
                 article = article,
             )
-            res.onSuccess {
+            res.onSuccess { submission ->
+                _selectedAdminAiChatId.value = submission.chatId
+                observeSelectedAdminAiChat(submission.chatId)
+                onSubmitted?.invoke()
                 _statusBanner.value = "הבקשה נשלחה לשרת. ה-AI חושב ויעדכן את התשובה אוטומטית (עד כ-5 דקות)."
             }.onFailure { err ->
-                _statusBanner.value = friendlyHebrewError(err, "לא הצלחנו לשלוח את השאלה לשרת.")
+                val message = friendlyHebrewError(err, "לא הצלחנו לשלוח את השאלה לשרת.")
+                _adminAiSubmissionError.value = message
+                _statusBanner.value = message
             }
             _isSubmittingAdminAi.value = false
+        }
+    }
+
+    fun selectAdminAiChat(chatId: String?) {
+        val validId = chatId?.takeIf { id -> _adminAiChats.value.any { it.id == id } }
+        _selectedAdminAiChatId.value = validId
+        observeSelectedAdminAiChat(validId)
+    }
+
+    private fun observeSelectedAdminAiChat(chatId: String?) {
+        adminAiMessagesListenerJob?.cancel()
+        _adminAiChatMessages.value = emptyList()
+        if (chatId.isNullOrBlank()) return
+        adminAiMessagesListenerJob = viewModelScope.launch {
+            repository.observeAdminAiChatMessages(chatId)
+                .catch { e -> Log.w("AiPulseVM", "observeAdminAiChatMessages error", e) }
+                .collect { messages -> _adminAiChatMessages.value = messages }
+        }
+    }
+
+    fun retryAdminAiMessage(content: String) {
+        askAdminAi(content)
+    }
+
+    fun deleteAdminAiChat(chatId: String) {
+        if (_isSubmittingAdminAi.value) {
+            _statusBanner.value = "ממתינים לסיום שליחת הודעת ה-AI."
+            return
+        }
+        viewModelScope.launch {
+            repository.deleteAdminAiChat(chatId).onSuccess {
+                if (_selectedAdminAiChatId.value == chatId) selectAdminAiChat(null)
+                _statusBanner.value = "השיחה נמחקה."
+            }.onFailure { error ->
+                _statusBanner.value = friendlyHebrewError(error, "לא הצלחנו למחוק את השיחה.")
+            }
         }
     }
 

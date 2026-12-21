@@ -11,14 +11,10 @@ permissions:
   id-token: write
   actions: write
 
-concurrency:
-  group: ai-pulse-admin-ai
-  cancel-in-progress: false
-
 jobs:
   process-admin-ai:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 12
 
     steps:
       - name: Checkout repository
@@ -39,7 +35,7 @@ jobs:
         working-directory: server
         run: npm install --omit=dev --no-audit --no-fund
 
-      - name: Process pending adminAiRequests
+      - name: Process pending adminAiRequests (up to 8 per run)
         working-directory: server
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}

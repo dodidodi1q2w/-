@@ -239,10 +239,12 @@
       "properties": {
         "type": { "type": "string", "enum": ["question", "action"] },
         "question": { "type": "string" },
+        "prompt": { "type": "string", "description": "Legacy-compatible alias for question." },
         "articleId": { "type": "string" },
         "articleContext": { "type": "string" },
         "adminEmail": { "type": "string" },
         "adminUid": { "type": "string" },
+        "requestedBy": { "type": "string", "description": "Legacy-compatible administrator identity." },
         "status": { "type": "string", "enum": ["pending", "processing", "done", "error"] },
         "approved": { "type": "boolean" },
         "actionType": {
@@ -251,7 +253,10 @@
         },
         "actionLabel": { "type": "string" },
         "commentId": { "type": "string" },
+        "chatId": { "type": "string", "description": "Optional adminAiChats document ID for a saved administrator conversation." },
+        "messageId": { "type": "string", "description": "Optional user message document ID updated by the queue processor." },
         "answer": { "type": "string" },
+        "response": { "type": "string", "description": "Legacy-compatible alias for answer." },
         "provider": { "type": "string" },
         "errorMessage": { "type": "string" },
         "suggestedActionType": { "type": "string" },
@@ -261,6 +266,34 @@
         "completedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["type", "question", "adminEmail", "adminUid", "status", "createdAt"]
+    },
+    "AdminAiChat": {
+      "title": "AdminAiChat",
+      "description": "Private saved conversation owned by the verified administrator.",
+      "type": "object",
+      "properties": {
+        "adminUid": { "type": "string" },
+        "title": { "type": "string", "maxLength": 120 },
+        "lastMessagePreview": { "type": "string", "maxLength": 240 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["adminUid", "title", "lastMessagePreview", "createdAt", "updatedAt"]
+    },
+    "AdminAiChatMessage": {
+      "title": "AdminAiChatMessage",
+      "description": "User prompt or server-generated response in a private admin conversation.",
+      "type": "object",
+      "properties": {
+        "role": { "type": "string", "enum": ["user", "assistant"] },
+        "content": { "type": "string", "maxLength": 12000 },
+        "status": { "type": "string", "enum": ["pending", "processing", "done", "error"] },
+        "errorMessage": { "type": "string" },
+        "requestId": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["role", "content", "status", "requestId", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -275,6 +308,14 @@
     "/adminAiRequests/{requestId}": {
       "schema": { "$ref": "#/entities/AdminAiRequest" },
       "description": "Private admin-only AI Q&A and confirmed management actions queue processed by GitHub Actions."
+    },
+    "/adminAiChats/{chatId}": {
+      "schema": { "$ref": "#/entities/AdminAiChat" },
+      "description": "Saved conversation threads readable only by the verified administrator."
+    },
+    "/adminAiChats/{chatId}/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/AdminAiChatMessage" },
+      "description": "Private administrator chat messages and live AI responses."
     },
     "/users/{userId}/favorites/{favoriteId}": {
       "schema": { "$ref": "#/entities/FavoriteItem" },

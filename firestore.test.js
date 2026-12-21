@@ -707,6 +707,19 @@ test("adminAiRequests restricts read/write/update solely to verified admin own r
     })
   );
 
+  await assertSucceeds(
+    adminDb.collection("adminAiRequests").doc("req_legacy").set({
+      prompt: "שאלה ממבנה ישן",
+      requestedBy: ADMIN_UID,
+      status: "pending",
+      createdAt: past,
+    })
+  );
+  await assertSucceeds(
+    adminDb.collection("adminAiRequests").where("requestedBy", "==", ADMIN_UID).get()
+  );
+  await assertFails(readerDb.collection("adminAiRequests").doc("req_legacy").get());
+
   // Verified admin can list & get own request; reader cannot
   await assertSucceeds(adminQuery(adminDb).get());
   await assertSucceeds(adminDb.collection("adminAiRequests").doc("req_q1").get());
@@ -780,6 +793,84 @@ test("adminAiRequests restricts read/write/update solely to verified admin own r
   // Non-admin cannot delete; verified admin can delete own request
   await assertFails(readerDb.collection("adminAiRequests").doc("req_q1").delete());
   await assertSucceeds(adminDb.collection("adminAiRequests").doc("req_q1").delete());
+});
+
+test("admin AI chat history is private to the verified administrator", async () => {
+  const past = new Date(Date.now() - 2000);
+  const ADMIN_UID = "admin_uid_001";
+  const ADMIN_EMAIL = "d0527102665@gmail.com";
+  const adminDb = testEnv.authenticatedContext(ADMIN_UID, {
+    email: ADMIN_EMAIL,
+    email_verified: true,
+  }).firestore();
+  const readerDb = testEnv.authenticatedContext(OTHER_UID, {
+    email: "reader@example.com",
+    email_verified: true,
+  }).firestore();
+  const unverifiedAdminDb = testEnv.authenticatedContext(ADMIN_UID, {
+    email: ADMIN_EMAIL,
+    email_verified: false,
+  }).firestore();
+
+  const chat = adminDb.collection("adminAiChats").doc("chat_1");
+  const message = chat.collection("messages").doc("message_1");
+  const batch = adminDb.batch();
+  batch.set(chat, {
+    adminUid: ADMIN_UID,
+    title: "סיכום מצב השרת",
+    lastMessagePreview: "מה מצב השרת?",
+    createdAt: past,
+    updatedAt: past,
+  });
+  batch.set(message, {
+    role: "user",
+    content: "מה מצב השרת?",
+    status: "pending",
+    errorMessage: "",
+    requestId: "request_1",
+    createdAt: past,
+    updatedAt: past,
+  });
+  batch.set(adminDb.collection("adminAiRequests").doc("request_1"), {
+    type: "question",
+    question: "מה מצב השרת?",
+    adminEmail: ADMIN_EMAIL,
+    adminUid: ADMIN_UID,
+    status: "pending",
+    chatId: "chat_1",
+    messageId: "message_1",
+    createdAt: past,
+  });
+  await assertSucceeds(batch.commit());
+
+  await assertSucceeds(adminDb.collection("adminAiChats").where("adminUid", "==", ADMIN_UID).get());
+  await assertSucceeds(chat.collection("messages").get());
+  await assertFails(readerDb.collection("adminAiChats").get());
+  await assertFails(readerDb.collection("adminAiChats").doc("chat_1").get());
+  await assertFails(readerDb.collection("adminAiChats").doc("chat_1").collection("messages").get());
+  await assertFails(unverifiedAdminDb.collection("adminAiChats").get());
+  await assertFails(
+    readerDb.collection("adminAiChats").doc("chat_hack").set({
+      adminUid: OTHER_UID,
+      title: "שיחה מזויפת",
+      lastMessagePreview: "לא מורשה",
+      createdAt: past,
+      updatedAt: past,
+    })
+  );
+  await assertFails(
+    chat.collection("messages").doc("assistant_hack").set({
+      role: "assistant",
+      content: "תשובה מזויפת",
+      status: "done",
+      errorMessage: "",
+      requestId: "request_2",
+      createdAt: past,
+      updatedAt: past,
+    })
+  );
+  await assertSucceeds(message.delete());
+  await assertSucceeds(chat.delete());
 });
 
 
