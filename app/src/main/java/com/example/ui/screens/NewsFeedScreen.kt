@@ -686,38 +686,6 @@ fun NewsFeedScreen(
                                     }
                                 }
 
-                                if (dailyBriefingArticles.isNotEmpty() &&
-                                    selectedCategory == NewsCategory.ALL &&
-                                    !hasActiveSearch
-                                ) {
-                                    item(key = "daily_briefing") {
-                                        DailyBriefingCard(
-                                            articles = dailyBriefingArticles,
-                                            readIds = readIds,
-                                            darkMode = darkMode,
-                                            onArticleClick = onArticleClick,
-                                        )
-                                    }
-                                }
-
-                                if (((readingProgress.lastArticleId.isNotBlank() &&
-                                        readingProgress.lastArticleTitle.isNotBlank()) || weeklyCount > 0) &&
-                                    selectedCategory == NewsCategory.ALL &&
-                                    !hasActiveSearch
-                                ) {
-                                    item(key = "continue_reading") {
-                                        ContinueReadingStrip(
-                                            title = readingProgress.lastArticleTitle,
-                                            weeklyCount = weeklyCount,
-                                            onClick = {
-                                                if (readingProgress.lastArticleId.isNotBlank()) {
-                                                    onResumeArticle(readingProgress.lastArticleId)
-                                                }
-                                            },
-                                        )
-                                    }
-                                }
-
                                 // Hero: Opaque elevated lead card + independent side headlines card
                                 item(key = "hero_lead_${lead.id}") {
                                     HeroWithHeadlinesSection(
@@ -747,6 +715,20 @@ fun NewsFeedScreen(
                                             isArticleSaved = isArticleSaved,
                                             onSaveClick = onSaveClick,
                                             onLongPress = { pendingHideArticle = it },
+                                        )
+                                    }
+                                }
+
+                                if (dailyBriefingArticles.isNotEmpty() &&
+                                    selectedCategory == NewsCategory.ALL &&
+                                    !hasActiveSearch
+                                ) {
+                                    item(key = "daily_briefing") {
+                                        DailyBriefingCard(
+                                            articles = dailyBriefingArticles,
+                                            readIds = readIds,
+                                            darkMode = darkMode,
+                                            onArticleClick = onArticleClick,
                                         )
                                     }
                                 }

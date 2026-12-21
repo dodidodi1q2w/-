@@ -9,21 +9,21 @@ val EditorialAccentDark = Color(0xFFE07E76)
 val EditorialAccentSoftLight = Color(0xFFF6EAEA)
 val EditorialAccentSoftDark = Color(0xFF352422)
 
-// Light mode — crisp white editorial cards over warm sunlit newsprint paper
-val LightBackground = Color(0xFFF4EFE6)     // Warm newsprint canvas
+// Light mode — clean white and very light gray editorial canvas
+val LightBackground = Color(0xFFF9F9FB)     // Crisp clean white/light gray canvas
 val LightSurface = Color(0xFFFFFFFF)        // Crisp white card/masthead surface
-val LightSurfaceMuted = Color(0xFFEBE4D7)   // Distinct warm sand feature band
-val LightTextPrimary = Color(0xFF141619)    // High-contrast ink
-val LightTextSecondary = Color(0xFF4F4B43)  // Clear warm slate gray
-val LightBorder = Color(0xFFD6CEC0)         // Crisp 1dp hairline rule
+val LightSurfaceMuted = Color(0xFFF0F1F5)   // Distinct feature band
+val LightTextPrimary = Color(0xFF111318)    // High-contrast ink
+val LightTextSecondary = Color(0xFF535865)  // Slate gray
+val LightBorder = Color(0xFFE2E4E9)         // Crisp 1dp hairline rule
 
-// Dark mode — restful deep newsroom slate (NOT muddy black) with distinct elevated cards
-val DarkBackground = Color(0xFF1F2227)      // Balanced slate-stone base
-val DarkSurface = Color(0xFF282C33)         // Elevated card & masthead surface
-val DarkSurfaceMuted = Color(0xFF333841)    // Secondary feature band / controls
-val DarkTextPrimary = Color(0xFFF6F4EE)     // Crisp warm white ink
-val DarkTextSecondary = Color(0xFFC8C4BA)   // Readable warm silver-gray
-val DarkBorder = Color(0xFF454B55)          // Visible hairline border
+// Dark mode — clean charcoal/slate black (NOT brown/beige)
+val DarkBackground = Color(0xFF121417)      // Deep clean charcoal base
+val DarkSurface = Color(0xFF1A1D23)         // Elevated card & masthead surface
+val DarkSurfaceMuted = Color(0xFF242832)    // Secondary feature band / controls
+val DarkTextPrimary = Color(0xFFF3F4F6)     // Crisp white ink
+val DarkTextSecondary = Color(0xFF9CA3AF)   // Readable silver-gray
+val DarkBorder = Color(0xFF2E3440)          // Visible hairline border
 
 // Editorial briefing banner (rich newsroom navy-slate)
 val TickerBackgroundLight = Color(0xFF1D3248)
