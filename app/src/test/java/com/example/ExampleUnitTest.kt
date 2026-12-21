@@ -1,16 +1,388 @@
 package com.example
 
+import com.example.data.ArticleDeduplicator
+import com.example.data.NewsArticle
+import com.example.data.NotificationPauseMode
+import com.example.data.NotificationSettings
+import com.example.data.ReaderTextSanitizer
+import com.example.data.RelatedArticlesFinder
+import com.example.data.SearchFilterState
+import com.example.data.SmartNewsSearch
+import com.example.data.TermExplanation
+import com.example.notifications.CLIENT_STANDARD_PUSH_SPACING_MS
+import com.example.notifications.FcmTopics
+import com.example.notifications.evaluateNotificationDispatch
+import com.example.notifications.normalizeNotificationTitleKey
 import org.junit.Assert.*
 import org.junit.Test
+import java.util.Base64
 
-/**
- * Example local unit test, which will execute on the development machine (host).
- *
- * See [testing documentation](http://d.android.com/tools/testing).
- */
 class ExampleUnitTest {
   @Test
-  fun addition_isCorrect() {
-    assertEquals(4, 2 + 2)
+  fun readerTextSanitizer_neutralizesPersonalAddressingWithoutTouchingUnrelatedWords() {
+    assertEquals("למה זה חשוב", ReaderTextSanitizer.clean("למה זה שווה לדודי"))
+    assertEquals("מה זה אומר למשתמשים", ReaderTextSanitizer.clean("מה זה אומר לדודי"))
+    assertEquals("לקוראים: עדכון חדש", ReaderTextSanitizer.clean("בשבילך, דודי: עדכון חדש"))
+    assertEquals("הסבר חשוב למשתמשים", ReaderTextSanitizer.clean("הסבר חשוב לדודי"))
+    // Does not corrupt substrings inside other words like "דודים"
+    assertEquals("דודים במפעל", ReaderTextSanitizer.clean("דודים במפעל"))
+  }
+
+  @Test
+  fun newsArticle_sanitizedDisplayCopy_cleansTermsAndFields() {
+    val dirty = NewsArticle(
+      id = "a1",
+      title = "חדשות AI לדודי",
+      summary = "מה זה אומר לדודי ביום יום",
+      bodyMarkdown = "## למה זה שווה לדודי\nתוכן מקצועי.",
+      opinionSummary = "תגובות חזקות עבור דודי",
+      terms = listOf(TermExplanation("מודל", "הסבר קצר לדודי")),
+      videoId = "dQw4w9WgXcQ",
+      videoDurationSec = 185,
+    )
+    val clean = dirty.sanitizedDisplayCopy()
+    assertFalse(clean.title.contains("דודי"))
+    assertFalse(clean.summary.contains("דודי"))
+    assertFalse(clean.bodyMarkdown.contains("דודי"))
+    assertFalse(clean.opinionSummary.contains("דודי"))
+    assertFalse(clean.terms.first().simple.contains("דודי"))
+    assertTrue(clean.hasValidYouTubeVideo)
+    assertEquals("3:05", clean.videoDurationLabel)
+    assertEquals("https://www.youtube.com/watch?v=dQw4w9WgXcQ", clean.videoWatchUrl)
+  }
+
+  @Test
+  fun newsArticle_rejectsInvalidYouTubeIds() {
+    assertFalse(NewsArticle(videoId = "").hasValidYouTubeVideo)
+    assertFalse(NewsArticle(videoId = "short").hasValidYouTubeVideo)
+    assertFalse(NewsArticle(videoId = "abc<script>").hasValidYouTubeVideo)
+    assertTrue(NewsArticle(videoId = "abcdefghijk").hasValidYouTubeVideo)
+  }
+
+  @Test
+  fun smartSearch_preservesNewestFirstOrderingWhenNoQuery() {
+    val older = NewsArticle(id = "old", title = "כתבה ישנה", importance = 10, publishedAtMs = 1_000L)
+    val newer = NewsArticle(id = "new", title = "כתבה חדשה", importance = 4, publishedAtMs = 9_000L)
+    val mid = NewsArticle(id = "mid", title = "כתבה ביניים", importance = 7, publishedAtMs = 5_000L)
+
+    val ordered = SmartNewsSearch.applyFiltersAndSearch(
+      articles = listOf(older, mid, newer),
+      rawQuery = "",
+      filterState = SearchFilterState(),
+      nowMs = 10_000L,
+    )
+
+    assertEquals(listOf("new", "mid", "old"), ordered.map { it.id })
+  }
+
+  @Test
+  fun relatedArticlesFinder_ranksRelatedWithoutCurrentOrDuplicates() {
+    val now = 1_760_000_000_000L
+    val current = NewsArticle(
+      id = "cur",
+      title = "OpenAI משיקה מודל GPT חדש למהירות",
+      summary = "עדכון משמעותי ב-ChatGPT עבור מפתחים",
+      category = "models",
+      sourceName = "TechCrunch",
+      sourceUrl = "https://example.com/cur",
+      publishedAtMs = now,
+      terms = listOf(TermExplanation("GPT", "מודל שפה")),
+    )
+    val strongMatch = NewsArticle(
+      id = "rel1",
+      title = "מדריך עבודה עם GPT וכלים מ-OpenAI",
+      summary = "שיפורים בביצועי OpenAI",
+      category = "models",
+      sourceName = "The Verge",
+      sourceUrl = "https://example.com/rel1",
+      publishedAtMs = now - 10_000L,
+      terms = listOf(TermExplanation("GPT", "מודל")),
+    )
+    val categoryMatch = NewsArticle(
+      id = "rel2",
+      title = "פריצת דרך במודלים פתוחים למפתחים",
+      summary = "סקירת מודלים חדשה",
+      category = "models",
+      sourceName = "VentureBeat",
+      sourceUrl = "https://example.com/rel2",
+      publishedAtMs = now - 20_000L,
+    )
+    val unrelated = NewsArticle(
+      id = "unrel",
+      title = "טלסקופ חדש מצלם גלקסיה רחוקה",
+      summary = "אסטרונומיה ומדע בחלל",
+      category = "wonder",
+      sourceName = "NASA",
+      sourceUrl = "https://example.com/unrel",
+      publishedAtMs = now - 5_000L,
+    )
+
+    val related = RelatedArticlesFinder.findRelated(
+      current = current,
+      candidates = listOf(current, unrelated, categoryMatch, strongMatch),
+      maxCount = 3,
+      nowMs = now,
+    )
+
+    assertEquals(listOf("rel1", "rel2"), related.map { it.id })
+    assertFalse(related.any { it.id == "cur" || it.id == "unrel" })
+  }
+
+  @Test
+  fun notificationDispatch_preventsFloodingAndDuplicatesWhileAllowingBreaking() {
+    val now = 1_760_000_000_000L // Deterministic weekday timestamp
+    val base = NotificationSettings(
+      newsTopicEnabled = true,
+      wonderTopicEnabled = true,
+      shabbatQuietEnabled = false,
+      quietHoursEnabled = false,
+      dailyLimit = 10,
+      notificationsSentToday = 1,
+      sentArticleIds = setOf("seen-id"),
+      sentNotifTitleKeys = setOf(normalizeNotificationTitleKey("מבזק · מודל כפול חשוב")),
+      lastNotifPostedAtMs = now - 3 * 60 * 1000L, // 3 min ago (< 12 min standard spacing)
+    )
+
+    // Duplicate ID suppressed
+    assertFalse(
+      evaluateNotificationDispatch(
+        settings = base,
+        topic = FcmTopics.NEWS,
+        articleId = "seen-id",
+        title = "כותרת חדשה",
+        isBreakingOrMajor = true,
+        isResearch = false,
+        nowMs = now,
+      ).shouldDeliver
+    )
+
+    // Duplicate title suppressed
+    assertFalse(
+      evaluateNotificationDispatch(
+        settings = base,
+        topic = FcmTopics.NEWS,
+        articleId = "new-id",
+        title = "מודל כפול חשוב",
+        isBreakingOrMajor = true,
+        isResearch = false,
+        nowMs = now,
+      ).shouldDeliver
+    )
+
+    // Non-breaking alert spaced < 12 min is suppressed to avoid flooding
+    assertFalse(
+      evaluateNotificationDispatch(
+        settings = base,
+        topic = FcmTopics.NEWS,
+        articleId = "routine-id",
+        title = "כתבה רגילה",
+        isBreakingOrMajor = false,
+        isResearch = false,
+        nowMs = now,
+      ).shouldDeliver
+    )
+
+    // Breaking/major news still delivers
+    val breakingDecision = evaluateNotificationDispatch(
+      settings = base,
+      topic = FcmTopics.NEWS,
+      articleId = "breaking-id",
+      title = "מודל פורץ דרך הוכרז",
+      isBreakingOrMajor = true,
+      isResearch = false,
+      nowMs = now,
+    )
+    assertTrue(breakingDecision.shouldDeliver)
+    assertFalse(breakingDecision.silentAlert)
+
+    // Urgent burst within 90 seconds delivers silently
+    val burstSettings = base.copy(lastNotifPostedAtMs = now - 30_000L)
+    val burstDecision = evaluateNotificationDispatch(
+      settings = burstSettings,
+      topic = FcmTopics.NEWS,
+      articleId = "burst-id",
+      title = "מבזק נוסף דחוף",
+      isBreakingOrMajor = true,
+      isResearch = false,
+      nowMs = now,
+    )
+    assertTrue(burstDecision.shouldDeliver)
+    assertTrue(burstDecision.silentAlert)
+
+    // Pause mode suppresses all alerts
+    val paused = base.copy(pauseMode = NotificationPauseMode.OFF, lastNotifPostedAtMs = 0L)
+    assertFalse(
+      evaluateNotificationDispatch(
+        settings = paused,
+        topic = FcmTopics.NEWS,
+        articleId = "any",
+        title = "מבזק דחוף",
+        isBreakingOrMajor = true,
+        isResearch = true,
+        nowMs = now,
+      ).shouldDeliver
+    )
+  }
+
+  @Test
+  fun articleDeduplicator_normalizesGoogleNewsAmpAndTrackingUrls() {
+    val canonical = "https://techcrunch.com/2026/12/20/openai-gpt5-release"
+    val ampVariant = "https://m.techcrunch.com/2026/12/20/openai-gpt5-release/amp/?utm_source=rss&fbclid=abc123&gclid=xyz"
+    val rawProtoPayload = byteArrayOf(0x08, 0x13, 0x22) +
+      "https://techcrunch.com/2026/12/20/openai-gpt5-release?utm_medium=social".toByteArray(Charsets.ISO_8859_1)
+    val b64 = Base64.getUrlEncoder().withoutPadding().encodeToString(rawProtoPayload)
+    val gnewsUrl = "https://news.google.com/rss/articles/$b64?oc=5"
+
+    assertEquals(canonical, ArticleDeduplicator.normalizeUrlKey(canonical))
+    assertEquals(canonical, ArticleDeduplicator.normalizeUrlKey(ampVariant))
+    assertEquals(canonical, ArticleDeduplicator.normalizeUrlKey(gnewsUrl))
+  }
+
+  @Test
+  fun articleDeduplicator_collapsesCrossSourceParaphrasedDuplicatesKeepingRichestCopy() {
+    val now = 1_760_000_000_000L
+    val thinGnews = NewsArticle(
+      id = "g1",
+      title = "OpenAI השיקה רשמית את GPT-5 עבור מפתחים",
+      sourceTitle = "OpenAI officially launches GPT-5 model",
+      summary = "עדכון חדש של OpenAI זמין עכשיו.",
+      bodyMarkdown = "פסקה קצרה.",
+      sourceName = "Google News",
+      sourceUrl = "https://news.google.com/rss/articles/CBMfake1",
+      imageUrl = "https://images.unsplash.com/photo-1677442136019-21780ecad995?w=1080",
+      importance = 7,
+      publishedAtMs = now,
+    )
+    val richDirect = NewsArticle(
+      id = "tc1",
+      title = "אופן אי איי משיקה את מודל הדגל GPT-5 לכלל המשתמשים",
+      sourceTitle = "OpenAI unveils flagship GPT-5 with faster coding tools",
+      summary = "מודל השפה החדש מביא שיפור משמעותי בקוד ובזמן התגובה עבור מפתחים וארגונים.",
+      bodyMarkdown = "פירוט מלא ומקצועי על ההשקה, ביצועים, מחירים וזמינות לכל המפתחים. ".repeat(12),
+      sourceName = "TechCrunch",
+      sourceUrl = "https://techcrunch.com/2026/12/20/openai-gpt5",
+      imageUrl = "https://cdn.techcrunch.com/uploads/gpt5-hero.jpg?w=1200",
+      importance = 9,
+      publishedAtMs = now - 60_000L,
+    )
+    val thirdOutlet = NewsArticle(
+      id = "vb1",
+      title = "דיווח: המודל GPT-5 הושק על ידי OpenAI היום",
+      sourceTitle = "OpenAI rolls out GPT-5 today",
+      summary = "עדכון קצר מהמערכת.",
+      sourceName = "VentureBeat",
+      sourceUrl = "https://venturebeat.com/ai/gpt-5-release",
+      importance = 6,
+      publishedAtMs = now - 120_000L,
+    )
+    val distinctStory = NewsArticle(
+      id = "nasa1",
+      title = "טלסקופ ווב תיעד גלקסיה עתיקה במרחק שיא",
+      sourceTitle = "James Webb telescope spots distant early galaxy",
+      summary = "תגלית מדעית חדשה בחלל העמוק.",
+      category = "wonder",
+      sourceName = "NASA",
+      sourceUrl = "https://science.nasa.gov/webb-galaxy",
+      imageUrl = "https://science.nasa.gov/images/webb-galaxy.jpg",
+      importance = 8,
+      publishedAtMs = now - 30_000L,
+    )
+
+    val deduped = ArticleDeduplicator.deduplicate(listOf(thinGnews, richDirect, thirdOutlet, distinctStory))
+    assertEquals(2, deduped.size)
+    // Should preserve richest GPT-5 copy (tc1) and newest timestamp, plus distinct NASA story
+    val gptEntry = deduped.first { it.id == "tc1" }
+    assertEquals(now, gptEntry.publishedAtMs)
+    assertTrue(deduped.any { it.id == "nasa1" })
+  }
+
+  @Test
+  fun articleDeduplicator_handlesFallbackVsRealImagesSafely() {
+    val now = 1_760_000_000_000L
+    // Same real image URL with different resize query params -> collapsed
+    val sameImgA = NewsArticle(
+      id = "imgA",
+      title = "עדכון ראשון במחקר רובוטיקה",
+      sourceUrl = "https://example.com/a",
+      imageUrl = "https://cdn.example.org/photos/robot-arm.jpg?w=800&q=80",
+      publishedAtMs = now,
+    )
+    val sameImgB = NewsArticle(
+      id = "imgB",
+      title = "סיקור נוסף מאתר טכנולוגי אחר",
+      sourceUrl = "https://other.example.net/b",
+      imageUrl = "https://cdn.example.org/photos/robot-arm.jpg?w=1600&auto=format",
+      publishedAtMs = now - 10_000L,
+    )
+    assertEquals(1, ArticleDeduplicator.deduplicate(listOf(sameImgA, sameImgB)).size)
+
+    // Same Unsplash fallback photo across unrelated stories -> NOT collapsed
+    val fallbackUrl = "https://images.unsplash.com/photo-1677442136019-21780ecad995?w=1080&q=80"
+    val story1 = NewsArticle(
+      id = "fb1",
+      title = "אנבידיה מכריזה על שבב חדש לשרתי נתונים",
+      sourceUrl = "https://example.com/nvidia",
+      imageUrl = fallbackUrl,
+      publishedAtMs = now,
+    )
+    val story2 = NewsArticle(
+      id = "fb2",
+      title = "מיקרוסופט מרחיבה כלי אבטחה ארגוניים בענן",
+      sourceUrl = "https://example.com/microsoft",
+      imageUrl = fallbackUrl,
+      publishedAtMs = now - 10_000L,
+    )
+    assertEquals(2, ArticleDeduplicator.deduplicate(listOf(story1, story2)).size)
+  }
+
+  @Test
+  fun smartSearchAndRelatedFinder_neverReturnDuplicateStories() {
+    val now = 1_760_000_000_000L
+    val current = NewsArticle(
+      id = "cur",
+      title = "אנתרופיק משיקה את Claude 4 למפתחים",
+      sourceTitle = "Anthropic launches Claude 4",
+      summary = "מודל Claude 4 זמין עכשיו עם חלון הקשר מורחב",
+      category = "models",
+      sourceName = "Anthropic",
+      sourceUrl = "https://anthropic.com/news/claude-4",
+      publishedAtMs = now,
+    )
+    val sameStoryVariant = NewsArticle(
+      id = "cur_dupe",
+      title = "מודל Claude 4 של Anthropic הושק היום למפתחים",
+      sourceTitle = "Anthropic unveils Claude 4 model",
+      summary = "זמין מהיום למפתחים",
+      category = "models",
+      sourceName = "The Verge",
+      sourceUrl = "https://theverge.com/anthropic-claude-4",
+      publishedAtMs = now - 5_000L,
+    )
+    val genuinelyRelated = NewsArticle(
+      id = "rel_real",
+      title = "השוואת כלי פיתוח ו-Claude לסוכני קוד אוטונומיים",
+      summary = "מדריך עומק לכלי תכנות של אנתרופיק",
+      category = "models",
+      sourceName = "InfoQ",
+      sourceUrl = "https://infoq.com/claude-coding-agents",
+      publishedAtMs = now - 10_000L,
+    )
+
+    val searchResults = SmartNewsSearch.applyFiltersAndSearch(
+      articles = listOf(current, sameStoryVariant, genuinelyRelated),
+      rawQuery = "",
+      filterState = SearchFilterState(),
+      nowMs = now,
+    )
+    assertEquals(2, searchResults.size)
+
+    val related = RelatedArticlesFinder.findRelated(
+      current = current,
+      candidates = listOf(current, sameStoryVariant, genuinelyRelated),
+      maxCount = 3,
+      nowMs = now,
+    )
+    assertEquals(listOf("rel_real"), related.map { it.id })
   }
 }
+

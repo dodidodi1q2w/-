@@ -47,7 +47,8 @@ import coil.compose.SubcomposeAsyncImage
 import coil.compose.SubcomposeAsyncImageContent
 import com.example.BuildConfig
 import com.example.data.ADMIN_EMAIL
-import com.example.ui.theme.EditorialCorner
+import com.example.ui.theme.EditorialDialogCorner
+import com.example.ui.theme.EditorialPanelCorner
 import com.example.ui.theme.HeeboFontFamily
 import com.google.firebase.auth.FirebaseUser
 
@@ -160,9 +161,8 @@ fun AccountAvatarMenu(
         DropdownMenu(
             expanded = expanded,
             onDismissRequest = { expanded = false },
-            modifier = Modifier
-                .background(MaterialTheme.colorScheme.surface)
-                .border(1.dp, MaterialTheme.colorScheme.outline, EditorialCorner),
+            shape = EditorialPanelCorner,
+            containerColor = MaterialTheme.colorScheme.surface,
         ) {
             // Account header row
             Row(
@@ -277,7 +277,7 @@ fun AccountAvatarMenu(
     if (showAccountDialog) {
         AlertDialog(
             onDismissRequest = { showAccountDialog = false },
-            shape = EditorialCorner,
+            shape = EditorialDialogCorner,
             containerColor = MaterialTheme.colorScheme.surface,
             title = { Text("החשבון שלי") },
             text = {
@@ -329,7 +329,7 @@ fun AccountAvatarMenu(
     if (showClearCacheConfirm) {
         AlertDialog(
             onDismissRequest = { showClearCacheConfirm = false },
-            shape = EditorialCorner,
+            shape = EditorialDialogCorner,
             containerColor = MaterialTheme.colorScheme.surface,
             title = { Text("ניקוי כתבות מהמכשיר") },
             text = {

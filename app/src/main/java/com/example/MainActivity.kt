@@ -47,6 +47,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -67,6 +68,9 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.credentials.CredentialManager
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.auth.signOutUser
@@ -83,7 +87,8 @@ import com.example.ui.screens.FavoritesScreen
 import com.example.ui.screens.NewsFeedScreen
 import com.example.ui.screens.NotificationSettingsScreen
 import com.example.ui.theme.AiPulseTheme
-import com.example.ui.theme.EditorialCorner
+import com.example.ui.theme.EditorialDialogCorner
+import com.example.ui.theme.EditorialPillCorner
 import com.example.viewmodel.AiPulseViewModel
 import com.google.firebase.Firebase
 import com.google.firebase.auth.auth
@@ -177,6 +182,8 @@ private fun AiPulseRoot(
     val notificationSettings by viewModel.notificationSettings.collectAsStateWithLifecycle()
     val articlesState by viewModel.articlesState.collectAsStateWithLifecycle()
     val filteredArticles by viewModel.filteredArticles.collectAsStateWithLifecycle()
+    val newSinceLastVisitArticles by viewModel.newSinceLastVisitArticles.collectAsStateWithLifecycle()
+    val relatedArticles by viewModel.relatedArticles.collectAsStateWithLifecycle()
     val breakingHeadlines by viewModel.breakingHeadlines.collectAsStateWithLifecycle()
     val dailyBriefingArticles by viewModel.dailyBriefingArticles.collectAsStateWithLifecycle()
     val mostReadArticles by viewModel.mostReadArticles.collectAsStateWithLifecycle()
@@ -184,21 +191,46 @@ private fun AiPulseRoot(
     val glossaryTerms by viewModel.glossaryTerms.collectAsStateWithLifecycle()
     val selectedCategory by viewModel.selectedCategory.collectAsStateWithLifecycle()
     val searchQuery by viewModel.searchQuery.collectAsStateWithLifecycle()
+    val searchFilterState by viewModel.searchFilterState.collectAsStateWithLifecycle()
+    val availableSources by viewModel.availableSources.collectAsStateWithLifecycle()
+    val searchSuggestions by viewModel.searchSuggestions.collectAsStateWithLifecycle()
+    val recentSearches by viewModel.recentSearches.collectAsStateWithLifecycle()
     val selectedArticle by viewModel.selectedArticle.collectAsStateWithLifecycle()
     val favoritesState by viewModel.favoritesState.collectAsStateWithLifecycle()
     val adminUsersState by viewModel.adminUsersState.collectAsStateWithLifecycle()
     val serverHealthState by viewModel.serverHealthState.collectAsStateWithLifecycle()
+    val adminReportsState by viewModel.adminReportsState.collectAsStateWithLifecycle()
+    val isSubmittingReport by viewModel.isSubmittingReport.collectAsStateWithLifecycle()
+    val adminChatMessages by viewModel.adminChatMessages.collectAsStateWithLifecycle()
+    val isAdminAiLoading by viewModel.isAdminAiLoading.collectAsStateWithLifecycle()
     val commentsState by viewModel.commentsState.collectAsStateWithLifecycle()
     val commentsCount by viewModel.commentsCount.collectAsStateWithLifecycle()
     val commentsHasMore by viewModel.commentsHasMore.collectAsStateWithLifecycle()
     val isLoadingMoreComments by viewModel.isLoadingMoreComments.collectAsStateWithLifecycle()
     val isPostingComment by viewModel.isPostingComment.collectAsStateWithLifecycle()
     val lastUpdatedLabel by viewModel.lastUpdatedLabel.collectAsStateWithLifecycle()
+    val lastSyncedFullLabel by viewModel.lastSyncedFullLabel.collectAsStateWithLifecycle()
+    val isOffline by viewModel.isOffline.collectAsStateWithLifecycle()
     val isRefreshing by viewModel.isRefreshing.collectAsStateWithLifecycle()
     val isLoadingMore by viewModel.isLoadingMore.collectAsStateWithLifecycle()
     val hasMoreArticles by viewModel.hasMoreArticles.collectAsStateWithLifecycle()
     val statusBanner by viewModel.statusBanner.collectAsStateWithLifecycle()
     val lastHiddenArticleId by viewModel.lastHiddenArticleId.collectAsStateWithLifecycle()
+
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_START -> viewModel.onAppForegrounded()
+                Lifecycle.Event.ON_STOP -> viewModel.onAppBackgrounded()
+                else -> {}
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
 
     val currentUser = Firebase.auth.currentUser
     val isAdminUser = currentUser?.email?.equals(ADMIN_EMAIL, ignoreCase = true) == true
@@ -298,6 +330,8 @@ private fun AiPulseRoot(
                 ) {
                     ArticleReaderScreen(
                         article = article,
+                        relatedArticles = relatedArticles,
+                        readArticleIds = readingProgress.readArticleIds,
                         darkMode = resolvedDark,
                         isSaved = viewModel.isArticleSaved(article),
                         initialScrollFraction = savedScroll,
@@ -306,8 +340,18 @@ private fun AiPulseRoot(
                         commentsHasMore = commentsHasMore,
                         isLoadingMoreComments = isLoadingMoreComments,
                         isPostingComment = isPostingComment,
+                        isSubmittingReport = isSubmittingReport,
                         currentUserUid = currentUser?.uid,
                         isAdmin = isAdminUser,
+                        isAdminWorkerConfigured = viewModel.isAdminWorkerConfigured,
+                        adminChatMessages = adminChatMessages,
+                        isAdminAiLoading = isAdminAiLoading,
+                        onAskAdminAi = viewModel::askAdminAi,
+                        onConfirmAdminAction = viewModel::executeConfirmedAdminAction,
+                        onOpenRelatedArticle = viewModel::openArticle,
+                        onSubmitMistakeReport = { reason, details, onSubmitted ->
+                            viewModel.submitArticleReport(article, reason, details, onSubmitted)
+                        },
                         onPostComment = { text, onPosted -> viewModel.postComment(article.id, text, onPosted) },
                         onDeleteComment = { commentId -> viewModel.deleteComment(article.id, commentId) },
                         onLoadMoreComments = viewModel::loadMoreComments,
@@ -335,6 +379,14 @@ private fun AiPulseRoot(
                     AdminUsersScreen(
                         usersState = adminUsersState,
                         serverHealthState = serverHealthState,
+                        reportsState = adminReportsState,
+                        isAdminWorkerConfigured = viewModel.isAdminWorkerConfigured,
+                        adminChatMessages = adminChatMessages,
+                        isAdminAiLoading = isAdminAiLoading,
+                        onAskAdminAi = { question -> viewModel.askAdminAi(question, null) },
+                        onConfirmAdminAction = viewModel::executeConfirmedAdminAction,
+                        onUpdateReportStatus = viewModel::updateReportStatusForAdmin,
+                        onDeleteReport = viewModel::deleteReportForAdmin,
                         onRefresh = viewModel::loadAdminUsers,
                         onBack = { overlayScreen = OverlayScreen.NONE },
                     )
@@ -360,6 +412,11 @@ private fun AiPulseRoot(
                         onSetNewsTopic = viewModel::setNewsTopicEnabled,
                         onSetMorningDigest = viewModel::setMorningDigestEnabled,
                         onSetWonderTopic = viewModel::setWonderTopicEnabled,
+                        onSetImportantOnly = viewModel::setImportantOnlyNotifications,
+                        onPauseOneHour = viewModel::pauseNotificationsForOneHour,
+                        onPauseUntilMorning = viewModel::pauseNotificationsUntilTomorrowMorning,
+                        onTurnOffUntilReenabled = viewModel::turnOffNotificationsUntilReenabled,
+                        onResumeNotifications = viewModel::resumeAllNotifications,
                         onSetDailyLimit = viewModel::setDailyLimit,
                         onSetQuietHoursEnabled = viewModel::setQuietHoursEnabled,
                         onSetQuietStart = viewModel::setQuietStartTime,
@@ -486,6 +543,7 @@ private fun AiPulseRoot(
                                     currentUser = currentUser,
                                     articlesState = articlesState,
                                     filteredArticles = filteredArticles,
+                                    newSinceLastVisitArticles = newSinceLastVisitArticles,
                                     breakingHeadlines = breakingHeadlines,
                                     dailyBriefingArticles = dailyBriefingArticles,
                                     mostReadArticles = mostReadArticles,
@@ -493,10 +551,16 @@ private fun AiPulseRoot(
                                     glossaryTerms = glossaryTerms,
                                     selectedCategory = selectedCategory,
                                     searchQuery = searchQuery,
+                                    searchFilterState = searchFilterState,
+                                    availableSources = availableSources,
+                                    searchSuggestions = searchSuggestions,
+                                    recentSearches = recentSearches,
                                     selectedInterests = selectedInterests,
                                     onboardingDone = onboardingDone,
                                     readingProgress = readingProgress,
                                     lastUpdatedLabel = lastUpdatedLabel,
+                                    lastSyncedFullLabel = lastSyncedFullLabel,
+                                    isOffline = isOffline,
                                     isRefreshing = isRefreshing,
                                     isLoadingMore = isLoadingMore,
                                     hasMoreArticles = hasMoreArticles,
@@ -504,6 +568,10 @@ private fun AiPulseRoot(
                                     isArticleSaved = { viewModel.isArticleSaved(it) },
                                     onSelectCategory = viewModel::selectCategory,
                                     onSearchQueryChange = viewModel::setSearchQuery,
+                                    onSubmitSearch = viewModel::submitSearchQuery,
+                                    onDateFilterChange = viewModel::setSearchDateFilter,
+                                    onSourceFilterChange = viewModel::setSearchSourceFilter,
+                                    onClearRecentSearches = viewModel::clearRecentSearches,
                                     onToggleInterest = viewModel::toggleInterest,
                                     onCompleteOnboarding = viewModel::completeInterestOnboarding,
                                     onArticleClick = viewModel::openArticle,
@@ -538,7 +606,7 @@ private fun AiPulseRoot(
                 viewModel.markPermissionPromptShown()
                 showPermissionDialog = false
             },
-            shape = EditorialCorner,
+            shape = EditorialDialogCorner,
             title = { Text("התראות") },
             text = {
                 Text(
@@ -554,7 +622,7 @@ private fun AiPulseRoot(
                             notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
                         }
                     },
-                    shape = EditorialCorner,
+                    shape = EditorialPillCorner,
                     colors = ButtonDefaults.buttonColors(
                         containerColor = MaterialTheme.colorScheme.onBackground,
                         contentColor = MaterialTheme.colorScheme.background,

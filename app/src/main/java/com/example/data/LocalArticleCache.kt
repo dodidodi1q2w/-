@@ -60,6 +60,13 @@ class LocalArticleCache(context: Context) {
                         termsList.add(TermExplanation(term, simple))
                     }
                 }
+                val opSources = mutableListOf<String>()
+                val opArr = obj.optJSONArray("opinionSources") ?: JSONArray()
+                for (j in 0 until opArr.length()) {
+                    val src = opArr.optString(j)
+                    if (src.isNotBlank()) opSources.add(src)
+                }
+
                 val article = NewsArticle(
                     id = obj.optString("id"),
                     title = obj.optString("title"),
@@ -67,7 +74,21 @@ class LocalArticleCache(context: Context) {
                     bodyMarkdown = obj.optString("bodyMarkdown"),
                     category = obj.optString("category", "ai"),
                     importance = obj.optInt("importance", 5),
+                    isNewModel = obj.optBoolean("isNewModel", false),
+                    isNewTool = obj.optBoolean("isNewTool", false),
+                    isResearch = obj.optBoolean("isResearch", false),
+                    isBeautiful = obj.optBoolean("isBeautiful", false),
+                    opinionSummary = obj.optString("opinionSummary"),
+                    opinionSentiment = obj.optString("opinionSentiment"),
+                    opinionSources = opSources,
+                    videoId = obj.optString("videoId"),
+                    videoTitle = obj.optString("videoTitle"),
+                    videoChannel = obj.optString("videoChannel"),
+                    videoThumbnailUrl = obj.optString("videoThumbnailUrl"),
+                    videoDurationSec = obj.optInt("videoDurationSec", 0),
                     sourceName = obj.optString("sourceName"),
+                    sourceTitle = obj.optString("sourceTitle"),
+                    storyKey = obj.optString("storyKey"),
                     sourceUrl = obj.optString("sourceUrl"),
                     imageUrl = obj.optString("imageUrl"),
                     imageCredit = obj.optString("imageCredit"),
@@ -77,7 +98,7 @@ class LocalArticleCache(context: Context) {
                     publishedTimeLabel = obj.optString("publishedTimeLabel"),
                     terms = termsList,
                     notified = obj.optBoolean("notified", false),
-                )
+                ).sanitizedDisplayCopy()
                 if (article.id.isNotBlank() && article.title.isNotBlank() && article.hasValidSourceUrl) {
                     parsed.add(article)
                 }
@@ -121,14 +142,13 @@ class LocalArticleCache(context: Context) {
 
     private fun prune(articles: List<NewsArticle>): Pair<List<NewsArticle>, Int> {
         val cutoffMs = System.currentTimeMillis() - CACHE_RETENTION_MS
-        val deduped = articles
-            .filter { it.id.isNotBlank() && it.hasValidSourceUrl }
-            .distinctBy { it.id }
-            .sortedByDescending { it.publishedAtMs }
+        val deduped = ArticleDeduplicator.deduplicate(
+            articles.filter { it.id.isNotBlank() && it.hasValidSourceUrl }
+        )
 
         val fresh = deduped.filter { it.publishedAtMs == 0L || it.publishedAtMs >= cutoffMs }
         val capped = fresh.take(MAX_CACHED_ARTICLES)
-        val removed = (deduped.size - capped.size).coerceAtLeast(0)
+        val removed = (articles.size - capped.size).coerceAtLeast(0)
         return capped to removed
     }
 
@@ -154,7 +174,23 @@ class LocalArticleCache(context: Context) {
                     put("bodyMarkdown", a.bodyMarkdown)
                     put("category", a.category)
                     put("importance", a.importance)
+                    put("isNewModel", a.isNewModel)
+                    put("isNewTool", a.isNewTool)
+                    put("isResearch", a.isResearch)
+                    put("isBeautiful", a.isBeautiful)
+                    put("opinionSummary", a.opinionSummary)
+                    put("opinionSentiment", a.opinionSentiment)
+                    val opArr = JSONArray()
+                    a.opinionSources.forEach { opArr.put(it) }
+                    put("opinionSources", opArr)
+                    put("videoId", a.videoId)
+                    put("videoTitle", a.videoTitle)
+                    put("videoChannel", a.videoChannel)
+                    put("videoThumbnailUrl", a.videoThumbnailUrl)
+                    put("videoDurationSec", a.videoDurationSec)
                     put("sourceName", a.sourceName)
+                    put("sourceTitle", a.sourceTitle)
+                    put("storyKey", a.storyKey)
                     put("sourceUrl", a.sourceUrl)
                     put("imageUrl", a.imageUrl)
                     put("imageCredit", a.imageCredit)

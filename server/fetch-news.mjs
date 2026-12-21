@@ -3,6 +3,19 @@ import { initializeApp, cert } from "firebase-admin/app";
 import { getFirestore, FieldValue } from "firebase-admin/firestore";
 import { getMessaging } from "firebase-admin/messaging";
 import Parser from "rss-parser";
+import {
+  FRESH_CANDIDATE_MAX_AGE_MS,
+  FALLBACK_IMAGES,
+  articleRichnessScore,
+  buildStoryFingerprint,
+  docIdForUrl,
+  isRelevantCandidate,
+  isSameStory,
+  normalizeImageKey,
+  normalizeTitle,
+  normalizeUrl,
+  titleSimilarity,
+} from "./dedup-utils.mjs";
 
 // ---------------------------------------------------------------------------
 // Configuration (ALL secrets come strictly from GitHub Actions Secrets / env)
@@ -23,11 +36,27 @@ const MAX_ARTICLE_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 const MAX_FUTURE_SKEW_MS = 15 * 60 * 1000;
 const IMAGE_CHECK_TIMEOUT_MS = Number(process.env.IMAGE_CHECK_TIMEOUT_MS || "5000");
 const MAINTENANCE_INTERVAL_MS = 6 * 60 * 60 * 1000; // Every 6 hours (Spark low-quota)
-const MAINTENANCE_BATCH_LIMIT = 50;
+const MAINTENANCE_BATCH_LIMIT = 60;
 const MAINTENANCE_IMAGE_CHECKS_MAX = 12;
+const MAINTENANCE_VIDEO_BACKFILL_MAX = 8;
 const TITLE_INDEX_MAX_TITLES = 500;
 const TITLE_INDEX_MAX_IDS = 1000;
+const TITLE_INDEX_MAX_FINGERPRINTS = 150;
+const DEDUP_INDEX_VERSION = 2;
 const MAX_RECENT_ERRORS = 10;
+const YOUTUBE_VIDEO_ID_RE = /^[A-Za-z0-9_-]{11}$/;
+const OFFICIAL_YOUTUBE_CHANNELS = [
+  { name: "OpenAI", channelId: "UCXZCJLdBC09xxGZ6gcdrc6A", keywords: ["openai", "chatgpt", "gpt", "sora", "whisper", "o1", "o3", "o4"] },
+  { name: "Google DeepMind", channelId: "UCP7jMXSY2xbc3KCAE0MHQ-A", keywords: ["deepmind", "gemini", "veo", "alphafold", "genie", "gemma"] },
+  { name: "Anthropic", channelId: "UCrDwWp7EBBv4NwvScIpBDOA", keywords: ["anthropic", "claude"] },
+  { name: "NVIDIA", channelId: "UCHuiy8bXnmK5nisYHUd1J5g", keywords: ["nvidia", "cuda", "blackwell", "rubin", "tensorrt", "nim", "geforce"] },
+  { name: "Hugging Face", channelId: "UCHlNU7kIZhRgSbhHvFoy72w", keywords: ["hugging face", "huggingface", "transformers", "diffusers"] },
+  { name: "Microsoft", channelId: "UCFtEEv80fQVKkD4h1PF-Xqw", keywords: ["microsoft", "copilot", "azure"] },
+  { name: "Google", channelId: "UCK8sQmJBp8GCxrOtXWBpyEA", keywords: ["google", "gemini", "android"] },
+  { name: "Google for Developers", channelId: "UC_x5XG1OV2P6uZZ5FSM9Ttw", keywords: ["google", "gemini", "android", "ai studio"] },
+  { name: "Apple", channelId: "UCE_M8A5yxnLfW0KghEeajjw", keywords: ["apple", "apple intelligence", "siri", "iphone", "mac"] },
+  { name: "Meta", channelId: "UC04FyDIvYXNecpbG8gyOw4A", keywords: ["meta", "llama"] },
+];
 const GEMINI_MODELS = [
   process.env.GEMINI_MODEL || "gemini-3.5-flash-lite",
   "gemini-3.8-flash",
@@ -54,6 +83,14 @@ const FEEDS = [
   { name: "Google News AI", url: "https://news.google.com/rss/search?q=artificial%20intelligence%20when%3A12h&hl=en-US&gl=US&ceid=US%3Aen", defaultCategory: "ai" },
   { name: "Google News Hebrew AI", url: "https://news.google.com/rss/search?q=%D7%91%D7%99%D7%A0%D7%94%20%D7%9E%D7%9C%D7%90%D7%9B%D7%95%D7%AA%D7%99%D7%AA%20when%3A12h&hl=he&gl=IL&ceid=IL%3Ahe", defaultCategory: "ai" },
   { name: "Google News Models", url: "https://news.google.com/rss/search?q=ChatGPT%20OR%20Gemini%20OR%20Claude%20OR%20Anthropic%20when%3A12h&hl=en-US&gl=US&ceid=US%3Aen", defaultCategory: "models" },
+  { name: "Microsoft AI", url: "https://blogs.microsoft.com/ai/feed/", defaultCategory: "models" },
+  { name: "AWS Machine Learning", url: "https://aws.amazon.com/blogs/machine-learning/feed/", defaultCategory: "tools" },
+  { name: "arXiv CS.AI", url: "https://export.arxiv.org/rss/cs.AI", defaultCategory: "models" },
+  { name: "arXiv CS.CL", url: "https://export.arxiv.org/rss/cs.CL", defaultCategory: "models" },
+  { name: "Show HN AI", url: "https://hnrss.org/show?q=AI+OR+LLM+OR+Claude+OR+Gemini", defaultCategory: "tools" },
+  { name: "Product Hunt", url: "https://www.producthunt.com/feed", defaultCategory: "tools" },
+  { name: "MarkTechPost", url: "https://www.marktechpost.com/feed/", defaultCategory: "ai" },
+  { name: "Google News Benchmarks", url: "https://news.google.com/rss/search?q=Anthropic%20OR%20DeepMind%20OR%20OpenAI%20release%20OR%20benchmark%20when%3A12h&hl=en-US&gl=US&ceid=US%3Aen", defaultCategory: "models" },
 ];
 
 const ALLOWED_CATEGORIES = new Set([
@@ -99,40 +136,40 @@ const parser = new Parser({
 });
 
 // ---------------------------------------------------------------------------
-// Helpers
+// Helpers (URL normalization & dedup utilities imported from ./dedup-utils.mjs)
 // ---------------------------------------------------------------------------
-function normalizeUrl(raw) {
-  if (!raw || typeof raw !== "string") return null;
+async function resolveGoogleNewsRedirectIfNeeded(candidateUrl) {
   try {
-    const parsed = new URL(raw.trim());
-    if (parsed.protocol !== "https:") return null;
-    parsed.hostname = parsed.hostname.toLowerCase();
-    parsed.hash = "";
-    // Drop common tracking parameters
-    for (const key of [...parsed.searchParams.keys()]) {
-      const k = key.toLowerCase();
-      if (
-        k.startsWith("utm_") ||
-        k === "ref" ||
-        k === "ref_src" ||
-        k === "fbclid" ||
-        k === "gclid" ||
-        k === "mc_cid" ||
-        k === "mc_eid" ||
-        k === "igshid" ||
-        k === "si" ||
-        k === "ved" ||
-        k === "usg" ||
-        k === "oc"
-      ) {
-        parsed.searchParams.delete(key);
-      }
+    const parsed = new URL(candidateUrl);
+    if (!parsed.hostname.toLowerCase().endsWith("news.google.com")) {
+      return candidateUrl;
     }
-    parsed.searchParams.sort();
-    return parsed.toString().replace(/\/$/, "");
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 4500);
+    try {
+      const res = await fetch(candidateUrl, {
+        method: "GET",
+        redirect: "follow",
+        signal: controller.signal,
+        headers: {
+          "User-Agent": "Mozilla/5.0 (compatible; AI-Pulse-Reader/1.0)",
+          Accept: "text/html,application/xhtml+xml",
+        },
+      });
+      if (res.body && typeof res.body.cancel === "function") {
+        res.body.cancel().catch(() => {});
+      }
+      const resolved = normalizeUrl(res.url || "");
+      if (resolved && !resolved.includes("news.google.com")) {
+        return resolved;
+      }
+    } finally {
+      clearTimeout(timer);
+    }
   } catch {
-    return null;
+    // Keep current canonical URL if redirect probe fails
   }
+  return candidateUrl;
 }
 
 function cleanXmlPayload(rawText) {
@@ -200,10 +237,6 @@ function extractSourceAndTitle(item, feedName) {
   return { rawTitle: cleanedTitle, sourceName };
 }
 
-function docIdForUrl(url) {
-  return crypto.createHash("sha256").update(url).digest("hex").slice(0, 32);
-}
-
 function stripHtml(text = "") {
   return String(text)
     .replace(/<[^>]+>/g, " ")
@@ -254,7 +287,35 @@ function normalizeHttpsImage(raw) {
   }
 }
 
-async function fetchOgImage(articleUrl) {
+function extractYouTubeVideoIdFromString(raw) {
+  if (!raw || typeof raw !== "string") return "";
+  const patterns = [
+    /(?:youtube(?:-nocookie)?\.com\/(?:embed|shorts|live|v)\/|youtu\.be\/)([A-Za-z0-9_-]{11})/i,
+    /[?&]v=([A-Za-z0-9_-]{11})/i,
+  ];
+  for (const re of patterns) {
+    const m = raw.match(re);
+    if (m?.[1] && YOUTUBE_VIDEO_ID_RE.test(m[1])) return m[1];
+  }
+  return "";
+}
+
+function extractRssYouTubeVideo(item) {
+  let durationSec = 0;
+  const mediaCandidates = [];
+  if (Array.isArray(item.mediaContent)) {
+    for (const mc of item.mediaContent) {
+      if (mc?.$?.url) mediaCandidates.push(mc.$.url);
+      const dur = Number(mc?.$?.duration || 0);
+      if (Number.isFinite(dur) && dur > 0 && dur < 36000) durationSec = Math.round(dur);
+    }
+  }
+  const html = `${item.link || ""} ${mediaCandidates.join(" ")} ${item.contentEncoded || ""} ${item.content || ""}`;
+  const videoId = extractYouTubeVideoIdFromString(html);
+  return { videoId, durationSec };
+}
+
+async function fetchArticlePageMetadata(articleUrl) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 7000);
   try {
@@ -267,45 +328,178 @@ async function fetchOgImage(articleUrl) {
         Accept: "text/html,application/xhtml+xml",
       },
     });
-    if (!res.ok) return "";
+    const finalUrl = normalizeUrl(res.url || "") || "";
+    if (!res.ok) return { imageUrl: "", youtubeVideoId: "", finalUrl };
     const contentType = res.headers.get("content-type") || "";
-    if (!contentType.includes("text/html")) return "";
+    if (!contentType.includes("text/html")) return { imageUrl: "", youtubeVideoId: "", finalUrl };
 
-    // Read only head chunk to stay fast & light
-    const html = (await res.text()).slice(0, 60000);
+    // Read only bounded chunk to stay fast & light
+    const html = (await res.text()).slice(0, 90000);
     const patterns = [
       /<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']/i,
       /<meta[^>]+content=["']([^"']+)["'][^>]+property=["']og:image["']/i,
       /<meta[^>]+name=["']twitter:image["'][^>]+content=["']([^"']+)["']/i,
       /<meta[^>]+content=["']([^"']+)["'][^>]+name=["']twitter:image["']/i,
     ];
+    let imageUrl = "";
     for (const regex of patterns) {
       const match = html.match(regex);
       if (match?.[1]) {
         const resolved = match[1].startsWith("http")
           ? match[1]
-          : new URL(match[1], articleUrl).toString();
+          : new URL(match[1], finalUrl || articleUrl).toString();
         const valid = normalizeHttpsImage(resolved);
-        if (valid) return valid;
+        if (valid) {
+          imageUrl = valid;
+          break;
+        }
       }
     }
-    return "";
+
+    // Look ONLY for official embedded/linked YouTube video in the publisher's page
+    const videoMetaPatterns = [
+      /<meta[^>]+property=["']og:video(?::url|:secure_url)?["'][^>]+content=["']([^"']+)["']/i,
+      /<iframe[^>]+src=["']([^"']*youtube(?:-nocookie)?\.com\/embed\/[^"']+)["']/i,
+      /https?:\/\/(?:www\.)?(?:youtube(?:-nocookie)?\.com\/(?:embed\/|watch\?v=|shorts\/)|youtu\.be\/)[A-Za-z0-9_-]{11}/i,
+    ];
+    let youtubeVideoId = "";
+    for (const vRegex of videoMetaPatterns) {
+      const vMatch = html.match(vRegex);
+      if (vMatch) {
+        const vid = extractYouTubeVideoIdFromString(vMatch[1] || vMatch[0]);
+        if (vid) {
+          youtubeVideoId = vid;
+          break;
+        }
+      }
+    }
+    return { imageUrl, youtubeVideoId, finalUrl };
   } catch {
-    return "";
+    return { imageUrl: "", youtubeVideoId: "", finalUrl: "" };
   } finally {
     clearTimeout(timer);
   }
 }
 
-function normalizeTitle(t) { return String(t || "").toLowerCase().replace(/[^\p{L}\p{N} ]+/gu, " ").replace(/\s+/g, " ").trim(); }
-function titleSimilarity(a, b) { const A = new Set(normalizeTitle(a).split(" ").filter((w) => w.length > 2)); const B = new Set(normalizeTitle(b).split(" ").filter((w) => w.length > 2)); if (!A.size || !B.size) return 0; let inter = 0; for (const w of A) if (B.has(w)) inter++; return inter / (A.size + B.size - inter); }
-function isSimilarTitle(a, b) { return normalizeTitle(a) === normalizeTitle(b) || titleSimilarity(a, b) >= 0.72; }
-const RELEVANCE_RE = /(\bai\b|artificial intelligence|machine learning|deep learning|chatgpt|openai|anthropic|claude|gemini|deepmind|llm|large language model|generative|neural|robot|chip|gpu|nvidia|semiconductor|quantum|cyber|cybersecurity|software|hardware|developer|coding|open source|agent|data center|cloud|google|apple|microsoft|meta|amazon|tesla|spacex|technology|startup|smartphone|iphone|android|בינה מלאכותית|מודל|קלוד|ג['׳]?מיני|אופן אי איי|אנבידיה|טכנולוגיה|הייטק|סטארטאפ|רובוט|שבב|מעבד|מחשב|סייבר|אבטחת מידע|תוכנה|חומרה|תכנות|פיתוח|קוד|ענן|אפליקציה|גוגל|אפל|מיקרוסופט|אמזון)/i;
-function isRelevant(item) {
-  // Check ONLY title + snippet (never feed.name, which falsely matches general news in tech feeds)
-  return RELEVANCE_RE.test(`${item.title || ""} ${item.snippet || ""}`);
+async function verifyYouTubeVideoOembed(videoId, durationHintSec = 0) {
+  if (!videoId || !YOUTUBE_VIDEO_ID_RE.test(videoId)) return null;
+  const watchUrl = `https://www.youtube.com/watch?v=${videoId}`;
+  const oembedUrl = `https://www.youtube.com/oembed?url=${encodeURIComponent(watchUrl)}&format=json`;
+  const data = await fetchJsonWithTimeout(oembedUrl, 4000);
+  if (!data || !data.title) return null;
+  const title = stripHtml(String(data.title || "")).slice(0, 180);
+  const channel = stripHtml(String(data.author_name || "")).slice(0, 100);
+  if (!title || /\bsubscribe\b/i.test(title)) return null;
+  const thumb = normalizeHttpsImage(data.thumbnail_url) || `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`;
+  return {
+    videoId,
+    videoTitle: title,
+    videoChannel: channel || "YouTube",
+    videoThumbnailUrl: thumb,
+    videoDurationSec: Number.isFinite(durationHintSec) && durationHintSec > 0 ? Math.round(durationHintSec) : 0,
+  };
 }
-const FALLBACK_IMAGES = { ai: "https://images.unsplash.com/photo-1677442136019-21780ecad995?auto=format&fit=crop&w=1200&q=80", models: "https://images.unsplash.com/photo-1620712943543-bcc4688e7485?auto=format&fit=crop&w=1200&q=80", tools: "https://images.unsplash.com/photo-1551288049-bebda4e38f71?auto=format&fit=crop&w=1200&q=80", hardware: "https://images.unsplash.com/photo-1518770660439-4636190af475?auto=format&fit=crop&w=1200&q=80", security: "https://images.unsplash.com/photo-1563986768609-322da13575f3?auto=format&fit=crop&w=1200&q=80", wonder: "https://images.unsplash.com/photo-1446776811953-b23d57bd21aa?auto=format&fit=crop&w=1200&q=80" };
+
+function parseYouTubeAtomEntries(xmlText, fallbackChannelName) {
+  const entries = [];
+  const channelTitleMatch = xmlText.match(/<author>\s*<name>([^<]+)<\/name>/i);
+  const channelName = stripHtml(channelTitleMatch?.[1] || fallbackChannelName);
+  const entryMatches = xmlText.matchAll(/<entry>([\s\S]*?)<\/entry>/gi);
+  for (const m of entryMatches) {
+    const block = m[1];
+    const videoId = block.match(/<yt:videoId>([A-Za-z0-9_-]{11})<\/yt:videoId>/)?.[1] || "";
+    if (!YOUTUBE_VIDEO_ID_RE.test(videoId)) continue;
+    const title = stripHtml(block.match(/<title>([^<]+)<\/title>/)?.[1] || "");
+    const pubStr = block.match(/<published>([^<]+)<\/published>/)?.[1] || "";
+    const publishedMs = pubStr ? new Date(pubStr).getTime() : 0;
+    const thumb = block.match(/<media:thumbnail[^>]+url=["']([^"']+)["']/)?.[1] || "";
+    if (title) {
+      entries.push({
+        videoId,
+        title,
+        channelName,
+        publishedMs: Number.isFinite(publishedMs) ? publishedMs : 0,
+        thumbnailUrl: normalizeHttpsImage(thumb) || `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
+      });
+    }
+  }
+  return entries;
+}
+
+async function fetchOfficialYouTubeCatalog() {
+  const catalog = [];
+  await Promise.all(
+    OFFICIAL_YOUTUBE_CHANNELS.map(async (ch) => {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 4500);
+      try {
+        const res = await fetch(`https://www.youtube.com/feeds/videos.xml?channel_id=${ch.channelId}`, {
+          method: "GET",
+          signal: controller.signal,
+          headers: { "User-Agent": "AI-Pulse-News-Fetcher/1.0" },
+        });
+        if (!res.ok) return;
+        const xml = await res.text();
+        const entries = parseYouTubeAtomEntries(xml, ch.name);
+        for (const e of entries.slice(0, 10)) {
+          catalog.push({ ...e, channelKeywords: ch.keywords });
+        }
+      } catch {
+        // Skip silently if a feed is slow or unreachable
+      } finally {
+        clearTimeout(timer);
+      }
+    })
+  );
+  return catalog;
+}
+
+const GENERIC_VIDEO_STOPWORDS = new Set([
+  "the", "and", "for", "with", "from", "that", "this", "into", "over", "how", "why", "what",
+  "new", "model", "models", "introducing", "announcing", "announce", "release", "released",
+  "update", "official", "video", "demo", "live", "keynote", "news", "using", "build", "more",
+  "openai", "google", "deepmind", "anthropic", "nvidia", "microsoft", "apple", "meta", "hugging", "face",
+]);
+
+function findMatchingOfficialYouTubeVideo({ rawTitle = "", sourceName = "", publishedAtMs = 0 }, catalog) {
+  if (!Array.isArray(catalog) || catalog.length === 0) return null;
+  const hay = `${sourceName} ${rawTitle}`.toLowerCase();
+  const articleTokens = normalizeTitle(rawTitle)
+    .split(" ")
+    .filter((w) => w.length >= 3 && !GENERIC_VIDEO_STOPWORDS.has(w));
+  if (articleTokens.length === 0) return null;
+
+  let best = null;
+  let bestScore = 0;
+  for (const vid of catalog) {
+    if (publishedAtMs > 0 && vid.publishedMs > 0) {
+      const diffMs = Math.abs(publishedAtMs - vid.publishedMs);
+      if (diffMs > 10 * 24 * 60 * 60 * 1000) continue;
+    }
+    const brandMatched = vid.channelKeywords.some((kw) => hay.includes(kw));
+    if (!brandMatched) continue;
+
+    const vidTokens = new Set(
+      normalizeTitle(vid.title)
+        .split(" ")
+        .filter((w) => w.length >= 3 && !GENERIC_VIDEO_STOPWORDS.has(w))
+    );
+    let overlap = 0;
+    for (const t of articleTokens) {
+      if (vidTokens.has(t)) overlap++;
+    }
+    const sim = titleSimilarity(rawTitle, vid.title);
+    if (overlap >= 2 || sim >= 0.36) {
+      const score = overlap * 10 + sim * 10;
+      if (score > bestScore) {
+        bestScore = score;
+        best = vid;
+      }
+    }
+  }
+  return best;
+}
+
 function fallbackImage(category) { return FALLBACK_IMAGES[category] || FALLBACK_IMAGES.ai; }
 
 function hasHebrew(text) {
@@ -363,6 +557,66 @@ async function verifyImageUrlReachable(rawUrl) {
   }
 }
 
+function sanitizeReaderAddressing(raw = "") {
+  let s = String(raw || "");
+  if (!s) return "";
+  const replacements = [
+    [/(?<![\u0590-\u05FF])למה זה שווה לדודי(?![\u0590-\u05FF])/g, "למה זה חשוב"],
+    [/(?<![\u0590-\u05FF])למה זה חשוב לדודי(?![\u0590-\u05FF])/g, "למה זה חשוב"],
+    [/(?<![\u0590-\u05FF])למה זה משנה לדודי(?![\u0590-\u05FF])/g, "למה זה משנה"],
+    [/(?<![\u0590-\u05FF])למה זה רלוונטי לדודי(?![\u0590-\u05FF])/g, "למה זה חשוב"],
+    [/(?<![\u0590-\u05FF])למה זה מעניין את דודי(?![\u0590-\u05FF])/g, "למה זה מעניין"],
+    [/(?<![\u0590-\u05FF])מה זה אומר לדודי(?![\u0590-\u05FF])/g, "מה זה אומר למשתמשים"],
+    [/(?<![\u0590-\u05FF])מה זה אומר עבור דודי(?![\u0590-\u05FF])/g, "מה זה אומר למשתמשים"],
+    [/(?<![\u0590-\u05FF])מה זה נותן לדודי(?![\u0590-\u05FF])/g, "מה זה נותן למשתמשים"],
+    [/(?<![\u0590-\u05FF])מה דודי צריך לדעת(?![\u0590-\u05FF])/g, "מה חשוב לדעת"],
+    [/(?<![\u0590-\u05FF])בשבילך[, ]+דודי(?![\u0590-\u05FF])/g, "לקוראים"],
+    [/(?<![\u0590-\u05FF])עבורך[, ]+דודי(?![\u0590-\u05FF])/g, "לקוראים"],
+    [/(?<![\u0590-\u05FF])(?:שלום|היי)[, ]+דודי(?![\u0590-\u05FF])/g, ""],
+    [/(?<![\u0590-\u05FF])עבור דודי(?![\u0590-\u05FF])/g, "עבור המשתמשים"],
+    [/(?<![\u0590-\u05FF])בשביל דודי(?![\u0590-\u05FF])/g, "עבור המשתמשים"],
+    [/(?<![\u0590-\u05FF])את דודי(?![\u0590-\u05FF])/g, "את המשתמשים"],
+    [/(?<![\u0590-\u05FF])של דודי(?![\u0590-\u05FF])/g, "של המשתמשים"],
+    [/(?<![\u0590-\u05FF])לדודי(?![\u0590-\u05FF])/g, "למשתמשים"],
+    [/(?<![\u0590-\u05FF])בדודי(?![\u0590-\u05FF])/g, "במשתמשים"],
+    [/(?<![\u0590-\u05FF])מדודי(?![\u0590-\u05FF])/g, "מהמשתמשים"],
+    [/(?<![\u0590-\u05FF])ודודי(?![\u0590-\u05FF])/g, "ומשתמשים"],
+    [/(?<![\u0590-\u05FF])דודי(?![\u0590-\u05FF])/g, "המשתמשים"],
+    [/(?<![A-Za-z])for Dudi(?![A-Za-z])/gi, "for readers"],
+    [/(?<![A-Za-z])Dudi(?![A-Za-z])/gi, "readers"],
+  ];
+  for (const [pattern, target] of replacements) {
+    s = s.replace(pattern, target);
+  }
+  return s.replace(/[ \t]{2,}/g, " ").replace(/ +\n/g, "\n").trim();
+}
+
+function sanitizeArticleTextFields(data) {
+  const patch = {};
+  for (const key of ["title", "summary", "bodyMarkdown", "opinionSummary"]) {
+    if (typeof data[key] === "string" && data[key]) {
+      const cleaned = sanitizeReaderAddressing(data[key]);
+      if (cleaned !== data[key]) {
+        patch[key] = cleaned;
+      }
+    }
+  }
+  if (Array.isArray(data.terms)) {
+    let termsChanged = false;
+    const cleanedTerms = data.terms.map((t) => {
+      if (!t || typeof t !== "object") return t;
+      const nt = sanitizeReaderAddressing(String(t.term || ""));
+      const ns = sanitizeReaderAddressing(String(t.simple || ""));
+      if (nt !== String(t.term || "") || ns !== String(t.simple || "")) {
+        termsChanged = true;
+      }
+      return { term: nt, simple: ns };
+    });
+    if (termsChanged) patch.terms = cleanedTerms;
+  }
+  return patch;
+}
+
 function validateArticleData(docData, nowMs = Date.now()) {
   if (!docData || typeof docData !== "object") return { ok: false, reason: "empty_doc" };
   const title = String(docData.title || "").trim();
@@ -405,42 +659,172 @@ function validateArticleData(docData, nowMs = Date.now()) {
   return { ok: true, reason: null };
 }
 
+function serializeFingerprintForIndex(item) {
+  const fp = buildStoryFingerprint(item);
+  return {
+    id: String(item.id || "").slice(0, 48),
+    title: sanitizeReaderAddressing(String(item.title || item.rawTitle || "")).slice(0, 180),
+    sourceTitle: String(item.sourceTitle || item.rawTitle || "").slice(0, 180),
+    summary: sanitizeReaderAddressing(String(item.summary || item.rawSnippet || "")).slice(0, 180),
+    sourceUrl: fp.urlKey.slice(0, 260),
+    imageKey: fp.imageKey.slice(0, 200),
+    storyKey: fp.storyKey.slice(0, 120),
+    publishedAtMs: Number(item.publishedAtMs || 0),
+  };
+}
+
 async function cleanupDuplicatesAndImages(db) {
   const indexRef = db.collection("meta").doc("titleIndex");
   const indexSnap = await indexRef.get();
-  if (indexSnap.exists && indexSnap.data().cleanupDone) {
+  if (indexSnap.exists && Number(indexSnap.data().dedupVersion || 0) >= DEDUP_INDEX_VERSION) {
     const d = indexSnap.data();
-    console.log("Cleanup: already done, using meta/titleIndex (1 read).");
+    console.log(`Cleanup: dedupVersion=${DEDUP_INDEX_VERSION} already synced, using meta/titleIndex (1 read).`);
     return {
       keptTitles: (d.titles || []).slice(0, TITLE_INDEX_MAX_TITLES),
       knownIds: new Set((d.ids || []).slice(0, TITLE_INDEX_MAX_IDS)),
+      knownImageKeys: new Set((d.imageKeys || []).filter(Boolean)),
+      recentFingerprints: (Array.isArray(d.recentFingerprints) ? d.recentFingerprints : [])
+        .slice(0, TITLE_INDEX_MAX_FINGERPRINTS)
+        .map((x) => buildStoryFingerprint(x)),
+      personalRefCleanupDone: Boolean(d.personalRefCleanupDone),
       indexRef,
       deleted: 0,
       backfilled: 0,
     };
   }
+
   const snap = await db.collection("articles").orderBy("publishedAtMs", "desc").limit(300).get();
-  const docs = snap.docs.map((d) => ({ id: d.id, ref: d.ref, data: d.data() }));
-  const score = (x) => (x.data.imageUrl ? 2 : 0) + ((x.data.bodyMarkdown || "").length > 200 ? 2 : 0) + (x.data.summary ? 1 : 0);
-  const sorted = [...docs].sort((a, b) => score(b) - score(a) || (a.data.publishedAtMs || 0) - (b.data.publishedAtMs || 0));
-  const kept = []; const dupes = [];
-  for (const doc of sorted) { if (kept.some((k) => isSimilarTitle(doc.data.title, k.data.title))) dupes.push(doc); else kept.push(doc); }
-  const batch = db.batch(); let backfilled = 0;
-  for (const d of dupes) batch.delete(d.ref);
-  for (const k of kept) if (!k.data.imageUrl) { batch.update(k.ref, { imageUrl: fallbackImage(k.data.category), imageCredit: "Unsplash" }); backfilled++; }
-  if (dupes.length || backfilled) await batch.commit();
-  const titles = kept.map((k) => k.data.title).filter(Boolean).slice(0, TITLE_INDEX_MAX_TITLES);
-  const ids = kept.map((k) => k.id).slice(0, TITLE_INDEX_MAX_IDS);
-  await indexRef.set({ cleanupDone: true, titles, ids, updatedAtMs: Date.now() }, { merge: true });
-  console.log(`Cleanup: deleted ${dupes.length} duplicate articles, backfilled images for ${backfilled} articles, wrote meta/titleIndex.`);
-  return { keptTitles: titles, knownIds: new Set(ids), indexRef, deleted: dupes.length, backfilled };
+  const docs = snap.docs.map((d) => ({ id: d.id, ref: d.ref, data: d.data() || {} }));
+  const sorted = [...docs].sort(
+    (a, b) =>
+      articleRichnessScore(b.data) - articleRichnessScore(a.data) ||
+      (b.data.publishedAtMs || 0) - (a.data.publishedAtMs || 0)
+  );
+  const kept = [];
+  const keptFps = [];
+  const dupes = [];
+  for (const doc of sorted) {
+    const fp = buildStoryFingerprint({ id: doc.id, ...doc.data });
+    if (keptFps.some((kfp) => isSameStory(fp, kfp))) {
+      dupes.push(doc);
+    } else {
+      kept.push(doc);
+      keptFps.push(fp);
+    }
+  }
+
+  let backfilled = 0;
+  let batch = db.batch();
+  let opsInBatch = 0;
+  const flushBatchIfNeeded = async () => {
+    if (opsInBatch >= 400) {
+      await batch.commit();
+      batch = db.batch();
+      opsInBatch = 0;
+    }
+  };
+
+  for (const d of dupes) {
+    batch.delete(d.ref);
+    opsInBatch++;
+    await flushBatchIfNeeded();
+  }
+  for (let i = 0; i < kept.length; i++) {
+    const k = kept[i];
+    const fp = keptFps[i];
+    const patch = sanitizeArticleTextFields(k.data);
+    if (!k.data.imageUrl) {
+      patch.imageUrl = fallbackImage(k.data.category);
+      patch.imageCredit = "Unsplash";
+      backfilled++;
+    }
+    if (!k.data.storyKey && fp.storyKey) {
+      patch.storyKey = fp.storyKey;
+    }
+    if (Object.keys(patch).length > 0) {
+      batch.update(k.ref, patch);
+      opsInBatch++;
+      await flushBatchIfNeeded();
+    }
+  }
+  if (opsInBatch > 0) await batch.commit();
+
+  const orderedKept = [...kept].sort((a, b) => (b.data.publishedAtMs || 0) - (a.data.publishedAtMs || 0));
+  const titles = orderedKept.map((k) => sanitizeReaderAddressing(k.data.title)).filter(Boolean).slice(0, TITLE_INDEX_MAX_TITLES);
+  const ids = orderedKept.map((k) => k.id).slice(0, TITLE_INDEX_MAX_IDS);
+  const imageKeys = [...new Set(orderedKept.map((k) => normalizeImageKey(k.data.imageUrl)).filter(Boolean))].slice(0, TITLE_INDEX_MAX_TITLES);
+  const recentFingerprints = orderedKept
+    .slice(0, TITLE_INDEX_MAX_FINGERPRINTS)
+    .map((k) => serializeFingerprintForIndex({ id: k.id, ...k.data }));
+
+  await indexRef.set(
+    {
+      cleanupDone: true,
+      dedupVersion: DEDUP_INDEX_VERSION,
+      personalRefCleanupDone: true,
+      titles,
+      ids,
+      imageKeys,
+      recentFingerprints,
+      updatedAtMs: Date.now(),
+    },
+    { merge: true }
+  );
+  console.log(
+    `Cleanup (dedupVersion=${DEDUP_INDEX_VERSION}): deleted ${dupes.length} duplicate articles, backfilled images for ${backfilled} articles, kept ${kept.length}, wrote meta/titleIndex.`
+  );
+  return {
+    keptTitles: titles,
+    knownIds: new Set(ids),
+    knownImageKeys: new Set(imageKeys),
+    recentFingerprints: recentFingerprints.map((x) => buildStoryFingerprint(x)),
+    personalRefCleanupDone: true,
+    indexRef,
+    deleted: dupes.length,
+    backfilled,
+  };
+}
+
+/**
+ * One-time low-quota self-heal for existing historical articles so no published
+ * article still contains personal addressing to Dudi, without touching facts.
+ */
+async function cleanupPersonalReferencesOnce(db, cleanup) {
+  if (cleanup.personalRefCleanupDone) return 0;
+  let repaired = 0;
+  try {
+    const snap = await db.collection("articles").orderBy("publishedAtMs", "desc").limit(300).get();
+    let batch = db.batch();
+    let inBatch = 0;
+    for (const d of snap.docs) {
+      const data = d.data() || {};
+      const patch = sanitizeArticleTextFields(data);
+      if (Object.keys(patch).length > 0) {
+        batch.update(d.ref, patch);
+        repaired++;
+        inBatch++;
+        if (inBatch >= 400) {
+          await batch.commit();
+          batch = db.batch();
+          inBatch = 0;
+        }
+      }
+    }
+    if (inBatch > 0) await batch.commit();
+    await cleanup.indexRef.set({ personalRefCleanupDone: true, updatedAtMs: Date.now() }, { merge: true });
+    cleanup.personalRefCleanupDone = true;
+    console.log(`Self-heal personal addressing sweep: repaired ${repaired} existing articles.`);
+  } catch (err) {
+    console.warn(`⚠ Personal addressing sweep warning: ${sanitizeErrorMessage(err)}`);
+  }
+  return repaired;
 }
 
 /**
  * Low-quota periodic self-healing maintenance (runs at most once every 6 hours,
- * scanning only the latest 50 articles). Never deletes unique articles.
+ * scanning only the latest 60 articles). Never deletes unique stories.
  */
-async function runPeriodicMaintenance(db, cleanup, statsRef, nowMs) {
+async function runPeriodicMaintenance(db, cleanup, statsRef, nowMs, youtubeCatalog = []) {
   let imagesBackfilled = 0;
   let fieldsRepaired = 0;
   let duplicatesDeleted = 0;
@@ -454,30 +838,22 @@ async function runPeriodicMaintenance(db, cleanup, statsRef, nowMs) {
       .get();
 
     const docs = snap.docs.map((d) => ({ id: d.id, ref: d.ref, data: d.data() || {} }));
-    const score = (x) =>
-      (normalizeHttpsImage(x.data.imageUrl) ? 2 : 0) +
-      ((x.data.bodyMarkdown || "").length > 200 ? 2 : 0) +
-      (x.data.summary ? 1 : 0);
-
-    // Prefer richer doc (tie-break: keep older doc to preserve notification history)
     const sorted = [...docs].sort(
-      (a, b) => score(b) - score(a) || (a.data.publishedAtMs || 0) - (b.data.publishedAtMs || 0)
+      (a, b) =>
+        articleRichnessScore(b.data) - articleRichnessScore(a.data) ||
+        (b.data.publishedAtMs || 0) - (a.data.publishedAtMs || 0)
     );
 
     const kept = [];
-    const seenUrls = new Set();
+    const keptFps = [];
     const dupes = [];
     for (const doc of sorted) {
-      const normUrl = normalizeUrl(doc.data.sourceUrl);
-      const isUrlDupe = normUrl && seenUrls.has(normUrl);
-      const isTitleDupe = kept.some(
-        (k) => doc.data.title && k.data.title && titleSimilarity(doc.data.title, k.data.title) >= 0.85
-      );
-      if (isUrlDupe || isTitleDupe) {
+      const fp = buildStoryFingerprint({ id: doc.id, ...doc.data });
+      if (keptFps.some((kfp) => isSameStory(fp, kfp))) {
         dupes.push(doc);
       } else {
-        if (normUrl) seenUrls.add(normUrl);
         kept.push(doc);
+        keptFps.push(fp);
       }
     }
 
@@ -491,9 +867,10 @@ async function runPeriodicMaintenance(db, cleanup, statsRef, nowMs) {
     }
 
     let remoteChecks = 0;
+    let videoBackfills = 0;
     for (const k of kept) {
       const data = k.data;
-      const patch = {};
+      const patch = sanitizeArticleTextFields(data);
       const validCat = ALLOWED_CATEGORIES.has(data.category) ? data.category : "ai";
       if (data.category !== validCat) patch.category = validCat;
 
@@ -522,10 +899,10 @@ async function runPeriodicMaintenance(db, cleanup, statsRef, nowMs) {
       }
 
       if (!data.summary && typeof data.bodyMarkdown === "string" && data.bodyMarkdown.trim()) {
-        patch.summary = data.bodyMarkdown.trim().slice(0, 190);
+        patch.summary = sanitizeReaderAddressing(data.bodyMarkdown.trim().slice(0, 190));
       }
       if (!data.bodyMarkdown && typeof data.summary === "string" && data.summary.trim()) {
-        patch.bodyMarkdown = data.summary.trim();
+        patch.bodyMarkdown = sanitizeReaderAddressing(data.summary.trim());
       }
 
       const curImg = normalizeHttpsImage(data.imageUrl);
@@ -544,6 +921,36 @@ async function runPeriodicMaintenance(db, cleanup, statsRef, nowMs) {
         }
       }
 
+      // Safely backfill official YouTube video on recent articles if missing
+      const existingVid = String(data.videoId || "");
+      if (existingVid && !YOUTUBE_VIDEO_ID_RE.test(existingVid)) {
+        patch.videoId = "";
+        patch.videoTitle = "";
+        patch.videoChannel = "";
+        patch.videoThumbnailUrl = "";
+        patch.videoDurationSec = 0;
+      } else if (!existingVid && youtubeCatalog.length > 0 && videoBackfills < MAINTENANCE_VIDEO_BACKFILL_MAX) {
+        const match = findMatchingOfficialYouTubeVideo(
+          {
+            rawTitle: data.title || "",
+            sourceName: data.sourceName || "",
+            publishedAtMs: pubMs,
+          },
+          youtubeCatalog
+        );
+        if (match) {
+          videoBackfills++;
+          const verified = await verifyYouTubeVideoOembed(match.videoId);
+          if (verified) {
+            patch.videoId = verified.videoId;
+            patch.videoTitle = verified.videoTitle;
+            patch.videoChannel = verified.videoChannel;
+            patch.videoThumbnailUrl = verified.videoThumbnailUrl;
+            patch.videoDurationSec = verified.videoDurationSec;
+          }
+        }
+      }
+
       if (Object.keys(patch).length > 0) {
         const nonImageKeys = Object.keys(patch).filter(
           (key) => key !== "imageUrl" && key !== "imageCredit"
@@ -559,16 +966,43 @@ async function runPeriodicMaintenance(db, cleanup, statsRef, nowMs) {
     }
 
     // Ensure meta/titleIndex remains strictly bounded
-    const trimmedTitles = [...new Set([...kept.map((k) => k.data.title).filter(Boolean), ...cleanup.keptTitles])]
+    const trimmedTitles = [...new Set([...kept.map((k) => sanitizeReaderAddressing(k.data.title)).filter(Boolean), ...cleanup.keptTitles])]
       .slice(0, TITLE_INDEX_MAX_TITLES);
     const trimmedIds = [...new Set([...kept.map((k) => k.id).filter(Boolean), ...cleanup.knownIds])]
       .slice(0, TITLE_INDEX_MAX_IDS);
+    const trimmedImageKeys = [
+      ...new Set([
+        ...kept.map((k) => normalizeImageKey(k.data.imageUrl)).filter(Boolean),
+        ...(cleanup.knownImageKeys || []),
+      ]),
+    ].slice(0, TITLE_INDEX_MAX_TITLES);
+    const mergedFps = [];
+    for (const candidate of [
+      ...kept.map((k) => serializeFingerprintForIndex({ id: k.id, ...k.data })),
+      ...(cleanup.recentFingerprints || []).map((fp) => serializeFingerprintForIndex(fp)),
+    ]) {
+      if (!mergedFps.some((m) => m.id === candidate.id || (m.sourceUrl && m.sourceUrl === candidate.sourceUrl))) {
+        mergedFps.push(candidate);
+      }
+      if (mergedFps.length >= TITLE_INDEX_MAX_FINGERPRINTS) break;
+    }
     await cleanup.indexRef.set(
-      { cleanupDone: true, titles: trimmedTitles, ids: trimmedIds, updatedAtMs: nowMs },
+      {
+        cleanupDone: true,
+        dedupVersion: DEDUP_INDEX_VERSION,
+        personalRefCleanupDone: true,
+        titles: trimmedTitles,
+        ids: trimmedIds,
+        imageKeys: trimmedImageKeys,
+        recentFingerprints: mergedFps,
+        updatedAtMs: nowMs,
+      },
       { merge: true }
     );
     cleanup.keptTitles = trimmedTitles;
     cleanup.knownIds = new Set(trimmedIds);
+    cleanup.knownImageKeys = new Set(trimmedImageKeys);
+    cleanup.recentFingerprints = mergedFps.map((x) => buildStoryFingerprint(x));
 
     // Inspect/repair daily notification counter doc
     const statsSnap = await statsRef.get();
@@ -637,6 +1071,151 @@ function extractJsonArray(text) {
   return JSON.parse(trimmed.slice(start, end + 1));
 }
 
+function classifyArticleFlagsHeuristic({ title = "", summary = "", category = "ai" }) {
+  const hay = `${title} ${summary}`.toLowerCase();
+  const isNewModel =
+    category === "models" ||
+    /\b(gpt-?[0-9]|claude\s?[0-9]|gemini\s?[0-9]|llama\s?[0-9]|mistral|deepseek|qwen|sora|veo|grok-?[0-9]|o[134]-?mini|new model|model release|מודל חדש|גרסה חדשה)\b/i.test(
+      hay
+    );
+  const isNewTool =
+    category === "tools" ||
+    /\b(launch|released tool|sdk|cli|ide|copilot|agentic|workflow|plugin|api release|כלי חדש|אפליקציה חדשה|פלטפורמה חדשה|סוכן)\b/i.test(
+      hay
+    );
+  const isResearch =
+    /\b(arxiv|paper|research|benchmark|study|university|deepmind|מחקר|מאמר|מעבדה|פריצת דרך מדעית|בנצ׳מרק)\b/i.test(
+      hay
+    );
+  const isBeautiful =
+    category === "wonder" ||
+    /\b(space|nasa|telescope|biology|protein|medicine|climate|robot|דברים יפים|חלל|רפואה|מדע)\b/i.test(
+      hay
+    );
+  return { isNewModel, isNewTool, isResearch, isBeautiful };
+}
+
+function whenPushPrefix(article, topic) {
+  if (topic === "wonder") return "דברים יפים: ";
+  if (article.isNewModel) return "מודל חדש: ";
+  if (article.isNewTool) return "כלי חדש: ";
+  if ((article.importance || 0) >= 8 || article.isResearch) return "חידוש חשוב: ";
+  return "";
+}
+
+function buildTopicSearchQuery(rawTitle) {
+  const stop = new Set([
+    "with", "from", "that", "this", "into", "over", "after", "about", "using", "their", "your",
+    "have", "will", "just", "more", "than", "what", "when", "where", "how", "why", "news", "blog",
+    "announces", "announcing", "introduces", "introducing", "launches", "releases", "released",
+  ]);
+  const words = normalizeTitle(rawTitle)
+    .split(" ")
+    .filter((w) => w.length >= 3 && !stop.has(w))
+    .slice(0, 4);
+  return words.join(" ").trim();
+}
+
+function normalizeSourceKey(nameOrDomain) {
+  return String(nameOrDomain || "")
+    .toLowerCase()
+    .replace(/^www\./, "")
+    .replace(/[^a-z0-9\u0590-\u05ff]+/g, "")
+    .trim();
+}
+
+async function fetchJsonWithTimeout(url, timeoutMs = 3500) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, {
+      method: "GET",
+      signal: controller.signal,
+      headers: {
+        "User-Agent": "AI-Pulse-News-Consensus/1.0 (+https://github.com/actions)",
+        Accept: "application/json",
+      },
+    });
+    if (!res.ok) return null;
+    return await res.json();
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Collects corroborating public discussion/coverage snippets across independent
+ * free sources (other RSS outlets in this run + Hacker News Algolia + Reddit public search).
+ * Opinions are ONLY produced when >= 3 distinct independent sources exist.
+ */
+async function collectIndependentConsensusOpinions(item, allPool) {
+  const sourcesMap = new Map();
+  const snippets = [];
+
+  const addSource = (label, snippet) => {
+    const key = normalizeSourceKey(label);
+    if (!key || sourcesMap.has(key)) return;
+    sourcesMap.set(key, label);
+    if (snippet) snippets.push(`${label}: ${snippet.slice(0, 220)}`);
+  };
+
+  // Own primary outlet counts as 1 independent source
+  addSource(item.sourceName, `${item.rawTitle}. ${item.rawSnippet.slice(0, 140)}`);
+
+  // 1) Other independent RSS outlets in the fetched pool covering the same story
+  for (const peer of allPool) {
+    if (peer.id === item.id) continue;
+    if (normalizeSourceKey(peer.sourceName) === normalizeSourceKey(item.sourceName)) continue;
+    const sim = titleSimilarity(item.rawTitle, peer.rawTitle);
+    if (sim >= 0.36) {
+      addSource(peer.sourceName, `${peer.rawTitle}. ${peer.rawSnippet.slice(0, 120)}`);
+    }
+    if (sourcesMap.size >= 5) break;
+  }
+
+  // 2) Free public Hacker News Algolia & Reddit searches (only when English/tech query meaningful)
+  const query = buildTopicSearchQuery(item.rawTitle);
+  if (query.length >= 5) {
+    const hnUrl = `https://hn.algolia.com/api/v1/search?query=${encodeURIComponent(query)}&tags=story&hitsPerPage=4`;
+    const redditUrl = `https://www.reddit.com/search.json?q=${encodeURIComponent(query)}&sort=top&t=week&limit=4`;
+
+    const [hnData, redditData] = await Promise.all([
+      fetchJsonWithTimeout(hnUrl, 3500),
+      fetchJsonWithTimeout(redditUrl, 3500),
+    ]);
+
+    const hnHits = Array.isArray(hnData?.hits) ? hnData.hits : [];
+    const strongHn = hnHits.find((h) => Number(h?.num_comments || 0) >= 3 || Number(h?.points || 0) >= 10);
+    if (strongHn) {
+      addSource(
+        "Hacker News",
+        `${strongHn.title || query} (${strongHn.points || 0} points, ${strongHn.num_comments || 0} comments)`
+      );
+    }
+
+    const redditChildren = Array.isArray(redditData?.data?.children) ? redditData.data.children : [];
+    const strongReddit = redditChildren
+      .map((c) => c?.data)
+      .find((d) => d && (Number(d.num_comments || 0) >= 4 || Number(d.score || 0) >= 10));
+    if (strongReddit) {
+      const sub = strongReddit.subreddit_name_prefixed || "Reddit";
+      addSource(
+        `Reddit (${sub})`,
+        `${strongReddit.title || query} (${strongReddit.score || 0} upvotes, ${strongReddit.num_comments || 0} comments)`
+      );
+    }
+  }
+
+  const independentSources = [...sourcesMap.values()];
+  return {
+    hasBroadConsensus: independentSources.length >= 3,
+    independentSources: independentSources.slice(0, 6),
+    snippets: independentSources.length >= 3 ? snippets.slice(0, 5) : [],
+  };
+}
+
 function buildEditorialPrompt(items) {
   const inputPayload = items.map((item, idx) => ({
     index: idx,
@@ -645,21 +1224,33 @@ function buildEditorialPrompt(items) {
     title: item.rawTitle,
     snippet: item.rawSnippet.slice(0, 700),
     url: item.sourceUrl,
+    consensusSourceCount: item.consensus?.independentSources?.length || 1,
+    consensusSources: item.consensus?.hasBroadConsensus ? item.consensus.independentSources : [],
+    consensusSnippets: item.consensus?.hasBroadConsensus ? item.consensus.snippets : [],
   }));
 
-  return `אתה עורך החדשות הטכנולוגי של "AI Pulse" המיועד לקורא מתחיל בישראל (דודי) שרוצה להבין טכנולוגיה ובינה מלאכותית מאפס.
+  return `אתה עורך החדשות הטכנולוגי של "AI Pulse" המיועד לקהל הקוראים הרחב בישראל ולקוראים מתחילים שרוצים להבין טכנולוגיה ובינה מלאכותית מאפס.
 קבל רשימת כתבות אמיתיות מ-RSS. עבור כל כתבה החזר אובייקט ב-JSON בלבד (מערך JSON תקין, ללא טקסט מסביב).
 
 כללים קריטיים:
 1. אל תמציא עובדות! התבסס אך ורק על הכותרת והתקציר שסופקו.
-2. תרגם/כתוב בעברית טבעית, ברורה ופשוטה.
+2. תרגם/כתוב בעברית טבעית, ברורה ופשוטה הפונה לקהל הקוראים הכללי. אסור בהחלט לפנות לאדם מסוים או לשם פרטי (כגון "דודי", "למה זה שווה לדודי" או "בשבילך, דודי"). השתמש תמיד בניסוח ניטרלי לכל הקוראים כגון "למה זה חשוב" או "מה זה אומר למשתמשים".
 3. קטגוריה (category) חייבת להיות אחת מתוך: "ai", "models", "tools", "hardware", "security", "wonder".
    - השתמש ב-"wonder" (דברים יפים) לסיפורים מעוררי השראה, מדע, חלל, רובוטיקה מדהימה או פריצות דרך מפתיעות.
-4. חשיבות (importance): מספר שלם בין 1 ל-10. תן 8-10 רק לחדשות באמת גדולות וחשובות.
-5. סיכום קצר (summary): 1-2 משפטים תמציתיים (עד 190 תווים).
-6. גוף הכתבה (bodyMarkdown): 3-4 פסקאות קצרות בפורמט Markdown עם כותרות משנה (###) שמסבירות מה קרה ולמה זה חשוב למתחיל.
-7. מושגים טכניים (terms): רשימה של 2-4 מושגים טכניים שמופיעים בכתבה עם הסבר פשוט מאפס בעברית (כל אובייקט: {"term": "...", "simple": "..."}).
-8. זמן קריאה (readTimeMinutes): 1 עד 4.
+4. חשיבות (importance): מספר שלם בין 1 ל-10. תן 8-10 רק לחדשות באמת גדולות וחשובות (השקת מודל משמעותי, כלי מפתח מרכזי, פריצת דרך אמיתית).
+5. סיווג מדויק (בוליאני):
+   - "isNewModel": true רק אם הכתבה מכריזה על מודל AI חדש או גרסה חדשה של מודל.
+   - "isNewTool": true רק אם הכתבה מציגה כלי/סוכן/פלטפורמה חדשה למפתחים או למשתמשים.
+   - "isResearch": true רק אם זה מחקר מדעי, מאמר אקדמי, arXiv או בנצ'מרק טכני.
+   - "isBeautiful": true רק אם זה סיפור מעורר השראה/מדע/חלל/רובוטיקה מופלאה.
+6. סיכום קצר (summary): 1-2 משפטים תמציתיים (עד 190 תווים).
+7. גוף הכתבה (bodyMarkdown): 3-4 פסקאות קצרות בפורמט Markdown עם כותרות משנה (### למה זה חשוב / ### מה זה אומר למשתמשים) שמסבירות מה קרה ולמה זה חשוב לכל קורא. הפרידו בין עובדות לפרשנות.
+8. מושגים טכניים (terms): רשימה של 2-4 מושגים טכניים שמופיעים בכתבה עם הסבר פשוט מאפס בעברית (כל אובייקט: {"term": "...", "simple": "..."}).
+9. קונצנזוס של מקורות מרובים ("מה אומרים על זה"):
+   - רק אם consensusSourceCount >= 3 ו-consensusSnippets אינו ריק:
+     סכם בקצרה בעברית (עד 240 תווים ב-opinionSummary) מה ההתרשמות/התגובה הכללית של התעשייה והקהילה על בסיס consensusSnippets בלבד, קבע opinionSentiment ("positive" | "negative" | "mixed"), ורשום את שמות המקורות ב-opinionSources.
+   - אם consensusSourceCount < 3 או consensusSnippets ריק: חובה להשאיר opinionSummary="", opinionSentiment="", opinionSources=[]. אסור להמציא דעות!
+10. זמן קריאה (readTimeMinutes): 1 עד 4.
 
 סכמת הפלט לכל איבר במערך:
 {
@@ -670,6 +1261,13 @@ function buildEditorialPrompt(items) {
   "category": "ai" | "models" | "tools" | "hardware" | "security" | "wonder",
   "importance": number,
   "readTimeMinutes": number,
+  "isNewModel": boolean,
+  "isNewTool": boolean,
+  "isResearch": boolean,
+  "isBeautiful": boolean,
+  "opinionSummary": string,
+  "opinionSentiment": "positive" | "negative" | "mixed" | "",
+  "opinionSources": [string],
   "terms": [{"term": string, "simple": string}]
 }
 
@@ -870,8 +1468,16 @@ async function main() {
     health.duplicatesDeleted += cleanup.deleted;
     health.imagesBackfilled += cleanup.backfilled;
 
-    if (runStartMs - prevMaintenanceAtMs >= MAINTENANCE_INTERVAL_MS) {
-      const maint = await runPeriodicMaintenance(db, cleanup, statsRef, runStartMs);
+    if (!cleanup.personalRefCleanupDone) {
+      health.fieldsRepaired += await cleanupPersonalReferencesOnce(db, cleanup);
+    }
+
+    const shouldRunPeriodicMaint = runStartMs - prevMaintenanceAtMs >= MAINTENANCE_INTERVAL_MS;
+    const youtubeCatalogPromise = fetchOfficialYouTubeCatalog();
+
+    if (shouldRunPeriodicMaint) {
+      const maintCatalog = await youtubeCatalogPromise;
+      const maint = await runPeriodicMaintenance(db, cleanup, statsRef, runStartMs, maintCatalog);
       health.imagesBackfilled += maint.imagesBackfilled;
       health.fieldsRepaired += maint.fieldsRepaired;
       health.duplicatesDeleted += maint.duplicatesDeleted;
@@ -897,27 +1503,38 @@ async function main() {
           const rawSnippet = stripHtml(
             item.contentSnippet || item.summary || item.content || ""
           );
-          if (!isRelevant({ title: rawTitle, snippet: rawSnippet })) continue;
+          if (!isRelevantCandidate({ title: rawTitle, snippet: rawSnippet })) continue;
 
+          // Never backdate missing/unparseable dates to `nowMs` (prevents evergreen quota padding)
           const pubRaw = item.isoDate || item.pubDate || "";
-          const pubDate = pubRaw ? new Date(pubRaw) : new Date(nowMs);
-          let publishedAtMs = Number.isNaN(pubDate.getTime()) ? nowMs : pubDate.getTime();
-          // Reject very old articles (>7 days) or absurdly far future dates (>24h)
-          if (publishedAtMs < nowMs - MAX_ARTICLE_AGE_MS) continue;
+          if (!pubRaw) continue;
+          const pubDate = new Date(pubRaw);
+          let publishedAtMs = pubDate.getTime();
+          if (!Number.isFinite(publishedAtMs) || Number.isNaN(publishedAtMs)) continue;
+
+          // Enforce strict 48h freshness window for new articles (never pad with old items)
+          if (publishedAtMs < nowMs - FRESH_CANDIDATE_MAX_AGE_MS) continue;
           if (publishedAtMs > nowMs + 24 * 60 * 60 * 1000) continue;
-          // Clamp minor clock skew in future to now
           if (publishedAtMs > nowMs + MAX_FUTURE_SKEW_MS) publishedAtMs = nowMs;
 
-          fetched.push({
+          const rssImageUrl = extractRssImage(item);
+          const rssYt = extractRssYouTubeVideo(item);
+          const candidateObj = {
             id: docIdForUrl(sourceUrl),
             sourceName,
+            isAggregatorFeed: feed.name.startsWith("Google News") || feed.name === "Hacker News" || feed.name === "Show HN AI",
             defaultCategory: feed.defaultCategory,
             sourceUrl,
             rawTitle,
+            sourceTitle: rawTitle,
             rawSnippet,
-            rssImageUrl: extractRssImage(item),
+            rssImageUrl,
+            rssYouTubeVideoId: rssYt.videoId,
+            rssVideoDurationSec: rssYt.durationSec,
             publishedAtMs,
-          });
+          };
+          candidateObj.fp = buildStoryFingerprint(candidateObj);
+          fetched.push(candidateObj);
         }
         health.healthyFeeds++;
         console.log(`✓ Feed ${feed.name}: scanned`);
@@ -940,30 +1557,58 @@ async function main() {
       health.status = "degraded";
     }
 
-    // Deduplicate within run by doc ID, sort newest first
-    const uniqueMap = new Map();
-    for (const item of fetched) {
-      if (!uniqueMap.has(item.id)) uniqueMap.set(item.id, item);
-      else health.duplicatesPrevented++;
-    }
-    const orderedAll = [...uniqueMap.values()].sort((a, b) => b.publishedAtMs - a.publishedAtMs);
-    const ordered = [];
-    for (const item of orderedAll) {
-      if (ordered.some((o) => isSimilarTitle(item.rawTitle, o.rawTitle))) {
+    // Rank candidates: prefer direct primary outlets + newest timestamp so best source wins story clustering
+    const sortedCandidates = [...fetched].sort((a, b) => {
+      const aDirect = a.isAggregatorFeed ? 0 : 1;
+      const bDirect = b.isAggregatorFeed ? 0 : 1;
+      if (aDirect !== bDirect) return bDirect - aDirect;
+      return b.publishedAtMs - a.publishedAtMs;
+    });
+
+    // Multi-signal same-story clustering BEFORE Gemini (URL + image + entity/version/topic + title/summary similarity)
+    const runUnique = [];
+    for (const item of sortedCandidates) {
+      const dupInRun = runUnique.some((existing) => isSameStory(item.fp, existing.fp));
+      if (dupInRun) {
         health.duplicatesPrevented++;
         continue;
       }
-      ordered.push(item);
+      const dupInDb =
+        cleanup.knownIds.has(item.id) ||
+        (item.fp.imageKey && cleanup.knownImageKeys.has(item.fp.imageKey)) ||
+        cleanup.keptTitles.some((t) => isSameStory(item.fp, buildStoryFingerprint({ title: t }))) ||
+        cleanup.recentFingerprints.some((knownFp) => isSameStory(item.fp, knownFp));
+      if (dupInDb) {
+        health.duplicatesPrevented++;
+        continue;
+      }
+      runUnique.push(item);
     }
 
-    // Deduplicate against meta/titleIndex (no per-article reads)
+    // Re-sort genuinely unique candidates newest-first and resolve any remaining Google News wrapper URLs
+    runUnique.sort((a, b) => b.publishedAtMs - a.publishedAtMs);
+    const candidateShortlist = runUnique.slice(0, MAX_NEW_PER_RUN * 2);
+    await Promise.all(
+      candidateShortlist.map(async (item) => {
+        if (item.sourceUrl.includes("news.google.com")) {
+          const resolved = await resolveGoogleNewsRedirectIfNeeded(item.sourceUrl);
+          if (resolved && resolved !== item.sourceUrl) {
+            item.sourceUrl = resolved;
+            item.id = docIdForUrl(resolved);
+            item.fp = buildStoryFingerprint(item);
+          }
+        }
+      })
+    );
+
+    // Re-verify uniqueness after resolving Google News redirects; MAX_NEW_PER_RUN=8 is a CEILING, never a target!
     const newItems = [];
-    for (const item of ordered) {
-      if (cleanup.knownIds.has(item.id)) {
-        health.duplicatesPrevented++;
-        continue;
-      }
-      if (cleanup.keptTitles.some((t) => isSimilarTitle(item.rawTitle, t))) {
+    for (const item of candidateShortlist) {
+      const dupKnown =
+        cleanup.knownIds.has(item.id) ||
+        cleanup.recentFingerprints.some((knownFp) => isSameStory(item.fp, knownFp)) ||
+        newItems.some((picked) => isSameStory(item.fp, picked.fp));
+      if (dupKnown) {
         health.duplicatesPrevented++;
         continue;
       }
@@ -971,22 +1616,38 @@ async function main() {
       if (newItems.length >= MAX_NEW_PER_RUN) break;
     }
 
+    console.log(
+      `Quality gate: selected ${newItems.length}/${MAX_NEW_PER_RUN} genuinely fresh & unique articles ` +
+        `(prevented ${health.duplicatesPrevented} duplicates before AI; zero quota padding).`
+    );
+
     // Read current daily push counter for health reporting
     const statsSnapInitial = await statsRef.get();
     let sentToday = statsSnapInitial.exists ? Number(statsSnapInitial.data()?.sentCount || 0) : 0;
     if (!Number.isFinite(sentToday) || sentToday < 0) sentToday = 0;
+    let lastPushAtMs = statsSnapInitial.exists ? Number(statsSnapInitial.data()?.lastPushAtMs || 0) : 0;
+    if (!Number.isFinite(lastPushAtMs) || lastPushAtMs < 0) lastPushAtMs = 0;
     health.sentToday = sentToday;
 
     if (newItems.length === 0) {
-      console.log("Nothing new to publish. Done.");
+      console.log("No genuinely fresh unique AI/tech articles found this run (0 published, no padding). Done.");
       return;
     }
 
-    // Fetch og:image URLs & verify reachability (never save broken/blocked images!)
+    // Fetch page metadata (og:image + canonical redirect URL + embedded YouTube), consensus, and YouTube catalog in parallel
+    const youtubeCatalog = await youtubeCatalogPromise;
     await Promise.all(
       newItems.map(async (item) => {
-        const og = await fetchOgImage(item.sourceUrl);
-        const candidates = [og, item.rssImageUrl].filter(Boolean);
+        const [pageMeta, consensus] = await Promise.all([
+          fetchArticlePageMetadata(item.sourceUrl),
+          collectIndependentConsensusOpinions(item, fetched),
+        ]);
+        if (pageMeta.finalUrl && pageMeta.finalUrl !== item.sourceUrl && !pageMeta.finalUrl.includes("news.google.com")) {
+          item.sourceUrl = pageMeta.finalUrl;
+          item.id = docIdForUrl(pageMeta.finalUrl);
+          item.fp = buildStoryFingerprint(item);
+        }
+        const candidates = [pageMeta.imageUrl, item.rssImageUrl].filter(Boolean);
         let verifiedUrl = "";
         for (const cand of candidates) {
           if (await verifyImageUrlReachable(cand)) {
@@ -995,12 +1656,53 @@ async function main() {
           }
         }
         item.imageUrl = verifiedUrl;
+        item.imageKey = normalizeImageKey(verifiedUrl);
         item.imageCredit = verifiedUrl ? `תמונה: ${item.sourceName}` : "";
+        item.consensus = consensus;
+
+        // Safe & free official YouTube video resolution (embedded in source OR official company YouTube channel feed)
+        const directVideoId = item.rssYouTubeVideoId || pageMeta.youtubeVideoId || "";
+        let resolvedVideo = null;
+        if (directVideoId) {
+          resolvedVideo = await verifyYouTubeVideoOembed(directVideoId, item.rssVideoDurationSec);
+        }
+        if (!resolvedVideo && youtubeCatalog.length > 0) {
+          const officialMatch = findMatchingOfficialYouTubeVideo(item, youtubeCatalog);
+          if (officialMatch) {
+            resolvedVideo = await verifyYouTubeVideoOembed(officialMatch.videoId, 0);
+          }
+        }
+        item.video = resolvedVideo;
       })
     );
 
+    // Filter out any post-metadata canonical URL or image collisions before spending AI tokens
+    const filteredForAi = [];
+    for (const item of newItems) {
+      const collidesPostMeta =
+        cleanup.knownIds.has(item.id) ||
+        (item.imageKey && cleanup.knownImageKeys.has(item.imageKey)) ||
+        cleanup.recentFingerprints.some((kfp) => isSameStory(item.fp, kfp)) ||
+        filteredForAi.some(
+          (kept) =>
+            kept.id === item.id ||
+            (item.imageKey && kept.imageKey === item.imageKey) ||
+            isSameStory(item.fp, kept.fp)
+        );
+      if (collidesPostMeta) {
+        health.duplicatesPrevented++;
+        continue;
+      }
+      filteredForAi.push(item);
+    }
+
+    if (filteredForAi.length === 0) {
+      console.log("All shortlisted articles collapsed into duplicates after canonical URL/image resolution. Done.");
+      return;
+    }
+
     // ONE batched AI request (Gemini primary -> optional Groq backup if GROQ_API_KEY is set)
-    const { results: aiResults, modelUsed, providerUsed } = await callGeminiBatch(newItems);
+    const { results: aiResults, modelUsed, providerUsed } = await callGeminiBatch(filteredForAi);
     health.geminiModelUsed = modelUsed;
     health.aiProviderUsed = providerUsed || "gemini";
     const byIndex = new Map();
@@ -1010,11 +1712,12 @@ async function main() {
       }
     }
 
-    // Validate & save verified articles to Firestore
+    // Validate & save verified articles to Firestore (with post-translation dedup check)
     const savedForPush = [];
+    const savedFps = [];
     const saveNowMs = Date.now();
-    for (let i = 0; i < newItems.length; i++) {
-      const src = newItems[i];
+    for (let i = 0; i < filteredForAi.length; i++) {
+      const src = filteredForAi[i];
       const ai = byIndex.get(i);
       if (!ai || !src.sourceUrl.startsWith("https://")) continue;
 
@@ -1028,24 +1731,84 @@ async function main() {
             .filter((t) => t?.term && t?.simple)
             .slice(0, 5)
             .map((t) => ({
-              term: String(t.term).trim().slice(0, 80),
-              simple: String(t.simple).trim().slice(0, 400),
+              term: sanitizeReaderAddressing(String(t.term).trim()).slice(0, 80),
+              simple: sanitizeReaderAddressing(String(t.simple).trim()).slice(0, 400),
             }))
         : [];
 
-      const aiTitle = String(ai.title || "").trim().slice(0, 180);
-      const aiSummary = String(ai.summary || "").trim().slice(0, 300);
-      const aiBody = String(ai.bodyMarkdown || "").trim().slice(0, 12000);
+      const aiTitle = sanitizeReaderAddressing(String(ai.title || "").trim()).slice(0, 180);
+      const aiSummary = sanitizeReaderAddressing(String(ai.summary || "").trim()).slice(0, 300);
+      const aiBody = sanitizeReaderAddressing(String(ai.bodyMarkdown || "").trim()).slice(0, 12000);
+      const heuristicFlags = classifyArticleFlagsHeuristic({
+        title: `${src.rawTitle} ${aiTitle}`,
+        summary: `${src.rawSnippet} ${aiSummary}`,
+        category,
+      });
+      const isNewModel = Boolean(ai.isNewModel) || heuristicFlags.isNewModel;
+      const isNewTool = Boolean(ai.isNewTool) || heuristicFlags.isNewTool;
+      const isResearch = Boolean(ai.isResearch) || heuristicFlags.isResearch;
+      const isBeautiful = Boolean(ai.isBeautiful) || heuristicFlags.isBeautiful;
+
+      // Enforce >= 3 genuinely independent sources before storing consensus opinion
+      const validSentiment = new Set(["positive", "negative", "mixed"]);
+      const rawSentiment = String(ai.opinionSentiment || "").trim().toLowerCase();
+      const rawOpinionSummary = sanitizeReaderAddressing(String(ai.opinionSummary || "").trim()).slice(0, 320);
+      const consensusSources = src.consensus?.hasBroadConsensus ? src.consensus.independentSources : [];
+      const hasVerifiedConsensus =
+        consensusSources.length >= 3 &&
+        rawOpinionSummary.length >= 12 &&
+        hasHebrew(rawOpinionSummary) &&
+        validSentiment.has(rawSentiment);
+
+      const opinionSummary = hasVerifiedConsensus ? rawOpinionSummary : "";
+      const opinionSentiment = hasVerifiedConsensus ? rawSentiment : "";
+      const opinionSources = hasVerifiedConsensus ? consensusSources.slice(0, 6) : [];
+
       const { dateLabel, timeLabel } = getIsraelDateParts(new Date(src.publishedAtMs));
       const finalImageUrl = src.imageUrl || fallbackImage(category);
       const finalImageCredit = src.imageUrl ? src.imageCredit : "Unsplash";
+      const postAiFp = buildStoryFingerprint({
+        id: src.id,
+        title: aiTitle,
+        sourceTitle: src.rawTitle,
+        summary: aiSummary,
+        sourceUrl: src.sourceUrl,
+        imageUrl: finalImageUrl,
+        publishedAtMs: src.publishedAtMs,
+      });
+
+      // Last-chance server duplicate guard after Hebrew translation
+      const dupAfterAi =
+        savedFps.some((fp) => isSameStory(postAiFp, fp)) ||
+        cleanup.keptTitles.some((t) => isSameStory(postAiFp, buildStoryFingerprint({ title: t }))) ||
+        cleanup.recentFingerprints.some((fp) => isSameStory(postAiFp, fp));
+      if (dupAfterAi) {
+        health.duplicatesPrevented++;
+        console.log(`↷ Post-AI same-story duplicate suppressed: ${aiTitle}`);
+        continue;
+      }
+
       const docData = {
         title: aiTitle,
         summary: aiSummary,
         bodyMarkdown: aiBody || aiSummary,
         category,
         importance,
+        isNewModel,
+        isNewTool,
+        isResearch,
+        isBeautiful,
+        opinionSummary,
+        opinionSentiment,
+        opinionSources,
+        videoId: src.video?.videoId || "",
+        videoTitle: src.video?.videoTitle || "",
+        videoChannel: src.video?.videoChannel || "",
+        videoThumbnailUrl: src.video?.videoThumbnailUrl || "",
+        videoDurationSec: src.video?.videoDurationSec || 0,
         sourceName: src.sourceName,
+        sourceTitle: src.rawTitle.slice(0, 180),
+        storyKey: postAiFp.storyKey.slice(0, 120),
         sourceUrl: src.sourceUrl,
         imageUrl: finalImageUrl,
         imageCredit: finalImageCredit,
@@ -1072,6 +1835,7 @@ async function main() {
         health.articlesSaved++;
         console.log(`✓ Saved article [${importance}/10][${category}]: ${docData.title}`);
         savedForPush.push({ id: src.id, ...docData });
+        savedFps.push(postAiFp);
       } catch (err) {
         if (err?.code === 6 || /ALREADY_EXISTS/i.test(err?.message || "")) {
           health.duplicatesPrevented++;
@@ -1090,8 +1854,26 @@ async function main() {
       const mergedIds = [...new Set([...savedForPush.map((a) => a.id), ...cleanup.knownIds])]
         .filter(Boolean)
         .slice(0, TITLE_INDEX_MAX_IDS);
+      const mergedImageKeys = [
+        ...new Set([
+          ...savedForPush.map((a) => normalizeImageKey(a.imageUrl)).filter(Boolean),
+          ...(cleanup.knownImageKeys || []),
+        ]),
+      ].slice(0, TITLE_INDEX_MAX_TITLES);
+      const mergedFps = [
+        ...savedForPush.map((a) => serializeFingerprintForIndex(a)),
+        ...(cleanup.recentFingerprints || []).map((fp) => serializeFingerprintForIndex(fp)),
+      ].slice(0, TITLE_INDEX_MAX_FINGERPRINTS);
       await cleanup.indexRef.set(
-        { cleanupDone: true, titles: mergedTitles, ids: mergedIds, updatedAtMs: Date.now() },
+        {
+          cleanupDone: true,
+          dedupVersion: DEDUP_INDEX_VERSION,
+          titles: mergedTitles,
+          ids: mergedIds,
+          imageKeys: mergedImageKeys,
+          recentFingerprints: mergedFps,
+          updatedAtMs: Date.now(),
+        },
         { merge: true }
       );
     }
@@ -1103,15 +1885,51 @@ async function main() {
       return;
     }
 
-    // Only push articles that were actually saved in Firestore above
-    for (const article of savedForPush) {
+    // Prioritize pushing major innovations & new models first, then newest timestamp
+    const isMajorPush = (x) =>
+      Boolean(x.isNewModel || x.isNewTool || Number(x.importance || 5) >= 8);
+    const prioritizedForPush = [...savedForPush].sort((a, b) => {
+      const score = (x) =>
+        (x.isNewModel ? 45 : 0) +
+        (x.isNewTool ? 25 : 0) +
+        (x.isResearch ? 12 : 0) +
+        (Number(x.importance || 5) >= 8 ? 20 : Number(x.importance || 5));
+      const diff = score(b) - score(a);
+      if (diff !== 0) return diff;
+      return Number(b.publishedAtMs || 0) - Number(a.publishedAtMs || 0);
+    });
+
+    // Smart anti-flood pacing: max 2 pushes per 5-minute run, routine pushes spaced >= 15 min.
+    // All articles remain saved in Firestore and arrive normally inside the app.
+    const MIN_STANDARD_PUSH_SPACING_MS = 15 * 60 * 1000;
+    const MAX_PUSHES_PER_RUN = 2;
+    const pushedIdsInRun = new Set();
+    let pushesSentThisRun = 0;
+
+    for (const article of prioritizedForPush) {
       if (sentToday >= DEFAULT_DAILY_PUSH_LIMIT) {
         console.log(`Daily server push cap (${DEFAULT_DAILY_PUSH_LIMIT}) reached.`);
         break;
       }
+      if (pushesSentThisRun >= MAX_PUSHES_PER_RUN) {
+        console.log(`Run push cap (${MAX_PUSHES_PER_RUN}) reached; remaining saved articles available in app.`);
+        break;
+      }
+      if (article.notified || pushedIdsInRun.has(article.id)) continue;
+
+      const major = isMajorPush(article);
+      if (pushesSentThisRun >= 1 && !major) {
+        console.log(`↷ Skipping secondary non-breaking push this run to avoid flooding: ${article.title}`);
+        continue;
+      }
+      const nowPushMs = Date.now();
+      if (!major && lastPushAtMs > 0 && nowPushMs - lastPushAtMs < MIN_STANDARD_PUSH_SPACING_MS) {
+        console.log(`↷ Spacing routine push (${Math.round((nowPushMs - lastPushAtMs) / 60000)}m since last push): ${article.title}`);
+        continue;
+      }
 
       let topic = "news";
-      if (article.importance >= 8) {
+      if (article.importance >= 8 || article.isNewModel || article.isNewTool) {
         topic = "news";
       } else if (article.category === "wonder" && article.importance >= 6) {
         topic = "wonder";
@@ -1119,8 +1937,10 @@ async function main() {
       if (!topic) continue;
 
       try {
+        const prefix = whenPushPrefix(article, topic);
+        const notifTitle = prefix ? `${prefix}${article.title}` : article.title;
         const notificationPayload = {
-          title: topic === "wonder" ? `דברים יפים: ${article.title}` : article.title,
+          title: notifTitle,
           body: article.summary,
         };
         if (article.imageUrl && article.imageUrl.startsWith("https://")) {
@@ -1138,20 +1958,33 @@ async function main() {
             body: article.summary,
             imageUrl: article.imageUrl || "",
             sourceUrl: article.sourceUrl,
+            importance: String(article.importance || 5),
+            isNewModel: String(Boolean(article.isNewModel)),
+            isNewTool: String(Boolean(article.isNewTool)),
+            isResearch: String(Boolean(article.isResearch)),
+            isBeautiful: String(Boolean(article.isBeautiful)),
+            publishedAtMs: String(article.publishedAtMs || 0),
           },
           android: {
-            priority: "high",
+            priority: major ? "high" : "normal",
             notification: {
-              channelId: "ai_pulse_breaking",
+              channelId: topic === "wonder" ? "ai_pulse_wonder" : "ai_pulse_breaking",
             },
           },
         });
 
+        pushedIdsInRun.add(article.id);
         await db.collection("articles").doc(article.id).update({ notified: true });
         sentToday += 1;
+        pushesSentThisRun += 1;
+        lastPushAtMs = Date.now();
         health.sentToday = sentToday;
         await statsRef.set(
-          { sentCount: sentToday, updatedAt: FieldValue.serverTimestamp() },
+          {
+            sentCount: sentToday,
+            lastPushAtMs,
+            updatedAt: FieldValue.serverTimestamp(),
+          },
           { merge: true }
         );
         console.log(`✓ Sent FCM push to topic '${topic}' for: ${article.title}`);

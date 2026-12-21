@@ -2,7 +2,6 @@ package com.example.ui.screens
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -12,23 +11,30 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -37,10 +43,13 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.data.AdminSuggestedAction
+import com.example.data.ArticleReport
 import com.example.data.ServerHealth
 import com.example.data.UserProfile
 import com.example.ui.components.ErrorRetryCard
@@ -49,7 +58,11 @@ import com.example.ui.components.KickerLabel
 import com.example.ui.components.SectionHeading
 import com.example.ui.components.UserAvatarCircle
 import com.example.ui.theme.EditorialCorner
+import com.example.ui.theme.EditorialDialogCorner
+import com.example.ui.theme.EditorialPanelCorner
+import com.example.ui.theme.EditorialPillCorner
 import com.example.ui.theme.EditorialRankStyle
+import com.example.viewmodel.AdminChatEntry
 import com.example.viewmodel.DataState
 import java.text.SimpleDateFormat
 import java.util.Calendar
@@ -61,12 +74,22 @@ import java.util.TimeZone
 fun AdminUsersScreen(
     usersState: DataState<List<UserProfile>>,
     serverHealthState: DataState<ServerHealth?>,
+    reportsState: DataState<List<ArticleReport>>,
+    isAdminWorkerConfigured: Boolean,
+    adminChatMessages: List<AdminChatEntry>,
+    isAdminAiLoading: Boolean,
+    onAskAdminAi: (String) -> Unit,
+    onConfirmAdminAction: (String, String?) -> Unit,
+    onUpdateReportStatus: (String, Boolean) -> Unit,
+    onDeleteReport: (String) -> Unit,
     onRefresh: () -> Unit,
     onBack: () -> Unit,
 ) {
     BackHandler(onBack = onBack)
 
     var searchQuery by remember { mutableStateOf("") }
+    var aiPrompt by remember { mutableStateOf("") }
+    var pendingAction by remember { mutableStateOf<AdminSuggestedAction?>(null) }
 
     LaunchedEffect(Unit) {
         onRefresh()
@@ -181,6 +204,34 @@ fun AdminUsersScreen(
                             )
                         }
 
+                        item(key = "admin_ai_assistant") {
+                            AdminAiAssistantCard(
+                                isWorkerConfigured = isAdminWorkerConfigured,
+                                messages = adminChatMessages,
+                                isLoading = isAdminAiLoading,
+                                prompt = aiPrompt,
+                                onPromptChange = { aiPrompt = it },
+                                onSendPrompt = {
+                                    val clean = aiPrompt.trim()
+                                    if (clean.isNotEmpty()) {
+                                        onAskAdminAi(clean)
+                                        aiPrompt = ""
+                                    }
+                                },
+                                onQuickPrompt = { quick -> onAskAdminAi(quick) },
+                                onRequestAction = { action -> pendingAction = action },
+                            )
+                        }
+
+                        item(key = "admin_mistake_reports") {
+                            AdminArticleReportsCard(
+                                state = reportsState,
+                                dateFmt = dateFmt,
+                                onUpdateStatus = onUpdateReportStatus,
+                                onDelete = onDeleteReport,
+                            )
+                        }
+
                         item(key = "admin_kpis") {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
@@ -206,10 +257,12 @@ fun AdminUsersScreen(
                                 placeholder = { Text("חיפוש לפי שם או מייל") },
                                 leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
                                 singleLine = true,
-                                shape = EditorialCorner,
+                                shape = EditorialPillCorner,
                                 colors = OutlinedTextFieldDefaults.colors(
-                                    focusedBorderColor = MaterialTheme.colorScheme.onBackground,
-                                    unfocusedBorderColor = MaterialTheme.colorScheme.outline,
+                                    focusedContainerColor = MaterialTheme.colorScheme.surfaceVariant,
+                                    unfocusedContainerColor = MaterialTheme.colorScheme.surfaceVariant,
+                                    focusedBorderColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.55f),
+                                    unfocusedBorderColor = Color.Transparent,
                                 ),
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -308,6 +361,207 @@ fun AdminUsersScreen(
         }
     }
     }
+
+    val confirmTarget = pendingAction
+    if (confirmTarget != null) {
+        AlertDialog(
+            onDismissRequest = { pendingAction = null },
+            shape = EditorialDialogCorner,
+            title = { Text("אישור פעולת מנהל") },
+            text = { Text("לאשר ביצוע פעולה: \"${confirmTarget.label}\"?") },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        pendingAction = null
+                        onConfirmAdminAction(confirmTarget.type, confirmTarget.articleId)
+                    },
+                    shape = EditorialPillCorner,
+                ) {
+                    Text("אישור וביצוע")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingAction = null }) {
+                    Text("ביטול")
+                }
+            },
+        )
+    }
+}
+
+@Composable
+private fun AdminAiAssistantCard(
+    isWorkerConfigured: Boolean,
+    messages: List<AdminChatEntry>,
+    isLoading: Boolean,
+    prompt: String,
+    onPromptChange: (String) -> Unit,
+    onSendPrompt: () -> Unit,
+    onQuickPrompt: (String) -> Unit,
+    onRequestAction: (AdminSuggestedAction) -> Unit,
+) {
+    Surface(
+        color = MaterialTheme.colorScheme.surfaceVariant,
+        shape = EditorialPanelCorner,
+        tonalElevation = 0.dp,
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("admin_ai_assistant_card"),
+    ) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        SectionHeading(
+            title = "עוזר AI למנהל",
+            subtitle = if (isWorkerConfigured) "Cloudflare Worker מחובר" else "ממתין לחיבור Worker",
+        )
+
+        if (!isWorkerConfigured) {
+            Text(
+                text = "ללא מפתח AI באפליקציה: העוזר פועל דרך Cloudflare Worker חינמי עם אימות Firebase Admin.\nפריסה: ראו cloudflare-worker/README.he.md והגדירו ADMIN_WORKER_URL.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+
+        // Confirmed management actions (NEVER run without confirmation dialog)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            OutlinedButton(
+                onClick = { onRequestAction(AdminSuggestedAction("check_server", "בדיקת שרת")) },
+                shape = EditorialPillCorner,
+                modifier = Modifier
+                    .weight(1f)
+                    .heightIn(min = 48.dp),
+            ) {
+                Text("בדיקת שרת", style = MaterialTheme.typography.labelMedium)
+            }
+            OutlinedButton(
+                onClick = { onRequestAction(AdminSuggestedAction("trigger_scan", "הפעלת סריקת כתבות")) },
+                shape = EditorialPillCorner,
+                modifier = Modifier
+                    .weight(1f)
+                    .heightIn(min = 48.dp),
+            ) {
+                Text("הפעל סריקה", style = MaterialTheme.typography.labelMedium)
+            }
+            OutlinedButton(
+                onClick = { onRequestAction(AdminSuggestedAction("pause_notifications", "עצירת התראות לשעה")) },
+                shape = EditorialPillCorner,
+                modifier = Modifier
+                    .weight(1f)
+                    .heightIn(min = 48.dp),
+            ) {
+                Text("עצור התראות", style = MaterialTheme.typography.labelMedium)
+            }
+        }
+
+        if (messages.isNotEmpty()) {
+            HairlineRule()
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                messages.takeLast(6).forEach { entry ->
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(
+                                if (entry.isUser) MaterialTheme.colorScheme.surfaceVariant
+                                else MaterialTheme.colorScheme.background,
+                                EditorialCorner,
+                            )
+                            .padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Text(
+                            text = if (entry.isUser) "אתה: ${entry.text}" else entry.text,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                        if (!entry.isUser && entry.provider.isNotBlank()) {
+                            Text(
+                                text = entry.provider,
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Normal),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        val sug = entry.suggestedAction
+                        if (!entry.isUser && sug != null) {
+                            OutlinedButton(
+                                onClick = { onRequestAction(sug) },
+                                shape = EditorialPillCorner,
+                                modifier = Modifier.heightIn(min = 48.dp),
+                            ) {
+                                Text(sug.label, style = MaterialTheme.typography.labelMedium)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            OutlinedTextField(
+                value = prompt,
+                onValueChange = onPromptChange,
+                placeholder = { Text("שאל את עוזר המנהל…") },
+                singleLine = true,
+                shape = EditorialPillCorner,
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedContainerColor = MaterialTheme.colorScheme.surface,
+                    unfocusedContainerColor = MaterialTheme.colorScheme.surface,
+                    focusedBorderColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.55f),
+                    unfocusedBorderColor = Color.Transparent,
+                ),
+                modifier = Modifier
+                    .weight(1f)
+                    .testTag("admin_ai_prompt_input"),
+            )
+            IconButton(
+                onClick = onSendPrompt,
+                enabled = prompt.isNotBlank() && !isLoading,
+                modifier = Modifier.testTag("admin_ai_send_button"),
+            ) {
+                if (isLoading) {
+                    CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
+                } else {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Rounded.Send,
+                        contentDescription = "שלח שאלה לעוזר המנהל",
+                        tint = MaterialTheme.colorScheme.onBackground,
+                    )
+                }
+            }
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            OutlinedButton(
+                onClick = { onQuickPrompt("סכם את מצב השרת והשגיאות האחרונות") },
+                shape = EditorialPillCorner,
+                modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+            ) {
+                Text("סיכום שרת", style = MaterialTheme.typography.labelSmall)
+            }
+            OutlinedButton(
+                onClick = { onQuickPrompt("בדוק אם יש עומס או בעיות בקריאת המקורות") },
+                shape = EditorialPillCorner,
+                modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+            ) {
+                Text("אבחון מקורות", style = MaterialTheme.typography.labelSmall)
+            }
+        }
+    }
+    }
 }
 
 @Composable
@@ -316,23 +570,27 @@ private fun AdminKpiBox(
     value: String,
     modifier: Modifier = Modifier,
 ) {
-    Column(
-        modifier = modifier
-            .background(MaterialTheme.colorScheme.surface, EditorialCorner)
-            .border(1.dp, MaterialTheme.colorScheme.outline, EditorialCorner)
-            .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(4.dp),
+    Surface(
+        color = MaterialTheme.colorScheme.surfaceVariant,
+        shape = EditorialPanelCorner,
+        tonalElevation = 0.dp,
+        modifier = modifier,
     ) {
-        Text(
-            text = value,
-            style = EditorialRankStyle,
-            color = MaterialTheme.colorScheme.onBackground,
-        )
-        Text(
-            text = label,
-            style = MaterialTheme.typography.labelMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Text(
+                text = value,
+                style = EditorialRankStyle,
+                color = MaterialTheme.colorScheme.onBackground,
+            )
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
     }
 }
 
@@ -343,13 +601,18 @@ private fun ServerHealthCard(
 ) {
     var showErrors by remember { mutableStateOf(false) }
 
+    Surface(
+        color = MaterialTheme.colorScheme.surfaceVariant,
+        shape = EditorialPanelCorner,
+        tonalElevation = 0.dp,
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("admin_server_health_card"),
+    ) {
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .background(MaterialTheme.colorScheme.surface, EditorialCorner)
-            .border(1.dp, MaterialTheme.colorScheme.outline, EditorialCorner)
-            .padding(16.dp)
-            .testTag("admin_server_health_card"),
+            .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         SectionHeading(title = "מצב שרת")
@@ -538,6 +801,7 @@ private fun ServerHealthCard(
             }
         }
     }
+    }
 }
 
 @Composable
@@ -548,8 +812,8 @@ private fun HealthMetric(
 ) {
     Column(
         modifier = modifier
-            .background(MaterialTheme.colorScheme.surfaceVariant, EditorialCorner)
-            .padding(horizontal = 10.dp, vertical = 8.dp),
+            .background(MaterialTheme.colorScheme.surface, EditorialCorner)
+            .padding(horizontal = 12.dp, vertical = 10.dp),
         verticalArrangement = Arrangement.spacedBy(2.dp),
     ) {
         Text(
@@ -568,3 +832,158 @@ private fun HealthMetric(
         )
     }
 }
+
+@Composable
+private fun AdminArticleReportsCard(
+    state: DataState<List<ArticleReport>>,
+    dateFmt: SimpleDateFormat,
+    onUpdateStatus: (String, Boolean) -> Unit,
+    onDelete: (String) -> Unit,
+) {
+    Surface(
+        color = MaterialTheme.colorScheme.surfaceVariant,
+        shape = EditorialPanelCorner,
+        tonalElevation = 0.dp,
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("admin_article_reports_card"),
+    ) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        SectionHeading(title = "דיווחי טעויות בכתבות")
+
+        when (state) {
+            is DataState.Loading -> {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    CircularProgressIndicator(
+                        color = MaterialTheme.colorScheme.primary,
+                        strokeWidth = 2.dp,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Text(
+                        text = "טוען דיווחים…",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+            is DataState.Error -> {
+                Text(
+                    text = state.message,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            is DataState.Success -> {
+                val reports = state.data
+                if (reports.isEmpty()) {
+                    Text(
+                        text = "אין כרגע דיווחי טעויות פתוחים או שמורים.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                } else {
+                    val sorted = remember(reports) {
+                        reports.sortedWith(
+                            compareBy<ArticleReport> { it.isResolved }
+                                .thenByDescending { it.createdAt?.toDate()?.time ?: 0L }
+                        )
+                    }
+                    sorted.forEachIndexed { idx, rep ->
+                        if (idx > 0) HairlineRule()
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("admin_report_item_${rep.id}"),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                KickerLabel(
+                                    text = rep.reasonEnum.labelHebrew,
+                                    accentColor = if (rep.isResolved) {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    } else {
+                                        MaterialTheme.colorScheme.primary
+                                    },
+                                )
+                                Text(
+                                    text = if (rep.isResolved) "טופל" else "פתוח",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (rep.isResolved) {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    } else {
+                                        MaterialTheme.colorScheme.primary
+                                    },
+                                )
+                            }
+                            Text(
+                                text = rep.articleTitle,
+                                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                                color = if (rep.isResolved) {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                } else {
+                                    MaterialTheme.colorScheme.onBackground
+                                },
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            if (rep.details.isNotBlank()) {
+                                Text(
+                                    text = rep.details,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                )
+                            }
+                            val createdLabel = rep.createdAt?.toDate()?.let { dateFmt.format(it) }.orEmpty()
+                            if (createdLabel.isNotBlank()) {
+                                Text(
+                                    text = "נשלח: $createdLabel",
+                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Normal),
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                OutlinedButton(
+                                    onClick = { onUpdateStatus(rep.id, !rep.isResolved) },
+                                    shape = EditorialPillCorner,
+                                    modifier = Modifier.heightIn(min = 48.dp),
+                                ) {
+                                    Text(
+                                        text = if (rep.isResolved) "פתח מחדש" else "סמן כטופל",
+                                        style = MaterialTheme.typography.labelMedium,
+                                    )
+                                }
+                                TextButton(
+                                    onClick = { onDelete(rep.id) },
+                                    modifier = Modifier.heightIn(min = 48.dp),
+                                ) {
+                                    Text(
+                                        text = "מחק",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.primary,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    }
+}
+

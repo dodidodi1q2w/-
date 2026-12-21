@@ -281,6 +281,18 @@ test("Shared /articles collection is read-only for signed-in users and closed to
     })
   );
   await assertFails(dudiDb.collection("articles").doc("art_rss_001").delete());
+
+  const unverifiedAdminDb = testEnv.authenticatedContext("admin_uid_001", {
+    email: "d0527102665@gmail.com",
+    email_verified: false,
+  }).firestore();
+  await assertFails(unverifiedAdminDb.collection("articles").doc("art_rss_001").delete());
+
+  const adminDb = testEnv.authenticatedContext("admin_uid_001", {
+    email: "d0527102665@gmail.com",
+    email_verified: true,
+  }).firestore();
+  await assertSucceeds(adminDb.collection("articles").doc("art_rss_001").delete());
 });
 
 test("User profiles allow owner write/read and admin-only list", async () => {
@@ -499,4 +511,143 @@ test("meta/health is readable only by verified admin and closed to all client wr
   await assertFails(adminDb.collection("meta").doc("health").set({ status: "hacked" }));
 });
 
+test("Article mistake reports allow signed-in creation without PII and restrict read/manage to admin", async () => {
+  const past = new Date(Date.now() - 2000);
+  const ADMIN_UID = "admin_uid_001";
+  const ADMIN_EMAIL = "d0527102665@gmail.com";
+
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    await ctx.firestore().collection("articles").doc("art_001").set({
+      title: "מודל חדש שוחרר",
+      sourceUrl: "https://example.com/news",
+    });
+  });
+
+  const unauthDb = testEnv.unauthenticatedContext().firestore();
+  const userDb = testEnv.authenticatedContext(DUDI_UID, {
+    email: "reader@example.com",
+    email_verified: true,
+  }).firestore();
+  const otherDb = testEnv.authenticatedContext(OTHER_UID, {
+    email: "other@example.com",
+    email_verified: true,
+  }).firestore();
+  const unverifiedAdminDb = testEnv.authenticatedContext(ADMIN_UID, {
+    email: ADMIN_EMAIL,
+    email_verified: false,
+  }).firestore();
+  const adminDb = testEnv.authenticatedContext(ADMIN_UID, {
+    email: ADMIN_EMAIL,
+    email_verified: true,
+  }).firestore();
+
+  // Unauthenticated cannot create or read
+  await assertFails(unauthDb.collection("article_reports").get());
+  await assertFails(
+    unauthDb.collection("article_reports").doc("rep_unauth").set({
+      articleId: "art_001",
+      articleTitle: "מודל חדש שוחרר",
+      reason: "factual",
+      reporterUid: "anon",
+      status: "open",
+      createdAt: past,
+    })
+  );
+
+  // Valid signed-in report without optional details
+  await assertSucceeds(
+    userDb.collection("article_reports").doc("rep_1").set({
+      articleId: "art_001",
+      articleTitle: "מודל חדש שוחרר",
+      reason: "translation",
+      reporterUid: DUDI_UID,
+      status: "open",
+      createdAt: past,
+    })
+  );
+
+  // Valid signed-in report with optional details
+  await assertSucceeds(
+    otherDb.collection("article_reports").doc("rep_2").set({
+      articleId: "art_001",
+      articleTitle: "מודל חדש שוחרר",
+      reason: "broken_media",
+      details: "התמונה לא נטענת בכתבה",
+      reporterUid: OTHER_UID,
+      status: "open",
+      createdAt: past,
+    })
+  );
+
+  // Reject PII / extra ghost field
+  await assertFails(
+    userDb.collection("article_reports").doc("rep_pii").set({
+      articleId: "art_001",
+      articleTitle: "מודל חדש שוחרר",
+      reason: "other",
+      reporterUid: DUDI_UID,
+      email: "leak@example.com",
+      status: "open",
+      createdAt: past,
+    })
+  );
+
+  // Reject spoofed reporterUid
+  await assertFails(
+    otherDb.collection("article_reports").doc("rep_spoof").set({
+      articleId: "art_001",
+      articleTitle: "מודל חדש שוחרר",
+      reason: "factual",
+      reporterUid: DUDI_UID,
+      status: "open",
+      createdAt: past,
+    })
+  );
+
+  // Reject nonexistent articleId
+  await assertFails(
+    userDb.collection("article_reports").doc("rep_missing_art").set({
+      articleId: "missing_art",
+      articleTitle: "לא קיים",
+      reason: "factual",
+      reporterUid: DUDI_UID,
+      status: "open",
+      createdAt: past,
+    })
+  );
+
+  // Reject invalid reason or initial resolved status
+  await assertFails(
+    userDb.collection("article_reports").doc("rep_bad_reason").set({
+      articleId: "art_001",
+      articleTitle: "מודל חדש שוחרר",
+      reason: "spam",
+      reporterUid: DUDI_UID,
+      status: "open",
+      createdAt: past,
+    })
+  );
+  await assertFails(
+    userDb.collection("article_reports").doc("rep_bad_status").set({
+      articleId: "art_001",
+      articleTitle: "מודל חדש שוחרר",
+      reason: "factual",
+      reporterUid: DUDI_UID,
+      status: "resolved",
+      createdAt: past,
+    })
+  );
+
+  // Regular users & unverified admin cannot list, read, update, or delete reports
+  await assertFails(userDb.collection("article_reports").get());
+  await assertFails(userDb.collection("article_reports").doc("rep_1").get());
+  await assertFails(unverifiedAdminDb.collection("article_reports").get());
+  await assertFails(userDb.collection("article_reports").doc("rep_1").update({ status: "resolved" }));
+  await assertFails(userDb.collection("article_reports").doc("rep_1").delete());
+
+  // Verified admin can list, resolve status, and delete
+  await assertSucceeds(adminDb.collection("article_reports").get());
+  await assertSucceeds(adminDb.collection("article_reports").doc("rep_1").update({ status: "resolved" }));
+  await assertSucceeds(adminDb.collection("article_reports").doc("rep_2").delete());
+});
 

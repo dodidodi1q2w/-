@@ -2,13 +2,15 @@ package com.example.notifications
 
 import android.util.Log
 import com.example.data.PreferencesManager
+import com.example.data.ReaderTextSanitizer
 import com.google.firebase.messaging.FirebaseMessagingService
 import com.google.firebase.messaging.RemoteMessage
 import kotlinx.coroutines.runBlocking
 
 /**
  * Native Android FCM push handler for topics `news` ("חדשות") and `wonder` ("דברים יפים").
- * Respects per-device topic toggles, Israel quiet hours, Shabbat quiet mode,
+ * Respects per-device topic toggles, manual pause modes (1h / tomorrow 08:00 / off),
+ * important-innovations-only filter, Israel quiet hours, Shabbat quiet mode,
  * daily cap slider (1..100, default 15), and article deduplication.
  */
 class AiPulseMessagingService : FirebaseMessagingService() {
@@ -36,25 +38,40 @@ class AiPulseMessagingService : FirebaseMessagingService() {
         val imageUrl = data["imageUrl"]
             ?: remoteMessage.notification?.imageUrl?.toString().orEmpty()
 
+        val cleanTitle = ReaderTextSanitizer.clean(title)
+        val cleanBody = ReaderTextSanitizer.clean(body)
+        val importance = data["importance"]?.toIntOrNull() ?: 5
+        val isNewModel = data["isNewModel"]?.equals("true", ignoreCase = true) == true
+        val isNewTool = data["isNewTool"]?.equals("true", ignoreCase = true) == true
+        val isResearch = data["isResearch"]?.equals("true", ignoreCase = true) == true
+        val isBreakingOrMajor = importance >= 8 || isNewModel || isNewTool
+
         val prefs = PreferencesManager(applicationContext)
-        val shouldShow = runBlocking {
+        val decision = runBlocking {
+            val nowMs = System.currentTimeMillis()
             val settings = prefs.readSnapshotSettings()
-            if (topic == FcmTopics.WONDER && !settings.wonderTopicEnabled) {
-                Log.d("AiPulseFCM", "Skipping wonder push (disabled by user)")
-                return@runBlocking false
+            val eval = evaluateNotificationDispatch(
+                settings = settings,
+                topic = topic,
+                articleId = articleId,
+                title = cleanTitle,
+                isBreakingOrMajor = isBreakingOrMajor,
+                isResearch = isResearch,
+                nowMs = nowMs,
+            )
+            if (!eval.shouldDeliver) {
+                Log.d("AiPulseFCM", "Skipping push (anti-flood spacing, pause, quiet window, or duplicate)")
+                return@runBlocking NotificationDispatchDecision(shouldDeliver = false)
             }
-            if (topic == FcmTopics.NEWS && !settings.newsTopicEnabled) {
-                Log.d("AiPulseFCM", "Skipping news push (disabled by user)")
-                return@runBlocking false
-            }
-            if (isQuietWindowActive(settings)) {
-                Log.d("AiPulseFCM", "Skipping push (quiet hours or Shabbat)")
-                return@runBlocking false
-            }
-            prefs.recordNotificationSent(articleId)
+            val recorded = prefs.recordNotificationSent(
+                articleId = articleId,
+                titleKey = normalizeNotificationTitleKey(cleanTitle),
+                nowMs = nowMs,
+            )
+            if (recorded) eval else NotificationDispatchDecision(shouldDeliver = false)
         }
 
-        if (!shouldShow) return
+        if (!decision.shouldDeliver) return
 
         val bitmap = if (imageUrl.isNotBlank()) downloadNotificationBitmap(imageUrl) else null
         val channelId = if (topic == FcmTopics.WONDER) {
@@ -62,16 +79,17 @@ class AiPulseMessagingService : FirebaseMessagingService() {
         } else {
             NotificationChannels.BREAKING
         }
-        val notifId = (articleId ?: title).hashCode()
+        val notifId = (articleId ?: normalizeNotificationTitleKey(cleanTitle)).hashCode()
 
         showArticleNotification(
             context = applicationContext,
             channelId = channelId,
             notificationId = notifId,
-            title = title,
-            body = body,
+            title = cleanTitle,
+            body = cleanBody,
             articleId = articleId,
             imageBitmap = bitmap,
+            silentUpdate = decision.silentAlert,
         )
     }
 }

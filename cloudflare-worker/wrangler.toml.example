@@ -9,9 +9,14 @@ crons = ["*/15 * * * *"]
 [vars]
 GITHUB_BRANCH = "main"
 STALE_THRESHOLD_MINUTES = "20"
+FIREBASE_PROJECT_ID = "gen-lang-client-0655823956"
+FIREBASE_DATABASE_ID = "ai-studio-android-aipulse-270afc62-1d29-4fbc-8d37-08b336efbfcc"
 
-# DO NOT put tokens here! Run:
-#   npx wrangler secret put GITHUB_OWNER
-#   npx wrangler secret put GITHUB_REPO
-#   npx wrangler secret put GITHUB_TOKEN
-#   npx wrangler secret put MANUAL_SECRET   # optional
+# DO NOT put API keys or tokens here! Use `npx wrangler secret put`:
+#   GITHUB_OWNER
+#   GITHUB_REPO
+#   GITHUB_TOKEN
+#   GEMINI_API_KEY
+#   GROQ_API_KEY              # optional free backup AI
+#   FIREBASE_SERVICE_ACCOUNT  # optional, enables delete_article/delete_comment from Worker
+#   MANUAL_SECRET             # optional for /watchdog GET endpoint

@@ -3,6 +3,7 @@ package com.example.viewmodel
 import android.app.Application
 import android.content.Context
 import android.net.ConnectivityManager
+import android.net.Network
 import android.net.NetworkCapabilities
 import android.util.Log
 import androidx.lifecycle.AndroidViewModel
@@ -10,8 +11,12 @@ import androidx.lifecycle.viewModelScope
 import com.example.data.ALL_INTEREST_IDS
 import com.example.data.ADMIN_EMAIL
 import com.example.data.ARTICLES_PAGE_SIZE
+import com.example.data.AdminSuggestedAction
 import com.example.data.AiPulseRepository
 import com.example.data.ArticleComment
+import com.example.data.ArticleDeduplicator
+import com.example.data.ArticleReport
+import com.example.data.ArticleReportReason
 import com.example.data.COMMENTS_PAGE_SIZE
 import com.example.data.FavoriteItem
 import com.example.data.LocalArticleCache
@@ -19,9 +24,12 @@ import com.example.data.NewsArticle
 import com.example.data.NewsCategory
 import com.example.data.NotificationSettings
 import com.example.data.PreferencesManager
-import com.example.data.ReaderInterest
 import com.example.data.ReadingProgressState
+import com.example.data.RelatedArticlesFinder
+import com.example.data.SearchDateFilter
+import com.example.data.SearchFilterState
 import com.example.data.ServerHealth
+import com.example.data.SmartNewsSearch
 import com.example.data.TermExplanation
 import com.example.data.TextScaleOption
 import com.example.data.ThemeMode
@@ -59,6 +67,14 @@ data class GlossaryEntry(
     val sourceName: String,
 )
 
+data class AdminChatEntry(
+    val id: String,
+    val isUser: Boolean,
+    val text: String,
+    val provider: String = "",
+    val suggestedAction: AdminSuggestedAction? = null,
+)
+
 private const val LAST_SEEN_THROTTLE_MS = 30L * 60L * 1000L // 30 minutes
 private const val CACHE_STALE_MS = 10L * 60L * 1000L        // 10 minutes
 
@@ -84,6 +100,17 @@ class AiPulseViewModel(application: Application) : AndroidViewModel(application)
     private var hiddenIds: Set<String> = emptySet()
     private var lastCursorMs: Long? = null
     private var lastSyncedAtMs: Long = 0L
+    private var visitRotatedThisSession = false
+    private var backgroundedAtMs: Long = 0L
+    private var networkCallbackRegistered = false
+
+    private val _isOffline = MutableStateFlow(!isNetworkAvailable())
+    val isOffline: StateFlow<Boolean> = _isOffline.asStateFlow()
+
+    private val _previousVisitAtMs = MutableStateFlow(0L)
+
+    private val _lastSyncedFullLabel = MutableStateFlow("")
+    val lastSyncedFullLabel: StateFlow<String> = _lastSyncedFullLabel.asStateFlow()
 
     val themeMode: StateFlow<ThemeMode> = prefs.themeModeFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), ThemeMode.AUTO)
@@ -115,11 +142,17 @@ class AiPulseViewModel(application: Application) : AndroidViewModel(application)
     private val _hasMoreArticles = MutableStateFlow(true)
     val hasMoreArticles: StateFlow<Boolean> = _hasMoreArticles.asStateFlow()
 
+    val recentSearches: StateFlow<List<String>> = prefs.recentSearchesFlow
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
     private val _selectedCategory = MutableStateFlow(NewsCategory.ALL)
     val selectedCategory: StateFlow<NewsCategory> = _selectedCategory.asStateFlow()
 
     private val _searchQuery = MutableStateFlow("")
     val searchQuery: StateFlow<String> = _searchQuery.asStateFlow()
+
+    private val _searchFilterState = MutableStateFlow(SearchFilterState())
+    val searchFilterState: StateFlow<SearchFilterState> = _searchFilterState.asStateFlow()
 
     private val _selectedArticle = MutableStateFlow<NewsArticle?>(null)
     val selectedArticle: StateFlow<NewsArticle?> = _selectedArticle.asStateFlow()
@@ -132,6 +165,12 @@ class AiPulseViewModel(application: Application) : AndroidViewModel(application)
 
     private val _serverHealthState = MutableStateFlow<DataState<ServerHealth?>>(DataState.Loading)
     val serverHealthState: StateFlow<DataState<ServerHealth?>> = _serverHealthState.asStateFlow()
+
+    private val _adminReportsState = MutableStateFlow<DataState<List<ArticleReport>>>(DataState.Loading)
+    val adminReportsState: StateFlow<DataState<List<ArticleReport>>> = _adminReportsState.asStateFlow()
+
+    private val _isSubmittingReport = MutableStateFlow(false)
+    val isSubmittingReport: StateFlow<Boolean> = _isSubmittingReport.asStateFlow()
 
     // In-memory comments cache per article (minimizes Spark reads when revisiting articles)
     private data class CachedComments(
@@ -169,39 +208,80 @@ class AiPulseViewModel(application: Application) : AndroidViewModel(application)
     private val _lastHiddenArticleId = MutableStateFlow<String?>(null)
     val lastHiddenArticleId: StateFlow<String?> = _lastHiddenArticleId.asStateFlow()
 
+    private val _adminChatMessages = MutableStateFlow<List<AdminChatEntry>>(emptyList())
+    val adminChatMessages: StateFlow<List<AdminChatEntry>> = _adminChatMessages.asStateFlow()
+
+    private val _isAdminAiLoading = MutableStateFlow(false)
+    val isAdminAiLoading: StateFlow<Boolean> = _isAdminAiLoading.asStateFlow()
+
+    val isAdminWorkerConfigured: Boolean
+        get() = repository.isAdminWorkerConfigured()
+
+    val availableSources: StateFlow<List<String>> = _articlesState.map { state ->
+        val list = (state as? DataState.Success)?.data.orEmpty()
+        list.map { it.sourceName.trim() }
+            .filter { it.isNotBlank() }
+            .distinct()
+            .sorted()
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val searchSuggestions: StateFlow<List<String>> = combine(
+        _articlesState,
+        _searchQuery,
+    ) { state, query ->
+        val list = (state as? DataState.Success)?.data.orEmpty()
+        SmartNewsSearch.generateSuggestions(list, query)
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
     val filteredArticles: StateFlow<List<NewsArticle>> = combine(
         _articlesState,
         _selectedCategory,
-        selectedInterests,
         _searchQuery,
-    ) { state, category, interests, rawQuery ->
+        _searchFilterState,
+    ) { state, category, rawQuery, filters ->
         val list = (state as? DataState.Success)?.data.orEmpty()
+        // Always prioritize newest articles first (`publishedAtMs` desc) across the feed
         val byCategory = if (category != NewsCategory.ALL) {
-            list.filter { it.categoryEnum == category }
+            list.filter { it.categoryEnum == category }.sortedByDescending { it.publishedAtMs }
         } else {
-            val preferredCategories = ReaderInterest.entries
-                .filter { it.id in interests }
-                .flatMap { it.mappedCategories }
-                .toSet()
-            if (preferredCategories.isEmpty() || preferredCategories.size >= 5) {
-                list
-            } else {
-                list.sortedByDescending { article ->
-                    val matchesInterest = if (article.categoryEnum.id in preferredCategories) 1 else 0
-                    matchesInterest * 100 + article.importance
-                }
-            }
+            list.sortedByDescending { it.publishedAtMs }
         }
-        val query = rawQuery.trim().lowercase()
-        if (query.isEmpty()) {
-            byCategory
+        SmartNewsSearch.applyFiltersAndSearch(
+            articles = byCategory,
+            rawQuery = rawQuery,
+            filterState = filters,
+        )
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    // New articles published since the user's previous visit (strictly newest-first, no counters shown)
+    val newSinceLastVisitArticles: StateFlow<List<NewsArticle>> = combine(
+        _articlesState,
+        _previousVisitAtMs,
+    ) { state, prevVisitMs ->
+        if (prevVisitMs <= 0L) {
+            emptyList()
         } else {
-            byCategory.filter { a ->
-                a.title.lowercase().contains(query) ||
-                    a.summary.lowercase().contains(query) ||
-                    a.sourceName.lowercase().contains(query) ||
-                    a.categoryEnum.labelHebrew.lowercase().contains(query)
-            }
+            val list = (state as? DataState.Success)?.data.orEmpty()
+            ArticleDeduplicator.deduplicate(
+                list.filter { it.publishedAtMs > prevVisitMs }
+            )
+        }
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    // Related articles derived purely from already-loaded/cached articles (zero extra Firestore reads)
+    val relatedArticles: StateFlow<List<NewsArticle>> = combine(
+        _selectedArticle,
+        _articlesState,
+    ) { selected, state ->
+        val list = (state as? DataState.Success)?.data.orEmpty()
+        if (selected == null || list.isEmpty()) {
+            emptyList()
+        } else {
+            RelatedArticlesFinder.findRelated(
+                current = selected,
+                candidates = list,
+                maxCount = 3,
+            )
         }
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
@@ -210,28 +290,36 @@ class AiPulseViewModel(application: Application) : AndroidViewModel(application)
         val todayMs = System.currentTimeMillis() - 24L * 60L * 60L * 1000L
         val fresh = list.filter { it.publishedAtMs >= todayMs }
         val pool = if (fresh.size >= 3) fresh else list
-        pool.sortedWith(
-            compareByDescending<NewsArticle> { it.importance }
-                .thenByDescending { it.publishedAtMs }
-        ).take(3)
+        ArticleDeduplicator.deduplicate(pool).sortedWith(
+            compareByDescending<NewsArticle> { it.publishedAtMs }
+                .thenByDescending { it.hasInnovationPriority }
+                .thenByDescending { it.importance }
+        ).take(4)
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val breakingHeadlines: StateFlow<List<NewsArticle>> = _articlesState.map { state ->
         val list = (state as? DataState.Success)?.data.orEmpty()
-        val urgent = list.filter { it.isBreaking }
-        (if (urgent.isNotEmpty()) urgent else list).take(6)
+        val urgent = list.filter { it.isBreaking }.sortedByDescending { it.publishedAtMs }
+        val pool = if (urgent.isNotEmpty()) urgent else list.sortedByDescending { it.publishedAtMs }
+        ArticleDeduplicator.deduplicate(pool).take(6)
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val mostReadArticles: StateFlow<List<NewsArticle>> = _articlesState.map { state ->
         val list = (state as? DataState.Success)?.data.orEmpty()
-        list.sortedWith(compareByDescending<NewsArticle> { it.importance }.thenByDescending { it.publishedAtMs })
-            .take(5)
+        val recentWindowMs = System.currentTimeMillis() - 48L * 60L * 60L * 1000L
+        val recent = list.filter { it.publishedAtMs >= recentWindowMs }
+        val pool = if (recent.size >= 5) recent else list
+        ArticleDeduplicator.deduplicate(pool).sortedWith(
+            compareByDescending<NewsArticle> { it.importance }
+                .thenByDescending { it.publishedAtMs }
+        ).take(5)
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val longReadArticles: StateFlow<List<NewsArticle>> = _articlesState.map { state ->
         val list = (state as? DataState.Success)?.data.orEmpty()
         val deep = list.filter { it.readTimeMinutes >= 3 || it.bodyMarkdown.length >= 600 }
-        (if (deep.isNotEmpty()) deep else list).take(4)
+        val pool = if (deep.isNotEmpty()) deep else list
+        ArticleDeduplicator.deduplicate(pool).take(4)
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val glossaryTerms: StateFlow<List<GlossaryEntry>> = _articlesState.map { state ->
@@ -253,8 +341,28 @@ class AiPulseViewModel(application: Application) : AndroidViewModel(application)
         seen.values.toList()
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
+    private val networkCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) {
+            _isOffline.value = false
+        }
+
+        override fun onLost(network: Network) {
+            _isOffline.value = !isNetworkAvailable()
+        }
+
+        override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
+            _isOffline.value = !networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+        }
+    }
+
     init {
         ensureNotificationChannels(context)
+        try {
+            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+            cm.registerDefaultNetworkCallback(networkCallback)
+            networkCallbackRegistered = true
+        } catch (_: Exception) {
+        }
         viewModelScope.launch {
             val snapshot = prefs.readSnapshotSettings()
             syncFcmTopics(
@@ -264,9 +372,47 @@ class AiPulseViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    override fun onCleared() {
+        super.onCleared()
+        if (networkCallbackRegistered) {
+            try {
+                val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+                cm.unregisterNetworkCallback(networkCallback)
+            } catch (_: Exception) {
+            }
+            networkCallbackRegistered = false
+        }
+    }
+
+    fun onAppBackgrounded() {
+        backgroundedAtMs = System.currentTimeMillis()
+        viewModelScope.launch {
+            prefs.updateLastVisitAtMs(backgroundedAtMs)
+        }
+    }
+
+    fun onAppForegrounded() {
+        val now = System.currentTimeMillis()
+        val offlineNow = !isNetworkAvailable()
+        _isOffline.value = offlineNow
+        if (backgroundedAtMs > 0L && now - backgroundedAtMs >= 15L * 60L * 1000L) {
+            viewModelScope.launch {
+                val prev = prefs.readAndRotateLastVisitMs(now)
+                if (prev > 0L) _previousVisitAtMs.value = prev
+            }
+            backgroundedAtMs = 0L
+            if (activeUserId != null && !offlineNow) {
+                fetchFirstPageFromCloud(showRefreshSpinner = false)
+            }
+        } else {
+            backgroundedAtMs = 0L
+        }
+    }
+
     fun attachUserSession() {
         val user = auth.currentUser ?: return
         val uid = user.uid
+        _isOffline.value = !isNetworkAvailable()
         if (activeUserId == uid && _articlesState.value is DataState.Success) {
             maybeSyncUserProfile(force = false)
             return
@@ -282,7 +428,11 @@ class AiPulseViewModel(application: Application) : AndroidViewModel(application)
             repository.observeFavorites(uid)
                 .catch { e ->
                     _favoritesState.value = DataState.Error(
-                        "לא הצלחנו לטעון את הכתבות השמורות. נסו שוב בעוד רגע."
+                        if (!isNetworkAvailable()) {
+                            "אין חיבור לאינטרנט כרגע. התחברו לרשת כדי לצפות בכתבות השמורות."
+                        } else {
+                            "לא הצלחנו לטעון את הכתבות השמורות. נסו שוב בעוד רגע."
+                        }
                     )
                     Log.w("AiPulseVM", "observeFavorites error", e)
                 }
@@ -313,16 +463,36 @@ class AiPulseViewModel(application: Application) : AndroidViewModel(application)
         return fmt.format(Date(ms))
     }
 
+    private fun formatUpdateDateTime(ms: Long): String {
+        if (ms <= 0L) return ""
+        val fmt = SimpleDateFormat("dd/MM בשעה HH:mm", Locale("he", "IL")).apply {
+            timeZone = TimeZone.getTimeZone("Asia/Jerusalem")
+        }
+        return fmt.format(Date(ms))
+    }
+
+    private fun friendlyHebrewError(err: Throwable?, fallback: String): String {
+        val raw = err?.localizedMessage?.trim().orEmpty()
+        return if (raw.any { it in '\u0590'..'\u05FF' }) raw else fallback
+    }
+
     private fun publishVisibleArticles() {
-        val visible = rawArticles
-            .filter { it.id !in hiddenIds }
-            .sortedByDescending { it.publishedAtMs }
+        val visible = ArticleDeduplicator.deduplicate(
+            rawArticles.filter { it.id !in hiddenIds }
+        )
         _articlesState.value = DataState.Success(visible)
         _lastUpdatedLabel.value = formatUpdateTime(lastSyncedAtMs)
+        _lastSyncedFullLabel.value = formatUpdateDateTime(lastSyncedAtMs)
     }
 
     private fun loadInitialArticlesCacheFirst() {
         viewModelScope.launch {
+            if (!visitRotatedThisSession) {
+                visitRotatedThisSession = true
+                val prevVisit = prefs.readAndRotateLastVisitMs()
+                _previousVisitAtMs.value = prevVisit
+            }
+
             val cached = cache.load()
             rawArticles = cached.articles
             hiddenIds = cached.hiddenIds
@@ -333,24 +503,42 @@ class AiPulseViewModel(application: Application) : AndroidViewModel(application)
                 _statusBanner.value = "המטמון המקומי שוחזר אוטומטית. נטענות כתבות מעודכנות."
             }
 
-            if (rawArticles.isNotEmpty()) {
+            val visibleCached = rawArticles.filter { it.id !in hiddenIds }
+            val networkReady = isNetworkAvailable()
+            _isOffline.value = !networkReady
+
+            if (visibleCached.isNotEmpty()) {
                 publishVisibleArticles()
+            } else if (!networkReady) {
+                _articlesState.value = DataState.Error(
+                    "אין חיבור לאינטרנט כרגע.\nהמכשיר מנותק ואין כתבות שמורות במטמון. התחברו לרשת ונסו שוב."
+                )
+                return@launch
             } else {
                 _articlesState.value = DataState.Loading
             }
 
             val lastFetch = prefs.readLastFeedFetchMs()
             val isStale = System.currentTimeMillis() - lastFetch >= CACHE_STALE_MS
-            if (cached.recoveredFromCorrupt || rawArticles.isEmpty() || isStale) {
+            if (networkReady && (cached.recoveredFromCorrupt || visibleCached.isEmpty() || isStale)) {
                 fetchFirstPageFromCloud(showRefreshSpinner = false)
             }
         }
     }
 
     fun refreshArticles() {
-        if (!isNetworkAvailable()) {
+        val online = isNetworkAvailable()
+        _isOffline.value = !online
+        if (!online) {
             _isRefreshing.value = false
-            _statusBanner.value = "אין חיבור לרשת כרגע. מוצגות כתבות שמורות מהמכשיר."
+            val visibleCached = rawArticles.any { it.id !in hiddenIds }
+            if (!visibleCached) {
+                _articlesState.value = DataState.Error(
+                    "אין חיבור לאינטרנט כרגע.\nהמכשיר מנותק ואין כתבות שמורות במטמון. התחברו לרשת ונסו שוב."
+                )
+            } else {
+                _statusBanner.value = "אין חיבור לאינטרנט כרגע. מוצגות כתבות שמורות מהמכשיר."
+            }
             return
         }
         fetchFirstPageFromCloud(showRefreshSpinner = true)
@@ -361,9 +549,8 @@ class AiPulseViewModel(application: Application) : AndroidViewModel(application)
             if (showRefreshSpinner) _isRefreshing.value = true
             val res = repository.fetchLatestArticlesPage(pageSize = ARTICLES_PAGE_SIZE)
             res.onSuccess { page ->
-                val merged = (page.articles + rawArticles)
-                    .distinctBy { it.id }
-                    .sortedByDescending { it.publishedAtMs }
+                _isOffline.value = false
+                val merged = ArticleDeduplicator.deduplicate(page.articles + rawArticles)
                 lastSyncedAtMs = System.currentTimeMillis()
                 rawArticles = cache.save(merged, hiddenIds, lastSyncedAtMs)
                 lastCursorMs = rawArticles.minOfOrNull { it.publishedAtMs }
@@ -371,16 +558,23 @@ class AiPulseViewModel(application: Application) : AndroidViewModel(application)
                 prefs.markFeedFetched(lastSyncedAtMs)
                 publishVisibleArticles()
             }.onFailure {
-                if (rawArticles.isEmpty()) {
+                val networkNow = isNetworkAvailable()
+                _isOffline.value = !networkNow
+                val hasVisibleCache = rawArticles.any { it.id !in hiddenIds }
+                if (!hasVisibleCache) {
                     _articlesState.value = DataState.Error(
-                        if (!isNetworkAvailable()) {
-                            "אין חיבור לרשת כרגע. בדקו את החיבור ונסו שוב."
+                        if (!networkNow) {
+                            "אין חיבור לאינטרנט כרגע.\nהמכשיר מנותק ואין כתבות שמורות במטמון. התחברו לרשת ונסו שוב."
                         } else {
-                            "לא הצלחנו לטעון את הכתבות. נסו שוב בעוד רגע."
+                            "לא הצלחנו לטעון את הכתבות מהשרת. בדקו את החיבור ונסו שוב בעוד רגע."
                         }
                     )
                 } else {
-                    _statusBanner.value = "לא הצלחנו לרענן כרגע. מוצגות כתבות שמורות מהמכשיר."
+                    _statusBanner.value = if (!networkNow) {
+                        "אין חיבור לאינטרנט כרגע. מוצגות כתבות שמורות מהמכשיר."
+                    } else {
+                        "לא הצלחנו לרענן מהשרת כרגע. מוצגות כתבות שמורות מהמכשיר."
+                    }
                 }
             }
             _isRefreshing.value = false
@@ -404,9 +598,7 @@ class AiPulseViewModel(application: Application) : AndroidViewModel(application)
             res.onSuccess { page ->
                 val existingIds = rawArticles.map { it.id }.toSet()
                 val trulyNew = page.articles.filter { it.id !in existingIds }
-                val merged = (rawArticles + trulyNew)
-                    .distinctBy { it.id }
-                    .sortedByDescending { it.publishedAtMs }
+                val merged = ArticleDeduplicator.deduplicate(rawArticles + trulyNew)
                 rawArticles = cache.save(merged, hiddenIds, lastSyncedAtMs)
                 val nextCursor = page.lastPublishedAtMs ?: rawArticles.minOfOrNull { it.publishedAtMs }
                 val stuckCursor = nextCursor == cursor && trulyNew.isEmpty()
@@ -460,7 +652,7 @@ class AiPulseViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    // ---- Admin Users Directory (d0527102665@gmail.com only) ----
+    // ---- Admin Users Directory & Mistake Reports (d0527102665@gmail.com only) ----
 
     fun loadAdminUsers() {
         val email = auth.currentUser?.email
@@ -468,11 +660,13 @@ class AiPulseViewModel(application: Application) : AndroidViewModel(application)
             val msg = "אין הרשאת מנהל לצפייה במסך זה."
             _adminUsersState.value = DataState.Error(msg)
             _serverHealthState.value = DataState.Error(msg)
+            _adminReportsState.value = DataState.Error(msg)
             return
         }
         viewModelScope.launch {
             _adminUsersState.value = DataState.Loading
             _serverHealthState.value = DataState.Loading
+            _adminReportsState.value = DataState.Loading
 
             val healthJob = launch {
                 val hRes = repository.fetchServerHealthForAdmin()
@@ -480,7 +674,18 @@ class AiPulseViewModel(application: Application) : AndroidViewModel(application)
                     _serverHealthState.value = DataState.Success(h)
                 }.onFailure { err ->
                     _serverHealthState.value = DataState.Error(
-                        err.localizedMessage ?: "לא הצלחנו לטעון את מצב השרת."
+                        friendlyHebrewError(err, "לא הצלחנו לטעון את מצב השרת.")
+                    )
+                }
+            }
+
+            val reportsJob = launch {
+                val repRes = repository.fetchArticleReportsForAdmin()
+                repRes.onSuccess { reports ->
+                    _adminReportsState.value = DataState.Success(reports)
+                }.onFailure { err ->
+                    _adminReportsState.value = DataState.Error(
+                        friendlyHebrewError(err, "לא הצלחנו לטעון את דיווחי הטעויות.")
                     )
                 }
             }
@@ -490,10 +695,80 @@ class AiPulseViewModel(application: Application) : AndroidViewModel(application)
                 _adminUsersState.value = DataState.Success(list)
             }.onFailure { err ->
                 _adminUsersState.value = DataState.Error(
-                    err.localizedMessage ?: "לא הצלחנו לטעון את רשימת המשתמשים. ודאו שכללי האבטחה פורסמו."
+                    friendlyHebrewError(err, "לא הצלחנו לטעון את רשימת המשתמשים. ודאו שכללי האבטחה פורסמו.")
                 )
             }
             healthJob.join()
+            reportsJob.join()
+        }
+    }
+
+    fun submitArticleReport(
+        article: NewsArticle,
+        reason: ArticleReportReason,
+        details: String,
+        onSubmitted: () -> Unit,
+    ) {
+        if (_isSubmittingReport.value) return
+        if (!isNetworkAvailable()) {
+            _isOffline.value = true
+            _statusBanner.value = "אין חיבור לאינטרנט כרגע. ניתן לשלוח דיווח כשהחיבור יתחדש."
+            return
+        }
+        viewModelScope.launch {
+            _isSubmittingReport.value = true
+            val res = repository.submitArticleReport(
+                article = article,
+                reason = reason,
+                rawDetails = details,
+            )
+            res.onSuccess {
+                onSubmitted()
+                _statusBanner.value = "הדיווח נשלח ונרשם לבדיקה במערכת. תודה על תשומת הלב."
+            }.onFailure { err ->
+                _statusBanner.value = friendlyHebrewError(
+                    err,
+                    "לא הצלחנו לשלוח את הדיווח כרגע. נסו שוב בעוד רגע.",
+                )
+            }
+            _isSubmittingReport.value = false
+        }
+    }
+
+    fun updateReportStatusForAdmin(reportId: String, resolved: Boolean) {
+        if (!isNetworkAvailable()) {
+            _statusBanner.value = "אין חיבור לאינטרנט כרגע."
+            return
+        }
+        viewModelScope.launch {
+            val res = repository.updateArticleReportStatusForAdmin(reportId, resolved)
+            res.onSuccess {
+                val current = (_adminReportsState.value as? DataState.Success)?.data.orEmpty()
+                val nextStatus = if (resolved) "resolved" else "open"
+                _adminReportsState.value = DataState.Success(
+                    current.map { if (it.id == reportId) it.copy(status = nextStatus) else it }
+                )
+                _statusBanner.value = if (resolved) "הדיווח סומן כטופל." else "הדיווח הוחזר למצב פתוח."
+            }.onFailure { err ->
+                _statusBanner.value = friendlyHebrewError(err, "לא הצלחנו לעדכן את מצב הדיווח.")
+            }
+        }
+    }
+
+    fun deleteReportForAdmin(reportId: String) {
+        if (!isNetworkAvailable()) {
+            _statusBanner.value = "אין חיבור לאינטרנט כרגע."
+            return
+        }
+        viewModelScope.launch {
+            val res = repository.deleteArticleReportForAdmin(reportId)
+            res.onSuccess {
+                val current = (_adminReportsState.value as? DataState.Success)?.data.orEmpty()
+                _adminReportsState.value = DataState.Success(current.filterNot { it.id == reportId })
+                _statusBanner.value = "הדיווח נמחק."
+            }.onFailure { err ->
+                _statusBanner.value = friendlyHebrewError(err, "לא הצלחנו למחוק את הדיווח.")
+            }
         }
     }
 
@@ -508,12 +783,17 @@ class AiPulseViewModel(application: Application) : AndroidViewModel(application)
         _favoritesState.value = DataState.Loading
         _adminUsersState.value = DataState.Loading
         _serverHealthState.value = DataState.Loading
+        _adminReportsState.value = DataState.Loading
+        _isSubmittingReport.value = false
         _commentsState.value = DataState.Loading
         _commentsCount.value = 0
         _commentsHasMore.value = false
         _selectedArticle.value = null
         _selectedCategory.value = NewsCategory.ALL
         _searchQuery.value = ""
+        _searchFilterState.value = SearchFilterState()
+        _adminChatMessages.value = emptyList()
+        _isAdminAiLoading.value = false
         _statusBanner.value = null
         _lastHiddenArticleId.value = null
     }
@@ -524,6 +804,138 @@ class AiPulseViewModel(application: Application) : AndroidViewModel(application)
 
     fun setSearchQuery(query: String) {
         _searchQuery.value = query
+    }
+
+    fun submitSearchQuery(query: String = _searchQuery.value) {
+        val trimmed = query.trim()
+        _searchQuery.value = trimmed
+        if (trimmed.length >= 2) {
+            viewModelScope.launch { prefs.addRecentSearch(trimmed) }
+        }
+    }
+
+    fun setSearchDateFilter(filter: SearchDateFilter) {
+        _searchFilterState.value = _searchFilterState.value.copy(dateFilter = filter)
+    }
+
+    fun setSearchSourceFilter(source: String?) {
+        _searchFilterState.value = _searchFilterState.value.copy(
+            sourceFilter = if (_searchFilterState.value.sourceFilter == source) null else source
+        )
+    }
+
+    fun clearRecentSearches() {
+        viewModelScope.launch { prefs.clearRecentSearches() }
+    }
+
+    // ---- Admin AI Assistant & Confirmed Mutations (d0527102665@gmail.com only) ----
+
+    fun askAdminAi(question: String, article: NewsArticle? = null) {
+        val clean = question.trim()
+        if (clean.isEmpty() || _isAdminAiLoading.value) return
+        val email = auth.currentUser?.email
+        if (!email.equals(ADMIN_EMAIL, ignoreCase = true)) {
+            _statusBanner.value = "עוזר ה-AI זמין למנהל המערכת בלבד."
+            return
+        }
+
+        val userEntry = AdminChatEntry(
+            id = "u_${System.currentTimeMillis()}",
+            isUser = true,
+            text = clean,
+        )
+        _adminChatMessages.value = (_adminChatMessages.value + userEntry).takeLast(20)
+        _isAdminAiLoading.value = true
+
+        val healthData = (_serverHealthState.value as? DataState.Success)?.data
+        val healthSummary = if (healthData != null) {
+            "status=${healthData.status}, healthyFeeds=${healthData.healthyFeeds}/${healthData.totalFeeds}, " +
+                "articlesSaved=${healthData.articlesSaved}, sentToday=${healthData.sentToday}/${healthData.dailyPushLimit}, " +
+                "provider=${healthData.aiProviderUsed}, model=${healthData.geminiModelUsed}, " +
+                "errors=${healthData.recentErrors.take(3).joinToString("; ")}"
+        } else ""
+        val usersList = (_adminUsersState.value as? DataState.Success)?.data
+        val usersSummary = if (usersList != null) "totalUsers=${usersList.size}" else ""
+
+        viewModelScope.launch {
+            val res = repository.askAdminAiAssistant(
+                question = clean,
+                article = article,
+                serverHealthSummary = healthSummary,
+                usersSummary = usersSummary,
+            )
+            res.onSuccess { ans ->
+                val botEntry = AdminChatEntry(
+                    id = "a_${System.currentTimeMillis()}",
+                    isUser = false,
+                    text = ans.reply,
+                    provider = ans.provider,
+                    suggestedAction = ans.suggestedAction,
+                )
+                _adminChatMessages.value = (_adminChatMessages.value + botEntry).takeLast(20)
+            }.onFailure { err ->
+                val botEntry = AdminChatEntry(
+                    id = "e_${System.currentTimeMillis()}",
+                    isUser = false,
+                    text = err.localizedMessage ?: "לא הצלחנו ליצור קשר עם עוזר ה-AI כרגע.",
+                )
+                _adminChatMessages.value = (_adminChatMessages.value + botEntry).takeLast(20)
+            }
+            _isAdminAiLoading.value = false
+        }
+    }
+
+    fun executeConfirmedAdminAction(actionType: String, articleId: String? = null) {
+        val email = auth.currentUser?.email
+        if (!email.equals(ADMIN_EMAIL, ignoreCase = true)) {
+            _statusBanner.value = "פעולה זו מותרת למנהל בלבד."
+            return
+        }
+
+        when (actionType) {
+            "pause_notifications" -> {
+                pauseNotificationsForOneHour()
+            }
+            "check_server" -> {
+                loadAdminUsers()
+                if (isAdminWorkerConfigured) {
+                    viewModelScope.launch {
+                        val res = repository.executeAdminWorkerAction("check_server")
+                        res.onSuccess { msg -> _statusBanner.value = msg }
+                            .onFailure { err -> _statusBanner.value = err.localizedMessage ?: "בדיקת השרת הושלמה מהמאגר." }
+                    }
+                } else {
+                    _statusBanner.value = "נתוני השרת רועננו מ-Firestore."
+                }
+            }
+            "trigger_scan" -> {
+                viewModelScope.launch {
+                    val res = repository.executeAdminWorkerAction("trigger_scan")
+                    res.onSuccess { msg -> _statusBanner.value = msg }
+                        .onFailure { err -> _statusBanner.value = err.localizedMessage ?: "הפעלת סריקה דורשת חיבור ה-Worker." }
+                }
+            }
+            "delete_article" -> {
+                val targetId = articleId ?: return
+                viewModelScope.launch {
+                    val res = repository.deleteArticleForAdmin(targetId)
+                    res.onSuccess {
+                        rawArticles = cache.save(
+                            articles = rawArticles.filterNot { it.id == targetId },
+                            hiddenIds = hiddenIds,
+                            lastSyncedAtMs = lastSyncedAtMs,
+                        )
+                        if (_selectedArticle.value?.id == targetId) {
+                            closeArticle()
+                        }
+                        publishVisibleArticles()
+                        _statusBanner.value = "הכתבה נמחקה לצמיתות ממאגר השרת."
+                    }.onFailure { err ->
+                        _statusBanner.value = err.localizedMessage ?: "לא הצלחנו למחוק את הכתבה."
+                    }
+                }
+            }
+        }
     }
 
     fun openArticle(article: NewsArticle) {
@@ -678,7 +1090,7 @@ class AiPulseViewModel(application: Application) : AndroidViewModel(application)
                 }
                 onPosted()
             }.onFailure { err ->
-                _statusBanner.value = err.localizedMessage ?: "לא הצלחנו לפרסם את התגובה. נסו שוב."
+                _statusBanner.value = friendlyHebrewError(err, "לא הצלחנו לפרסם את התגובה. נסו שוב.")
             }
             _isPostingComment.value = false
         }
@@ -796,6 +1208,45 @@ class AiPulseViewModel(application: Application) : AndroidViewModel(application)
                 newsEnabled = notificationSettings.value.newsTopicEnabled,
                 wonderEnabled = enabled,
             )
+        }
+    }
+
+    fun setImportantOnlyNotifications(enabled: Boolean) {
+        viewModelScope.launch {
+            prefs.setImportantOnlyNotifications(enabled)
+            _statusBanner.value = if (enabled) {
+                "מופעל: התראות על חידושים ומודלים חשובים בלבד."
+            } else {
+                "מופעל: כל העדכונים לפי ההעדפות שלך."
+            }
+        }
+    }
+
+    fun pauseNotificationsForOneHour() {
+        viewModelScope.launch {
+            prefs.pauseNotificationsForOneHour()
+            _statusBanner.value = "ההתראות הושהו לשעה. הכתבות ממשיכות להתעדכן באפליקציה."
+        }
+    }
+
+    fun pauseNotificationsUntilTomorrowMorning() {
+        viewModelScope.launch {
+            prefs.pauseNotificationsUntilTomorrowMorning()
+            _statusBanner.value = "ההתראות הושהו עד מחר ב-08:00."
+        }
+    }
+
+    fun turnOffNotificationsUntilReenabled() {
+        viewModelScope.launch {
+            prefs.turnOffNotificationsUntilReenabled()
+            _statusBanner.value = "ההתראות כובו עד שתדליק מחדש."
+        }
+    }
+
+    fun resumeAllNotifications() {
+        viewModelScope.launch {
+            prefs.resumeAllNotifications()
+            _statusBanner.value = "ההתראות הופעלו מחדש."
         }
     }
 

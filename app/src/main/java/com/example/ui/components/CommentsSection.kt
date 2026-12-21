@@ -1,7 +1,6 @@
 package com.example.ui.components
 
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -23,6 +22,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -32,6 +32,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -39,6 +40,9 @@ import androidx.compose.ui.unit.dp
 import com.example.data.ArticleComment
 import com.example.data.COMMENT_MAX_LENGTH
 import com.example.ui.theme.EditorialCorner
+import com.example.ui.theme.EditorialDialogCorner
+import com.example.ui.theme.EditorialPanelCorner
+import com.example.ui.theme.EditorialPillCorner
 import com.example.viewmodel.DataState
 import java.text.SimpleDateFormat
 import java.util.Locale
@@ -88,81 +92,84 @@ fun CommentsSection(
 
         // Composer — open to any signed-in user (no content filtering)
         if (!currentUserUid.isNullOrBlank()) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(MaterialTheme.colorScheme.surfaceVariant, EditorialCorner)
-                    .border(1.dp, MaterialTheme.colorScheme.outline, EditorialCorner)
-                    .padding(14.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
+            Surface(
+                color = MaterialTheme.colorScheme.surfaceVariant,
+                shape = EditorialPanelCorner,
+                tonalElevation = 0.dp,
+                modifier = Modifier.fillMaxWidth(),
             ) {
-                OutlinedTextField(
-                    value = draft,
-                    onValueChange = { next ->
-                        if (next.length <= COMMENT_MAX_LENGTH) {
-                            draft = next
-                        }
-                    },
-                    placeholder = {
-                        Text(
-                            text = "כתבו תגובה פתוחה לכתבה…",
-                            style = MaterialTheme.typography.bodyMedium,
-                        )
-                    },
-                    minLines = 2,
-                    maxLines = 5,
-                    enabled = !isPosting,
-                    shape = EditorialCorner,
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedContainerColor = MaterialTheme.colorScheme.surface,
-                        unfocusedContainerColor = MaterialTheme.colorScheme.surface,
-                        focusedBorderColor = MaterialTheme.colorScheme.onBackground,
-                        unfocusedBorderColor = MaterialTheme.colorScheme.outline,
-                    ),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("comment_input"),
-                )
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    Text(
-                        text = "${draft.length} / $COMMENT_MAX_LENGTH",
-                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Normal),
-                        color = if (draft.length >= COMMENT_MAX_LENGTH - 50) {
-                            MaterialTheme.colorScheme.primary
-                        } else {
-                            MaterialTheme.colorScheme.onSurfaceVariant
-                        },
-                    )
-                    Button(
-                        onClick = {
-                            val trimmed = draft.trim()
-                            if (trimmed.isNotEmpty()) {
-                                onPostComment(trimmed) { draft = "" }
+                    OutlinedTextField(
+                        value = draft,
+                        onValueChange = { next ->
+                            if (next.length <= COMMENT_MAX_LENGTH) {
+                                draft = next
                             }
                         },
-                        enabled = !isPosting && draft.isNotBlank(),
+                        placeholder = {
+                            Text(
+                                text = "כתבו תגובה פתוחה לכתבה…",
+                                style = MaterialTheme.typography.bodyMedium,
+                            )
+                        },
+                        minLines = 2,
+                        maxLines = 5,
+                        enabled = !isPosting,
                         shape = EditorialCorner,
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = MaterialTheme.colorScheme.onBackground,
-                            contentColor = MaterialTheme.colorScheme.background,
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedContainerColor = MaterialTheme.colorScheme.surface,
+                            unfocusedContainerColor = MaterialTheme.colorScheme.surface,
+                            focusedBorderColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.5f),
+                            unfocusedBorderColor = Color.Transparent,
                         ),
                         modifier = Modifier
-                            .height(48.dp)
-                            .testTag("comment_submit_button"),
+                            .fillMaxWidth()
+                            .testTag("comment_input"),
+                    )
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
-                        if (isPosting) {
-                            CircularProgressIndicator(
-                                color = MaterialTheme.colorScheme.background,
-                                strokeWidth = 2.dp,
-                                modifier = Modifier.size(18.dp),
-                            )
-                        } else {
-                            Text("פרסם תגובה", style = MaterialTheme.typography.labelLarge)
+                        Text(
+                            text = "${draft.length} / $COMMENT_MAX_LENGTH",
+                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Normal),
+                            color = if (draft.length >= COMMENT_MAX_LENGTH - 50) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                        )
+                        Button(
+                            onClick = {
+                                val trimmed = draft.trim()
+                                if (trimmed.isNotEmpty()) {
+                                    onPostComment(trimmed) { draft = "" }
+                                }
+                            },
+                            enabled = !isPosting && draft.isNotBlank(),
+                            shape = EditorialPillCorner,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = MaterialTheme.colorScheme.onBackground,
+                                contentColor = MaterialTheme.colorScheme.background,
+                            ),
+                            modifier = Modifier
+                                .height(48.dp)
+                                .testTag("comment_submit_button"),
+                        ) {
+                            if (isPosting) {
+                                CircularProgressIndicator(
+                                    color = MaterialTheme.colorScheme.background,
+                                    strokeWidth = 2.dp,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            } else {
+                                Text("פרסם תגובה", style = MaterialTheme.typography.labelLarge)
+                            }
                         }
                     }
                 }
@@ -273,7 +280,7 @@ fun CommentsSection(
                             OutlinedButton(
                                 onClick = onLoadMore,
                                 enabled = !isLoadingMore,
-                                shape = EditorialCorner,
+                                shape = EditorialPillCorner,
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .height(48.dp)
@@ -300,7 +307,7 @@ fun CommentsSection(
         val target = commentToDelete!!
         AlertDialog(
             onDismissRequest = { commentToDelete = null },
-            shape = EditorialCorner,
+            shape = EditorialDialogCorner,
             title = { Text("מחיקת תגובה") },
             text = { Text("האם למחוק את התגובה לצמיתות?") },
             confirmButton = {
@@ -309,7 +316,7 @@ fun CommentsSection(
                         commentToDelete = null
                         onDeleteComment(target.id)
                     },
-                    shape = EditorialCorner,
+                    shape = EditorialPillCorner,
                     colors = ButtonDefaults.buttonColors(
                         containerColor = MaterialTheme.colorScheme.primary,
                         contentColor = MaterialTheme.colorScheme.onPrimary,

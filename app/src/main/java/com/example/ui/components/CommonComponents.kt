@@ -2,6 +2,7 @@ package com.example.ui.components
 
 import android.icu.util.HebrewCalendar
 import android.os.Build
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -19,10 +20,12 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
+import androidx.compose.material.icons.rounded.CloudOff
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
@@ -32,6 +35,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -41,6 +45,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
@@ -53,7 +58,9 @@ import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import com.example.data.NewsArticle
 import com.example.data.NewsCategory
-import com.example.ui.theme.EditorialCorner
+import com.example.ui.theme.EditorialImageCorner
+import com.example.ui.theme.EditorialPanelCorner
+import com.example.ui.theme.EditorialPillCorner
 import com.example.ui.theme.HeeboFontFamily
 import com.example.ui.theme.TickerAccentDark
 import com.example.ui.theme.TickerAccentLight
@@ -173,7 +180,7 @@ fun KickerLabel(
             Box(
                 modifier = Modifier
                     .size(6.dp)
-                    .background(accentColor, RoundedCornerShape(1.dp))
+                    .background(accentColor, CircleShape)
             )
         }
         Text(
@@ -190,21 +197,23 @@ fun KickerLabel(
 }
 
 /**
- * Hairline horizontal rule (1.dp warm divider separating editorial sections).
+ * Hairline horizontal rule (subtle divider separating editorial sections).
  */
 @Composable
 fun HairlineRule(modifier: Modifier = Modifier) {
     HorizontalDivider(
         thickness = 1.dp,
-        color = MaterialTheme.colorScheme.outline,
+        color = MaterialTheme.colorScheme.outline.copy(alpha = 0.65f),
         modifier = modifier,
     )
 }
 
 /**
- * Static, spacious, high-contrast breaking headline banner (NO horizontal scrolling,
- * NO sliding/fading animations that cause smearing or ghosting).
- * Readers can tap the headline to open it, or tap prev/next arrows to browse.
+ * TV-news-channel style Breaking Strip ("מבזקים"):
+ * - Prominent red banner with clear white typography and opaque surface (zero ghosting).
+ * - Highlights major model/innovation badges ("מודל חדש", "כלי חדש", "חידוש חשוב").
+ * - NO article count and NO 1/5 counter.
+ * - Auto-rotates cleanly every 3 seconds with pause-on-touch/hold and manual chevrons.
  */
 @Composable
 fun BreakingTickerStrip(
@@ -215,76 +224,152 @@ fun BreakingTickerStrip(
 ) {
     if (headlines.isEmpty()) return
 
-    val bg = if (darkMode) TickerBackgroundDark else TickerBackgroundLight
-    val fg = if (darkMode) TickerForegroundDark else TickerForegroundLight
-    val accent = if (darkMode) TickerAccentDark else TickerAccentLight
+    val bannerBg = if (darkMode) Color(0xFF9F1D19) else Color(0xFFB3261E)
+    val labelBg = if (darkMode) Color(0xFF6B100E) else Color(0xFF7F1611)
+    val fg = Color.White
+    val badgeBg = Color(0xFFFFE082)
+    val badgeFg = Color(0xFF1A1614)
 
     var currentIndex by remember(headlines.size) { mutableIntStateOf(0) }
+    var isTouchPaused by remember { mutableStateOf(false) }
+
+    LaunchedEffect(headlines.size, isTouchPaused) {
+        if (headlines.size <= 1 || isTouchPaused) return@LaunchedEffect
+        while (true) {
+            kotlinx.coroutines.delay(3000L)
+            currentIndex = (currentIndex + 1) % headlines.size
+        }
+    }
+
     val safeIndex = currentIndex.coerceIn(0, headlines.lastIndex)
     val article = headlines[safeIndex]
 
     Surface(
-        color = bg,
+        color = bannerBg,
         tonalElevation = 0.dp,
-        modifier = modifier.fillMaxWidth(),
+        modifier = modifier
+            .fillMaxWidth()
+            .pointerInput(headlines.size) {
+                awaitPointerEventScope {
+                    while (true) {
+                        val event = awaitPointerEvent()
+                        val anyPressed = event.changes.any { it.pressed }
+                        isTouchPaused = anyPressed
+                    }
+                }
+            },
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .heightIn(min = 54.dp)
-                .padding(start = 16.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
+                .heightIn(min = 66.dp)
+                .padding(start = 12.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
+            // Bold TV-style "מבזקים" tag block
             Column(
                 modifier = Modifier
-                    .weight(1f)
-                    .clickable { onHeadlineClick(article) }
-                    .padding(vertical = 4.dp)
-                    .testTag("ticker_item_$safeIndex"),
-                verticalArrangement = Arrangement.spacedBy(3.dp),
+                    .background(labelBg, RoundedCornerShape(8.dp))
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Center,
             ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(6.dp)
-                            .background(accent, RoundedCornerShape(1.dp))
-                    )
-                    Text(
-                        text = "מבזק  ·  ${safeIndex + 1}/${headlines.size}",
-                        style = MaterialTheme.typography.labelSmall.copy(
-                            fontFamily = HeeboFontFamily,
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 12.sp,
-                        ),
-                        color = accent,
-                        maxLines = 1,
-                    )
-                    if (article.publishedTimeLabel.isNotBlank()) {
-                        Text(
-                            text = "·  ${article.publishedTimeLabel}",
-                            style = MaterialTheme.typography.labelSmall.copy(
-                                fontWeight = FontWeight.Normal,
-                                fontSize = 12.sp,
-                            ),
-                            color = fg.copy(alpha = 0.78f),
-                            maxLines = 1,
-                        )
-                    }
-                }
                 Text(
-                    text = article.title,
-                    style = MaterialTheme.typography.bodyMedium.copy(
-                        fontWeight = FontWeight.SemiBold,
-                        fontSize = 15.sp,
-                        lineHeight = 22.sp,
+                    text = "מבזקים",
+                    style = MaterialTheme.typography.labelLarge.copy(
+                        fontFamily = HeeboFontFamily,
+                        fontWeight = FontWeight.ExtraBold,
+                        fontSize = 13.sp,
                     ),
                     color = fg,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
+                    maxLines = 1,
                 )
+            }
+
+            // Clean, crisp animated transition on opaque surface (no text ghosting)
+            androidx.compose.animation.AnimatedContent(
+                targetState = safeIndex,
+                transitionSpec = {
+                    val enter = androidx.compose.animation.fadeIn(
+                        animationSpec = androidx.compose.animation.core.tween(180)
+                    ) + androidx.compose.animation.slideInVertically(
+                        animationSpec = androidx.compose.animation.core.tween(180),
+                        initialOffsetY = { it / 5 },
+                    )
+                    val exit = androidx.compose.animation.fadeOut(
+                        animationSpec = androidx.compose.animation.core.tween(140)
+                    ) + androidx.compose.animation.slideOutVertically(
+                        animationSpec = androidx.compose.animation.core.tween(140),
+                        targetOffsetY = { -it / 5 },
+                    )
+                    enter togetherWith exit
+                },
+                label = "tv_breaking_ticker",
+                modifier = Modifier
+                    .weight(1f)
+                    .background(bannerBg)
+                    .clickable { onHeadlineClick(article) }
+                    .testTag("ticker_item_$safeIndex"),
+            ) { idx ->
+                val item = headlines.getOrElse(idx) { article }
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(bannerBg),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        val badge = item.headlineBadgeLabel
+                        if (!badge.isNullOrBlank()) {
+                            Box(
+                                modifier = Modifier
+                                    .background(badgeBg, RoundedCornerShape(6.dp))
+                                    .padding(horizontal = 6.dp, vertical = 1.dp),
+                            ) {
+                                Text(
+                                    text = badge,
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 11.sp,
+                                    ),
+                                    color = badgeFg,
+                                    maxLines = 1,
+                                )
+                            }
+                        }
+                        val metaLine = listOfNotNull(
+                            item.publishedTimeLabel.takeIf { it.isNotBlank() },
+                            item.sourceName.takeIf { it.isNotBlank() },
+                        ).joinToString("  ·  ")
+                        if (metaLine.isNotBlank()) {
+                            Text(
+                                text = metaLine,
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    fontWeight = FontWeight.Medium,
+                                    fontSize = 12.sp,
+                                ),
+                                color = fg.copy(alpha = 0.88f),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                    Text(
+                        text = item.title,
+                        style = MaterialTheme.typography.titleMedium.copy(
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 16.sp,
+                            lineHeight = 22.sp,
+                        ),
+                        color = fg,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
             }
 
             if (headlines.size > 1) {
@@ -355,7 +440,7 @@ fun ArticleImage(
             modifier = Modifier
                 .fillMaxWidth()
                 .aspectRatio(aspectRatio)
-                .clip(EditorialCorner)
+                .clip(EditorialImageCorner)
                 .background(MaterialTheme.colorScheme.surfaceVariant),
         ) {
             if (resolved.remoteUrl != null && !remoteFailed) {
@@ -441,26 +526,43 @@ fun SectionHeading(
 }
 
 /**
- * Opaque, crisp editorial error notice with hairline border.
+ * Opaque, crisp editorial error or offline notice with hairline border and retry CTA.
  */
 @Composable
 fun ErrorRetryCard(
     message: String,
     onRetry: (() -> Unit)?,
     modifier: Modifier = Modifier,
+    isOffline: Boolean = false,
 ) {
     Surface(
-        color = MaterialTheme.colorScheme.surface,
+        color = MaterialTheme.colorScheme.surfaceVariant,
+        shape = EditorialPanelCorner,
         tonalElevation = 0.dp,
         modifier = modifier
             .fillMaxWidth()
-            .border(1.dp, MaterialTheme.colorScheme.outline, EditorialCorner),
+            .testTag(if (isOffline) "offline_error_card" else "error_retry_card"),
     ) {
         Column(
             modifier = Modifier.padding(22.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            KickerLabel(text = "הודעת מערכת")
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                if (isOffline) {
+                    Icon(
+                        imageVector = Icons.Rounded.CloudOff,
+                        contentDescription = "אין חיבור לאינטרנט",
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
+                KickerLabel(
+                    text = if (isOffline) "אין חיבור לאינטרנט" else "הודעת מערכת",
+                )
+            }
             Text(
                 text = message,
                 style = MaterialTheme.typography.bodyMedium,
@@ -469,7 +571,7 @@ fun ErrorRetryCard(
             if (onRetry != null) {
                 Button(
                     onClick = onRetry,
-                    shape = EditorialCorner,
+                    shape = EditorialPillCorner,
                     colors = ButtonDefaults.buttonColors(
                         containerColor = MaterialTheme.colorScheme.onBackground,
                         contentColor = MaterialTheme.colorScheme.background,
@@ -478,7 +580,7 @@ fun ErrorRetryCard(
                         .height(48.dp)
                         .testTag("retry_button"),
                 ) {
-                    Text("נסו שוב", style = MaterialTheme.typography.labelLarge)
+                    Text("ניסיון חוזר", style = MaterialTheme.typography.labelLarge)
                 }
             }
         }

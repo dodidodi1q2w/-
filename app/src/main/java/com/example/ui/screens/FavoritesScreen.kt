@@ -3,7 +3,6 @@ package com.example.ui.screens
 import android.content.Intent
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -17,7 +16,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -31,6 +30,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextOverflow
@@ -42,7 +42,8 @@ import com.example.ui.components.HairlineRule
 import com.example.ui.components.KickerLabel
 import com.example.ui.components.MarkdownText
 import com.example.ui.components.SourceLinksRow
-import com.example.ui.theme.EditorialCorner
+import com.example.ui.theme.EditorialDialogCorner
+import com.example.ui.theme.EditorialPanelCorner
 import com.example.viewmodel.DataState
 
 @Composable
@@ -105,91 +106,106 @@ fun FavoritesScreen(
 
                     if (items.isEmpty()) {
                         item(key = "fav_empty") {
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .border(1.dp, MaterialTheme.colorScheme.outline, EditorialCorner)
-                                    .padding(28.dp),
-                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            Surface(
+                                color = MaterialTheme.colorScheme.surfaceVariant,
+                                shape = EditorialPanelCorner,
+                                tonalElevation = 0.dp,
+                                modifier = Modifier.fillMaxWidth(),
                             ) {
-                                KickerLabel(text = "רשימת הקריאה ריקה")
-                                Text(
-                                    text = "שמרו כתבות מתוך העמוד הראשי או ממסך הקריאה כדי לחזור אליהן כאן.",
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
+                                Column(
+                                    modifier = Modifier.padding(28.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    KickerLabel(text = "רשימת הקריאה ריקה")
+                                    Text(
+                                        text = "שמרו כתבות מתוך העמוד הראשי או ממסך הקריאה כדי לחזור אליהן כאן.",
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
                             }
                         }
                     } else {
-                        items(items, key = { it.id }) { fav ->
+                        itemsIndexed(items, key = { _, fav -> fav.id }) { idx, fav ->
                             val isExpanded = expandedId == fav.id
                             val category = NewsCategory.fromId(fav.section)
 
-                            Surface(
-                                color = MaterialTheme.colorScheme.surface,
-                                tonalElevation = 0.dp,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .border(1.dp, MaterialTheme.colorScheme.outline, EditorialCorner),
-                            ) {
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clickable { expandedId = if (isExpanded) null else fav.id }
-                                    .padding(16.dp)
-                                    .testTag("favorite_item_${fav.id}"),
-                            ) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically,
+                            Column(modifier = Modifier.fillMaxWidth()) {
+                                if (idx > 0) {
+                                    HairlineRule()
+                                    Spacer(Modifier.height(8.dp))
+                                }
+                                Surface(
+                                    color = if (isExpanded) {
+                                        MaterialTheme.colorScheme.surfaceVariant
+                                    } else {
+                                        MaterialTheme.colorScheme.background
+                                    },
+                                    shape = EditorialPanelCorner,
+                                    tonalElevation = 0.dp,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(EditorialPanelCorner)
+                                        .clickable { expandedId = if (isExpanded) null else fav.id }
+                                        .testTag("favorite_item_${fav.id}"),
                                 ) {
-                                    KickerLabel(text = category.labelHebrew)
-                                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                                        TextButton(
-                                            onClick = {
-                                                val sendIntent = Intent(Intent.ACTION_SEND).apply {
-                                                    type = "text/plain"
-                                                    putExtra(Intent.EXTRA_SUBJECT, fav.title)
-                                                    putExtra(
-                                                        Intent.EXTRA_TEXT,
-                                                        "${fav.title}\n\n${fav.content.take(400)}\n— AI Pulse"
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = if (isExpanded) 16.dp else 4.dp, vertical = 12.dp),
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically,
+                                        ) {
+                                            KickerLabel(text = category.labelHebrew)
+                                            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                                TextButton(
+                                                    onClick = {
+                                                        val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                                                            type = "text/plain"
+                                                            putExtra(Intent.EXTRA_SUBJECT, fav.title)
+                                                            putExtra(
+                                                                Intent.EXTRA_TEXT,
+                                                                "${fav.title}\n\n${fav.content.take(400)}\n— AI Pulse"
+                                                            )
+                                                        }
+                                                        context.startActivity(Intent.createChooser(sendIntent, "שיתוף"))
+                                                    }
+                                                ) {
+                                                    Text(
+                                                        "שיתוף",
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                                                     )
                                                 }
-                                                context.startActivity(Intent.createChooser(sendIntent, "שיתוף"))
+                                                TextButton(onClick = { pendingDeleteId = fav.id }) {
+                                                    Text(
+                                                        "הסרה",
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = MaterialTheme.colorScheme.primary,
+                                                    )
+                                                }
                                             }
-                                        ) {
-                                            Text(
-                                                "שיתוף",
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            )
                                         }
-                                        TextButton(onClick = { pendingDeleteId = fav.id }) {
-                                            Text(
-                                                "הסרה",
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = MaterialTheme.colorScheme.primary,
-                                            )
+
+                                        Text(
+                                            text = fav.title,
+                                            style = MaterialTheme.typography.titleLarge,
+                                            color = MaterialTheme.colorScheme.onBackground,
+                                            maxLines = if (isExpanded) 4 else 2,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+
+                                        if (isExpanded) {
+                                            Column(modifier = Modifier.padding(top = 14.dp)) {
+                                                MarkdownText(markdown = fav.content)
+                                                SourceLinksRow(sources = fav.sources)
+                                            }
                                         }
                                     }
                                 }
-
-                                Text(
-                                    text = fav.title,
-                                    style = MaterialTheme.typography.titleLarge,
-                                    color = MaterialTheme.colorScheme.onBackground,
-                                    maxLines = if (isExpanded) 4 else 2,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-
-                                if (isExpanded) {
-                                    Column(modifier = Modifier.padding(top = 14.dp)) {
-                                        MarkdownText(markdown = fav.content)
-                                        SourceLinksRow(sources = fav.sources)
-                                    }
-                                }
-                            }
                             }
                         }
                     }
@@ -201,7 +217,7 @@ fun FavoritesScreen(
     if (pendingDeleteId != null) {
         AlertDialog(
             onDismissRequest = { pendingDeleteId = null },
-            shape = EditorialCorner,
+            shape = EditorialDialogCorner,
             title = { Text("הסרה מרשימת הקריאה") },
             text = { Text("הכתבה תוסר מרשימת הכתבות השמורות.") },
             confirmButton = {

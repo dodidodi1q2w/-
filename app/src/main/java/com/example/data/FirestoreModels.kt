@@ -68,3 +68,36 @@ data class ServerHealth(
     val recentErrors: List<String> = emptyList(),
 )
 
+enum class ArticleReportReason(
+    val id: String,
+    val labelHebrew: String,
+) {
+    FACTUAL("factual", "עובדה שגויה או לא מעודכנת"),
+    TRANSLATION("translation", "תרגום או ניסוח לא מדויק"),
+    BROKEN_MEDIA("broken_media", "קישור, תמונה או סרטון שבורים"),
+    CATEGORY("category", "סיווג קטגוריה שגוי"),
+    OTHER("other", "אחר");
+
+    companion object {
+        fun fromId(id: String): ArticleReportReason =
+            entries.firstOrNull { it.id == id.lowercase() } ?: OTHER
+    }
+}
+
+@Keep
+@IgnoreExtraProperties
+data class ArticleReport(
+    @DocumentId val id: String = "",
+    val articleId: String = "",
+    val articleTitle: String = "",
+    val reason: String = "factual",
+    val details: String = "",
+    val status: String = "open",
+    val createdAt: Timestamp? = null,
+) {
+    val reasonEnum: ArticleReportReason
+        get() = ArticleReportReason.fromId(reason)
+
+    val isResolved: Boolean
+        get() = status == "resolved"
+}

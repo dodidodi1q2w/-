@@ -240,39 +240,12 @@ fun MarkdownText(
                 }
                 is MdBlock.CodeBlock -> CodeBlockCard(language = block.language, code = block.code)
                 is MdBlock.Paragraph -> {
-                    if (enableDropCap && !dropCapUsed && block.text.length >= 40) {
-                        dropCapUsed = true
-                        val firstSpace = block.text.indexOf(' ')
-                        val firstWord = if (firstSpace > 0) block.text.substring(0, firstSpace) else block.text.take(1)
-                        val rest = if (firstSpace > 0) block.text.substring(firstSpace + 1) else block.text.drop(1)
-
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.Top,
-                        ) {
-                            Text(
-                                text = firstWord,
-                                style = EditorialDropCapStyle.copy(
-                                    fontSize = if (firstWord.length > 3) 34.sp else 48.sp,
-                                    lineHeight = if (firstWord.length > 3) 36.sp else 44.sp,
-                                ),
-                                color = MaterialTheme.colorScheme.onBackground,
-                                modifier = Modifier.padding(end = 10.dp, top = 2.dp),
-                            )
-                            Text(
-                                text = buildInlineAnnotated(rest, codeBg, accentColor),
-                                style = MaterialTheme.typography.bodyLarge,
-                                color = MaterialTheme.colorScheme.onSurface,
-                                modifier = Modifier.weight(1f),
-                            )
-                        }
-                    } else {
-                        Text(
-                            text = buildInlineAnnotated(block.text, codeBg, accentColor),
-                            style = MaterialTheme.typography.bodyLarge,
-                            color = MaterialTheme.colorScheme.onSurface,
-                        )
-                    }
+                    Text(
+                        text = buildInlineAnnotated(block.text, codeBg, accentColor),
+                        style = MaterialTheme.typography.bodyLarge,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
                 }
             }
         }

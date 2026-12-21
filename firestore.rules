@@ -117,6 +117,16 @@ service cloud.firestore {
              isValidTimestamp(data.createdAt);
     }
 
+    function isValidArticleReportShape(data) {
+      return data.articleId is string && isValidId(data.articleId) &&
+             data.articleTitle is string && data.articleTitle.size() >= 1 && data.articleTitle.size() <= 200 &&
+             data.reason is string && data.reason in ['translation', 'factual', 'broken_media', 'category', 'other'] &&
+             (!('details' in data) || (data.details is string && data.details.size() <= 500)) &&
+             data.reporterUid is string && isValidId(data.reporterUid) &&
+             data.status is string && data.status in ['open', 'resolved'] &&
+             isValidTimestamp(data.createdAt);
+    }
+
     // Server health telemetry written ONLY by GitHub Actions (Service Account / OIDC).
     // Readable ONLY by verified admin; clients can never list or write /meta.
     match /meta/health {
@@ -125,11 +135,13 @@ service cloud.firestore {
     }
 
     // Shared newsroom articles written ONLY by GitHub Actions (Service Account / OIDC).
-    // Signed-in users can read articles; clients can never create, edit, or delete.
+    // Signed-in users can read articles; clients can never create or edit.
+    // Only verified admin can delete an article after explicit confirmation.
     match /articles/{articleId} {
       allow list: if isSignedIn();
       allow get: if isSignedIn() && isValidId(articleId);
-      allow create, update, delete: if false;
+      allow create, update: if false;
+      allow delete: if isAdmin() && isValidId(articleId);
 
       // Open article comments: NO profanity/spam/link filtering, NO pre-approval.
       // Strict anti-spoofing, bounded length (1..1000), author or verified admin can delete.
@@ -148,6 +160,32 @@ service cloud.firestore {
                          isValidId(commentId) &&
                          (existing().authorUid == request.auth.uid || isAdmin());
       }
+    }
+
+    // Privacy-preserving article mistake reports:
+    // Any signed-in reader can create a report for an existing article (NO PII stored).
+    // ONLY verified admin can read, list, resolve, or delete reports.
+    match /article_reports/{reportId} {
+      allow get: if isAdmin() && isValidId(reportId);
+      allow list: if isAdmin();
+      allow create: if isSignedIn() &&
+                       isValidId(reportId) &&
+                       incoming().keys().hasAll(['articleId', 'articleTitle', 'reason', 'reporterUid', 'status', 'createdAt']) &&
+                       incoming().keys().hasOnly(['articleId', 'articleTitle', 'reason', 'details', 'reporterUid', 'status', 'createdAt']) &&
+                       incoming().reporterUid == request.auth.uid &&
+                       incoming().status == 'open' &&
+                       isValidArticleReportShape(incoming()) &&
+                       exists(/databases/$(database)/documents/articles/$(incoming().articleId));
+      allow update: if isAdmin() &&
+                       isValidId(reportId) &&
+                       isValidArticleReportShape(incoming()) &&
+                       incoming().articleId == existing().articleId &&
+                       incoming().articleTitle == existing().articleTitle &&
+                       incoming().reason == existing().reason &&
+                       incoming().reporterUid == existing().reporterUid &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().diff(existing()).affectedKeys().hasOnly(['status']);
+      allow delete: if isAdmin() && isValidId(reportId);
     }
 
     // User profile records (no passwords, no location).

@@ -9,15 +9,19 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 
-// Crisp 2-3px editorial corners (zero pill shapes, zero soft bloat)
-val EditorialCorner = RoundedCornerShape(3.dp)
+// Soft, refined editorial curvature across surfaces, cards, pills, and media
+val EditorialCorner = RoundedCornerShape(12.dp)
+val EditorialImageCorner = RoundedCornerShape(12.dp)
+val EditorialPanelCorner = RoundedCornerShape(16.dp)
+val EditorialPillCorner = RoundedCornerShape(24.dp)
+val EditorialDialogCorner = RoundedCornerShape(20.dp)
 
 val EditorialShapes = Shapes(
-    extraSmall = RoundedCornerShape(2.dp),
-    small = RoundedCornerShape(2.dp),
-    medium = RoundedCornerShape(3.dp),
-    large = RoundedCornerShape(4.dp),
-    extraLarge = RoundedCornerShape(4.dp),
+    extraSmall = RoundedCornerShape(8.dp),
+    small = RoundedCornerShape(10.dp),
+    medium = RoundedCornerShape(14.dp),
+    large = RoundedCornerShape(18.dp),
+    extraLarge = RoundedCornerShape(24.dp),
 )
 
 private val DarkColorScheme = darkColorScheme(

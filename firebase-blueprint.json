@@ -180,28 +180,67 @@
       "description": "Verified RSS tech & AI news article translated and summarized into simple Hebrew by the GitHub Actions server.",
       "type": "object",
       "properties": {
-        "headline": { "type": "string", "description": "Hebrew news headline." },
+        "title": { "type": "string", "description": "Neutral public Hebrew news headline." },
         "summary": { "type": "string", "description": "Short 1-2 sentence Hebrew summary." },
-        "body": { "type": "string", "description": "Readable Hebrew article body (Markdown)." },
+        "bodyMarkdown": { "type": "string", "description": "Readable Hebrew article body (Markdown)." },
         "category": { "type": "string", "enum": ["ai", "models", "tools", "hardware", "security", "wonder"] },
         "sourceName": { "type": "string", "description": "Original publisher name." },
         "sourceUrl": { "type": "string", "description": "Verified HTTPS source URL." },
-        "imageUrl": { "type": "string", "description": "External og:image HTTPS URL or empty string." },
-        "imageCredit": { "type": "string", "description": "Credit for og:image." },
+        "imageUrl": { "type": "string", "description": "External og:image HTTPS URL or verified fallback." },
+        "imageCredit": { "type": "string", "description": "Credit for image." },
         "importance": { "type": "integer", "description": "Importance score from 1 to 10." },
+        "isNewModel": { "type": "boolean", "description": "True if announcing a new AI model." },
+        "isNewTool": { "type": "boolean", "description": "True if introducing a new developer or user tool." },
+        "isResearch": { "type": "boolean", "description": "True for academic research/benchmarks." },
+        "isBeautiful": { "type": "boolean", "description": "True for inspiring science/space/wonder stories." },
+        "opinionSummary": { "type": "string", "description": "Consensus overview only when >=3 independent sources exist." },
+        "opinionSentiment": { "type": "string", "enum": ["positive", "negative", "mixed", ""], "description": "Consensus sentiment." },
+        "opinionSources": { "type": "array", "description": "Distinct independent corroborating sources (>=3 when populated)." },
+        "videoId": { "type": "string", "description": "Verified official 11-char YouTube video ID when safely matched, else empty." },
+        "videoTitle": { "type": "string", "description": "Verified YouTube oEmbed video title." },
+        "videoChannel": { "type": "string", "description": "Verified YouTube channel name." },
+        "videoThumbnailUrl": { "type": "string", "description": "Verified YouTube thumbnail HTTPS URL." },
+        "videoDurationSec": { "type": "integer", "description": "Optional duration in seconds when freely available (0 if unavailable)." },
         "readTimeMinutes": { "type": "integer", "description": "Estimated read time in minutes." },
-        "publishedAt": { "type": "string", "format": "date-time", "description": "Publication timestamp." },
+        "publishedAtMs": { "type": "integer", "description": "Publication epoch millis." },
         "publishedTimeLabel": { "type": "string", "description": "Short display time label." },
         "terms": { "type": "array", "description": "Simple Hebrew explanations for technical terms." },
         "notified": { "type": "boolean", "description": "Whether FCM notification was already dispatched." }
       },
-      "required": ["headline", "summary", "category", "sourceName", "sourceUrl", "importance", "publishedAt"]
+      "required": ["title", "summary", "category", "sourceName", "sourceUrl", "importance", "publishedAtMs"]
+    },
+    "ArticleReport": {
+      "title": "ArticleReport",
+      "description": "Anonymous-to-readers mistake report submitted on an article and reviewed solely by admin.",
+      "type": "object",
+      "properties": {
+        "articleId": { "type": "string", "description": "Target article document ID." },
+        "articleTitle": { "type": "string", "description": "Headline snapshot of the reported article." },
+        "reason": {
+          "type": "string",
+          "enum": ["translation", "factual", "broken_media", "category", "other"],
+          "description": "Mistake category selected by reader."
+        },
+        "details": { "type": "string", "description": "Optional short description (<= 500 chars)." },
+        "reporterUid": { "type": "string", "description": "Submitting Firebase Auth UID for anti-spoofing only (never exposed)." },
+        "status": { "type": "string", "enum": ["open", "resolved"], "description": "Review status." },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp written via FieldValue.serverTimestamp()."
+        }
+      },
+      "required": ["articleId", "articleTitle", "reason", "reporterUid", "status", "createdAt"]
     }
   },
   "firestore": {
     "/articles/{articleId}": {
       "schema": { "$ref": "#/entities/Article" },
       "description": "Shared newsroom feed written exclusively by GitHub Actions Admin SDK and read by signed-in users."
+    },
+    "/article_reports/{reportId}": {
+      "schema": { "$ref": "#/entities/ArticleReport" },
+      "description": "Reader mistake reports created by signed-in users without exposing PII, readable/manageable only by verified admin."
     },
     "/users/{userId}/favorites/{favoriteId}": {
       "schema": { "$ref": "#/entities/FavoriteItem" },

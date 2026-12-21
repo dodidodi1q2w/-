@@ -4,12 +4,14 @@ import android.content.Context
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.intPreferencesKey
+import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import org.json.JSONArray
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
@@ -36,6 +38,13 @@ enum class TextScaleOption(val labelHebrew: String, val scale: Float) {
     XLARGE("גדול מאוד", 1.26f),
 }
 
+enum class NotificationPauseMode(val labelHebrew: String) {
+    NONE("פעיל"),
+    ONE_HOUR("עצירה לשעה"),
+    UNTIL_MORNING("עד מחר בבוקר"),
+    OFF("כבוי עד הפעלה מחדש"),
+}
+
 // Editorial interest topics selectable by the reader
 enum class ReaderInterest(val id: String, val labelHebrew: String, val mappedCategories: Set<String>) {
     AI("ai", "בינה מלאכותית", setOf("ai", "models", "tools")),
@@ -52,6 +61,7 @@ data class ReadingProgressState(
     val lastArticleTitle: String = "",
     val scrollFractionById: Map<String, Float> = emptyMap(),
     val readArticleIdsThisWeek: Set<String> = emptySet(),
+    val readArticleIds: Set<String> = emptySet(),
     val weekKey: String = "",
 )
 
@@ -59,6 +69,9 @@ data class NotificationSettings(
     val newsTopicEnabled: Boolean = true,
     val morningDigestEnabled: Boolean = true,
     val wonderTopicEnabled: Boolean = true,
+    val importantOnlyNotifications: Boolean = false,
+    val pauseMode: NotificationPauseMode = NotificationPauseMode.NONE,
+    val pauseUntilMs: Long = 0L,
     val dailyLimit: Int = DEFAULT_DAILY_NOTIFICATION_LIMIT,
     val quietHoursEnabled: Boolean = false,
     val quietStartHour: Int = 22,
@@ -69,6 +82,8 @@ data class NotificationSettings(
     val notificationsSentToday: Int = 0,
     val notifCountDateKey: String = "",
     val sentArticleIds: Set<String> = emptySet(),
+    val sentNotifTitleKeys: Set<String> = emptySet(),
+    val lastNotifPostedAtMs: Long = 0L,
     val permissionPromptShown: Boolean = false,
 )
 
@@ -79,6 +94,9 @@ class PreferencesManager(private val context: Context) {
     private val newsTopicKey = booleanPreferencesKey("fcm_topic_news_enabled")
     private val morningDigestKey = booleanPreferencesKey("morning_digest_enabled")
     private val wonderTopicKey = booleanPreferencesKey("fcm_topic_wonder_enabled")
+    private val importantOnlyKey = booleanPreferencesKey("notif_important_only")
+    private val pauseModeKey = stringPreferencesKey("notif_pause_mode")
+    private val pauseUntilMsKey = longPreferencesKey("notif_pause_until_ms")
     private val dailyLimitKey = intPreferencesKey("daily_notification_limit")
     private val quietHoursEnabledKey = booleanPreferencesKey("quiet_hours_enabled")
     private val quietStartHourKey = intPreferencesKey("quiet_start_hour")
@@ -89,19 +107,24 @@ class PreferencesManager(private val context: Context) {
     private val notifSentCountKey = intPreferencesKey("notif_sent_today_count")
     private val notifDateKey = stringPreferencesKey("notif_count_date_key")
     private val sentArticleIdsKey = stringSetPreferencesKey("sent_article_ids")
+    private val sentNotifTitleKeysKey = stringSetPreferencesKey("notif_sent_title_keys")
+    private val lastNotifPostedAtMsKey = longPreferencesKey("notif_last_posted_at_ms")
     private val permissionPromptShownKey = booleanPreferencesKey("notif_permission_prompt_shown")
 
-    // Reader preferences & ethical reading progress
+    // Reader preferences & smart search history
     private val selectedInterestsKey = stringSetPreferencesKey("reader_selected_interests")
     private val onboardingDoneKey = booleanPreferencesKey("reader_onboarding_done")
     private val lastArticleIdKey = stringPreferencesKey("last_read_article_id")
     private val lastArticleTitleKey = stringPreferencesKey("last_read_article_title")
     private val readWeekKey = stringPreferencesKey("read_week_key")
     private val readThisWeekIdsKey = stringSetPreferencesKey("read_this_week_ids")
+    private val readArticleIdsPersistentKey = stringSetPreferencesKey("read_article_ids_persistent")
+    private val lastVisitAtMsKey = longPreferencesKey("reader_last_visit_at_ms")
     private val savedScrollEntriesKey = stringSetPreferencesKey("article_scroll_entries")
-    private val lastSeenSyncMsKey = androidx.datastore.preferences.core.longPreferencesKey("last_seen_sync_ms")
+    private val recentSearchesJsonKey = stringPreferencesKey("recent_searches_json")
+    private val lastSeenSyncMsKey = longPreferencesKey("last_seen_sync_ms")
     private val lastSeenSyncUidKey = stringPreferencesKey("last_seen_sync_uid")
-    private val lastFeedFetchMsKey = androidx.datastore.preferences.core.longPreferencesKey("last_feed_fetch_ms")
+    private val lastFeedFetchMsKey = longPreferencesKey("last_feed_fetch_ms")
 
     private val israelTz: TimeZone = TimeZone.getTimeZone("Asia/Jerusalem")
 
@@ -115,8 +138,7 @@ class PreferencesManager(private val context: Context) {
     }
 
     val themeModeFlow: Flow<ThemeMode> = context.aiPulseDataStore.data.map { prefs ->
-        val raw = prefs[themeModeKey]
-        when (raw) {
+        when (prefs[themeModeKey]) {
             ThemeMode.LIGHT.name -> ThemeMode.LIGHT
             ThemeMode.DARK.name -> ThemeMode.DARK
             ThemeMode.AUTO.name -> ThemeMode.AUTO
@@ -137,6 +159,10 @@ class PreferencesManager(private val context: Context) {
         prefs[onboardingDoneKey] ?: false
     }
 
+    val recentSearchesFlow: Flow<List<String>> = context.aiPulseDataStore.data.map { prefs ->
+        parseRecentSearches(prefs[recentSearchesJsonKey].orEmpty())
+    }
+
     val readingProgressFlow: Flow<ReadingProgressState> = context.aiPulseDataStore.data.map { prefs ->
         val wk = currentWeekKey()
         val storedWk = prefs[readWeekKey].orEmpty()
@@ -149,22 +175,38 @@ class PreferencesManager(private val context: Context) {
                 }
             }
         }
+        val weekRead = if (storedWk == wk) prefs[readThisWeekIdsKey].orEmpty() else emptySet()
+        val persistentRead = prefs[readArticleIdsPersistentKey].orEmpty() + weekRead
         ReadingProgressState(
             lastArticleId = prefs[lastArticleIdKey].orEmpty(),
             lastArticleTitle = prefs[lastArticleTitleKey].orEmpty(),
             scrollFractionById = map,
-            readArticleIdsThisWeek = if (storedWk == wk) prefs[readThisWeekIdsKey].orEmpty() else emptySet(),
+            readArticleIdsThisWeek = weekRead,
+            readArticleIds = persistentRead,
             weekKey = wk,
         )
     }
 
-    val notificationSettingsFlow: Flow<NotificationSettings> = context.aiPulseDataStore.data.map { prefs ->
+    private fun parseNotificationSettings(prefs: androidx.datastore.preferences.core.Preferences): NotificationSettings {
         val today = todayKey()
         val storedNotifDate = prefs[notifDateKey].orEmpty()
-        NotificationSettings(
+        val rawMode = prefs[pauseModeKey]
+        var pauseMode = NotificationPauseMode.entries.firstOrNull { it.name == rawMode }
+            ?: NotificationPauseMode.NONE
+        var pauseUntil = prefs[pauseUntilMsKey] ?: 0L
+        if ((pauseMode == NotificationPauseMode.ONE_HOUR || pauseMode == NotificationPauseMode.UNTIL_MORNING) &&
+            pauseUntil > 0L && System.currentTimeMillis() >= pauseUntil
+        ) {
+            pauseMode = NotificationPauseMode.NONE
+            pauseUntil = 0L
+        }
+        return NotificationSettings(
             newsTopicEnabled = prefs[newsTopicKey] ?: true,
             morningDigestEnabled = prefs[morningDigestKey] ?: true,
             wonderTopicEnabled = prefs[wonderTopicKey] ?: true,
+            importantOnlyNotifications = prefs[importantOnlyKey] ?: false,
+            pauseMode = pauseMode,
+            pauseUntilMs = pauseUntil,
             dailyLimit = (prefs[dailyLimitKey] ?: DEFAULT_DAILY_NOTIFICATION_LIMIT)
                 .coerceIn(MIN_DAILY_NOTIFICATION_LIMIT, MAX_DAILY_NOTIFICATION_LIMIT),
             quietHoursEnabled = prefs[quietHoursEnabledKey] ?: false,
@@ -176,8 +218,14 @@ class PreferencesManager(private val context: Context) {
             notificationsSentToday = if (storedNotifDate == today) prefs[notifSentCountKey] ?: 0 else 0,
             notifCountDateKey = today,
             sentArticleIds = prefs[sentArticleIdsKey] ?: emptySet(),
+            sentNotifTitleKeys = prefs[sentNotifTitleKeysKey] ?: emptySet(),
+            lastNotifPostedAtMs = prefs[lastNotifPostedAtMsKey] ?: 0L,
             permissionPromptShown = prefs[permissionPromptShownKey] ?: false,
         )
+    }
+
+    val notificationSettingsFlow: Flow<NotificationSettings> = context.aiPulseDataStore.data.map { prefs ->
+        parseNotificationSettings(prefs)
     }
 
     suspend fun setThemeMode(mode: ThemeMode) {
@@ -210,6 +258,38 @@ class PreferencesManager(private val context: Context) {
         }
     }
 
+    suspend fun addRecentSearch(rawQuery: String) {
+        val clean = rawQuery.trim()
+        if (clean.length < 2) return
+        context.aiPulseDataStore.edit { prefs ->
+            val current = parseRecentSearches(prefs[recentSearchesJsonKey].orEmpty())
+                .filterNot { it.equals(clean, ignoreCase = true) }
+            val updated = (listOf(clean) + current).take(8)
+            val arr = JSONArray()
+            updated.forEach { arr.put(it) }
+            prefs[recentSearchesJsonKey] = arr.toString()
+        }
+    }
+
+    suspend fun clearRecentSearches() {
+        context.aiPulseDataStore.edit { it.remove(recentSearchesJsonKey) }
+    }
+
+    private fun parseRecentSearches(raw: String): List<String> {
+        if (raw.isBlank()) return emptyList()
+        return try {
+            val arr = JSONArray(raw)
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val v = arr.optString(i).trim()
+                    if (v.isNotEmpty()) add(v)
+                }
+            }
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
     suspend fun recordArticleOpened(articleId: String, title: String) {
         val wk = currentWeekKey()
         context.aiPulseDataStore.edit { prefs ->
@@ -218,6 +298,23 @@ class PreferencesManager(private val context: Context) {
             val existing = if (prefs[readWeekKey] == wk) prefs[readThisWeekIdsKey].orEmpty() else emptySet()
             prefs[readWeekKey] = wk
             prefs[readThisWeekIdsKey] = existing + articleId
+            val persistent = prefs[readArticleIdsPersistentKey].orEmpty() + existing + articleId
+            prefs[readArticleIdsPersistentKey] = persistent.toList().takeLast(500).toSet()
+        }
+    }
+
+    suspend fun readAndRotateLastVisitMs(nowMs: Long = System.currentTimeMillis()): Long {
+        var previousVisit = 0L
+        context.aiPulseDataStore.edit { prefs ->
+            previousVisit = prefs[lastVisitAtMsKey] ?: 0L
+            prefs[lastVisitAtMsKey] = nowMs
+        }
+        return previousVisit
+    }
+
+    suspend fun updateLastVisitAtMs(nowMs: Long = System.currentTimeMillis()) {
+        context.aiPulseDataStore.edit { prefs ->
+            prefs[lastVisitAtMsKey] = nowMs
         }
     }
 
@@ -252,6 +349,50 @@ class PreferencesManager(private val context: Context) {
         context.aiPulseDataStore.edit { it[wonderTopicKey] = enabled }
     }
 
+    suspend fun setImportantOnlyNotifications(enabled: Boolean) {
+        context.aiPulseDataStore.edit { it[importantOnlyKey] = enabled }
+    }
+
+    suspend fun pauseNotificationsForOneHour(nowMs: Long = System.currentTimeMillis()): Long {
+        val untilMs = nowMs + 60L * 60L * 1000L
+        context.aiPulseDataStore.edit {
+            it[pauseModeKey] = NotificationPauseMode.ONE_HOUR.name
+            it[pauseUntilMsKey] = untilMs
+        }
+        return untilMs
+    }
+
+    suspend fun pauseNotificationsUntilTomorrowMorning(nowMs: Long = System.currentTimeMillis()): Long {
+        val cal = Calendar.getInstance(israelTz).apply {
+            timeInMillis = nowMs
+            add(Calendar.DAY_OF_YEAR, 1)
+            set(Calendar.HOUR_OF_DAY, 8)
+            set(Calendar.MINUTE, 0)
+            set(Calendar.SECOND, 0)
+            set(Calendar.MILLISECOND, 0)
+        }
+        val untilMs = cal.timeInMillis
+        context.aiPulseDataStore.edit {
+            it[pauseModeKey] = NotificationPauseMode.UNTIL_MORNING.name
+            it[pauseUntilMsKey] = untilMs
+        }
+        return untilMs
+    }
+
+    suspend fun turnOffNotificationsUntilReenabled() {
+        context.aiPulseDataStore.edit {
+            it[pauseModeKey] = NotificationPauseMode.OFF.name
+            it[pauseUntilMsKey] = 0L
+        }
+    }
+
+    suspend fun resumeAllNotifications() {
+        context.aiPulseDataStore.edit {
+            it[pauseModeKey] = NotificationPauseMode.NONE.name
+            it[pauseUntilMsKey] = 0L
+        }
+    }
+
     suspend fun setDailyLimit(limit: Int) {
         context.aiPulseDataStore.edit {
             it[dailyLimitKey] = limit.coerceIn(MIN_DAILY_NOTIFICATION_LIMIT, MAX_DAILY_NOTIFICATION_LIMIT)
@@ -284,12 +425,22 @@ class PreferencesManager(private val context: Context) {
         context.aiPulseDataStore.edit { it[permissionPromptShownKey] = true }
     }
 
-    suspend fun recordNotificationSent(articleId: String? = null): Boolean {
+    suspend fun recordNotificationSent(
+        articleId: String? = null,
+        titleKey: String? = null,
+        nowMs: Long = System.currentTimeMillis(),
+    ): Boolean {
         val today = todayKey()
         var allowed = false
         context.aiPulseDataStore.edit { prefs ->
             val existing = prefs[sentArticleIdsKey] ?: emptySet()
             if (articleId != null && articleId in existing) {
+                allowed = false
+                return@edit
+            }
+            val existingTitles = prefs[sentNotifTitleKeysKey] ?: emptySet()
+            val normTitle = titleKey?.trim()?.lowercase()?.takeIf { it.length >= 6 }
+            if (normTitle != null && normTitle in existingTitles) {
                 allowed = false
                 return@edit
             }
@@ -302,8 +453,12 @@ class PreferencesManager(private val context: Context) {
             }
             prefs[notifDateKey] = today
             prefs[notifSentCountKey] = count + 1
+            prefs[lastNotifPostedAtMsKey] = nowMs
             if (articleId != null) {
                 prefs[sentArticleIdsKey] = (existing + articleId).toList().takeLast(300).toSet()
+            }
+            if (normTitle != null) {
+                prefs[sentNotifTitleKeysKey] = (existingTitles + normTitle).toList().takeLast(120).toSet()
             }
             allowed = true
         }
@@ -312,25 +467,7 @@ class PreferencesManager(private val context: Context) {
 
     suspend fun readSnapshotSettings(): NotificationSettings {
         val prefs = context.aiPulseDataStore.data.first()
-        val today = todayKey()
-        val storedNotifDate = prefs[notifDateKey].orEmpty()
-        return NotificationSettings(
-            newsTopicEnabled = prefs[newsTopicKey] ?: true,
-            morningDigestEnabled = prefs[morningDigestKey] ?: true,
-            wonderTopicEnabled = prefs[wonderTopicKey] ?: true,
-            dailyLimit = (prefs[dailyLimitKey] ?: DEFAULT_DAILY_NOTIFICATION_LIMIT)
-                .coerceIn(MIN_DAILY_NOTIFICATION_LIMIT, MAX_DAILY_NOTIFICATION_LIMIT),
-            quietHoursEnabled = prefs[quietHoursEnabledKey] ?: false,
-            quietStartHour = prefs[quietStartHourKey] ?: 22,
-            quietStartMinute = prefs[quietStartMinuteKey] ?: 0,
-            quietEndHour = prefs[quietEndHourKey] ?: 7,
-            quietEndMinute = prefs[quietEndMinuteKey] ?: 0,
-            shabbatQuietEnabled = prefs[shabbatQuietKey] ?: true,
-            notificationsSentToday = if (storedNotifDate == today) prefs[notifSentCountKey] ?: 0 else 0,
-            notifCountDateKey = today,
-            sentArticleIds = prefs[sentArticleIdsKey] ?: emptySet(),
-            permissionPromptShown = prefs[permissionPromptShownKey] ?: false,
-        )
+        return parseNotificationSettings(prefs)
     }
 
     suspend fun readLastSeenSyncInfo(): Pair<String, Long> {
