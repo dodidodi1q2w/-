@@ -202,6 +202,10 @@ private fun AiPulseRoot(
     val adminReportsState by viewModel.adminReportsState.collectAsStateWithLifecycle()
     val isSubmittingReport by viewModel.isSubmittingReport.collectAsStateWithLifecycle()
     val adminAiRequests by viewModel.adminAiRequests.collectAsStateWithLifecycle()
+    val adminAiChats by viewModel.adminAiChats.collectAsStateWithLifecycle()
+    val adminAiChatMessages by viewModel.adminAiChatMessages.collectAsStateWithLifecycle()
+    val selectedAdminAiChatId by viewModel.selectedAdminAiChatId.collectAsStateWithLifecycle()
+    val adminAiSubmissionError by viewModel.adminAiSubmissionError.collectAsStateWithLifecycle()
     val isSubmittingAdminAi by viewModel.isSubmittingAdminAi.collectAsStateWithLifecycle()
     val commentsState by viewModel.commentsState.collectAsStateWithLifecycle()
     val commentsCount by viewModel.commentsCount.collectAsStateWithLifecycle()
@@ -345,7 +349,9 @@ private fun AiPulseRoot(
                         isAdmin = isAdminUser,
                         adminAiRequests = adminAiRequests,
                         isSubmittingAdminAi = isSubmittingAdminAi,
-                        onAskAdminAi = viewModel::askAdminAi,
+                        onAskAdminAi = { question, contextArticle ->
+                            viewModel.askAdminAi(question, contextArticle)
+                        },
                         onConfirmAdminAction = viewModel::executeConfirmedAdminAction,
                         onOpenRelatedArticle = viewModel::openArticle,
                         onSubmitMistakeReport = { reason, details, onSubmitted ->
@@ -380,8 +386,18 @@ private fun AiPulseRoot(
                         serverHealthState = serverHealthState,
                         reportsState = adminReportsState,
                         adminAiRequests = adminAiRequests,
+                        adminAiChats = adminAiChats,
+                        adminAiChatMessages = adminAiChatMessages,
+                        selectedAdminAiChatId = selectedAdminAiChatId,
                         isSubmittingAdminAi = isSubmittingAdminAi,
-                        onAskAdminAi = { question -> viewModel.askAdminAi(question, null) },
+                        adminAiSubmissionError = adminAiSubmissionError,
+                        onAskAdminAi = { question, onSubmitted ->
+                            viewModel.askAdminAi(question, null, onSubmitted)
+                        },
+                        onSelectAdminAiChat = viewModel::selectAdminAiChat,
+                        onNewAdminAiChat = { viewModel.selectAdminAiChat(null) },
+                        onDeleteAdminAiChat = viewModel::deleteAdminAiChat,
+                        onRetryAdminAiMessage = viewModel::retryAdminAiMessage,
                         onConfirmAdminAction = viewModel::executeConfirmedAdminAction,
                         onUpdateReportStatus = viewModel::updateReportStatusForAdmin,
                         onDeleteReport = viewModel::deleteReportForAdmin,

@@ -26,7 +26,7 @@ val EditorialShapes = Shapes(
 
 private val DarkColorScheme = darkColorScheme(
     primary = EditorialAccentDark,
-    onPrimary = Color(0xFF141312),
+    onPrimary = Color(0xFF111214),
     primaryContainer = EditorialAccentSoftDark,
     onPrimaryContainer = Color(0xFFF3B8B4),
     secondary = DarkTextSecondary,

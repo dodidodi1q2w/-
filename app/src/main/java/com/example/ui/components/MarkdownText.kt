@@ -268,7 +268,7 @@ private fun CodeBlockCard(language: String, code: String) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .background(Color(0xFF1A1918), FlatCorner)
+                .background(Color(0xFF191B1E), FlatCorner)
                 .border(1.dp, MaterialTheme.colorScheme.outline, FlatCorner),
         ) {
             Row(
@@ -281,7 +281,7 @@ private fun CodeBlockCard(language: String, code: String) {
                 Text(
                     text = language.ifBlank { "code" },
                     style = MaterialTheme.typography.labelSmall,
-                    color = Color(0xFFA19C92),
+                    color = Color(0xFFB4B8BF),
                 )
                 IconButton(
                     onClick = {
@@ -292,12 +292,12 @@ private fun CodeBlockCard(language: String, code: String) {
                     Icon(
                         imageVector = if (copied) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
                         contentDescription = stringResource(if (copied) R.string.copied else R.string.copy_code),
-                        tint = if (copied) Color(0xFFF2EFE9) else Color(0xFFA19C92),
+                        tint = if (copied) Color(0xFFF5F6F7) else Color(0xFFB4B8BF),
                         modifier = Modifier.size(16.dp),
                     )
                 }
             }
-            HorizontalDivider(thickness = 1.dp, color = Color(0xFF2B2825))
+            HorizontalDivider(thickness = 1.dp, color = Color(0xFF30343A))
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -309,7 +309,7 @@ private fun CodeBlockCard(language: String, code: String) {
                     fontFamily = JetBrainsMonoFontFamily,
                     fontSize = 13.sp,
                     lineHeight = 20.sp,
-                    color = Color(0xFFF2EFE9),
+                    color = Color(0xFFF5F6F7),
                 )
             }
         }

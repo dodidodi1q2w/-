@@ -15,7 +15,7 @@ const GEMINI_MODELS = [
   "gemini-3.8-flash",
   "gemini-2.5-flash",
 ];
-const MAX_REQUESTS_PER_RUN = 5;
+const MAX_REQUESTS_PER_RUN = 8;
 const REQUEST_TIMEOUT_MS = Number(process.env.ADMIN_AI_TIMEOUT_MS || "45000");
 const STALE_PROCESSING_MS = 10 * 60 * 1000;
 const VALID_ID_RE = /^[a-zA-Z0-9_-]{1,128}$/;
@@ -439,69 +439,116 @@ async function recoverStuckProcessingDocs() {
   const procSnap = await db
     .collection("adminAiRequests")
     .where("status", "==", "processing")
-    .limit(10)
-    .get()
-    .catch(() => null);
-  if (!procSnap || procSnap.empty) return;
+    .limit(50)
+    .get();
+  if (procSnap.empty) return;
 
   const cutoffMs = Date.now() - STALE_PROCESSING_MS;
   for (const doc of procSnap.docs) {
     const d = doc.data() || {};
     const startedMs = Number(d.processingStartedAtMs || 0) || timestampToMs(d.processingStartedAt);
     if (startedMs > 0 && startedMs < cutoffMs) {
-      await doc.ref.update({
+      const batch = db.batch();
+      batch.update(doc.ref, {
         status: "error",
         errorMessage: "זמן העיבוד פג לפני השלמת התשובה. ניתן לשלוח שוב.",
         completedAt: FieldValue.serverTimestamp(),
         completedAtMs: Date.now(),
-      }).catch(() => {});
+      });
+      const chatId = String(d.chatId || "");
+      const messageId = String(d.messageId || "");
+      if (VALID_ID_RE.test(chatId) && VALID_ID_RE.test(messageId)) {
+        const chatRef = db.collection("adminAiChats").doc(chatId);
+        const messageRef = chatRef.collection("messages").doc(messageId);
+        const [chatSnap, messageSnap] = await Promise.all([chatRef.get(), messageRef.get()]);
+        if (messageSnap.exists) {
+          batch.update(messageRef, {
+            status: "error",
+            errorMessage: "העיבוד נתקע לפני השלמת התשובה. אפשר לנסות שוב.",
+            updatedAt: FieldValue.serverTimestamp(),
+          });
+        }
+        if (chatSnap.exists) batch.update(chatRef, { updatedAt: FieldValue.serverTimestamp() });
+      }
+      await batch.commit();
+      console.log(`Recovered stale admin AI request ${doc.id}.`);
     }
   }
 }
 
+async function isAuthorizedAdminRequest(data) {
+  const declaredEmail = String(data.adminEmail || "").trim().toLowerCase();
+  if (declaredEmail === ADMIN_EMAIL) return true;
+  const requestedBy = String(data.requestedBy || "").trim();
+  if (!requestedBy) return false;
+  if (requestedBy.toLowerCase() === ADMIN_EMAIL) return true;
+  if (!VALID_ID_RE.test(requestedBy)) return false;
+  const profile = await db.collection("users").doc(requestedBy).get();
+  return String(profile.data()?.email || "").trim().toLowerCase() === ADMIN_EMAIL;
+}
+
 async function processSingleRequest(docSnap) {
   const docRef = docSnap.ref;
-  const lockedData = await db.runTransaction(async (tx) => {
+  const claimed = await db.runTransaction(async (tx) => {
     const fresh = await tx.get(docRef);
     if (!fresh.exists) return null;
     const data = fresh.data() || {};
     if (data.status !== "pending") return null;
+    const chatId = String(data.chatId || "");
+    const messageId = String(data.messageId || "");
+    let messageRef = null;
+    if (VALID_ID_RE.test(chatId) && VALID_ID_RE.test(messageId)) {
+      messageRef = db.collection("adminAiChats").doc(chatId).collection("messages").doc(messageId);
+      const messageSnap = await tx.get(messageRef);
+      if (messageSnap.exists) {
+        tx.update(messageRef, {
+          status: "processing",
+          errorMessage: "",
+          updatedAt: FieldValue.serverTimestamp(),
+        });
+      } else {
+        messageRef = null;
+      }
+    }
     tx.update(docRef, {
       status: "processing",
       processingStartedAt: FieldValue.serverTimestamp(),
       processingStartedAtMs: Date.now(),
       processingByRunId: RUN_ID,
     });
-    return data;
+    return { data, messageRef };
   });
 
-  if (!lockedData) {
+  if (!claimed) {
     console.log(`↷ Skipped ${docSnap.id} (already claimed by another runner).`);
     return;
   }
 
+  const { data: lockedData, messageRef } = claimed;
   try {
-    const reqEmail = String(lockedData.adminEmail || "").toLowerCase().trim();
-    if (reqEmail !== ADMIN_EMAIL) {
+    if (!(await isAuthorizedAdminRequest(lockedData))) {
       throw new Error("בקשה נדחתה: כתובת המייל אינה מורשית לניהול.");
     }
 
     const reqType = String(lockedData.type || "question").trim();
     if (reqType === "action") {
       const result = await executeConfirmedAction(lockedData);
-      await docRef.update({
+      const batch = db.batch();
+      batch.update(docRef, {
         status: "done",
         answer: String(result.answer || "").slice(0, 12000),
+        response: String(result.answer || "").slice(0, 12000),
         provider: String(result.provider || "GitHub Actions").slice(0, 120),
         errorMessage: "",
         completedAt: FieldValue.serverTimestamp(),
         completedAtMs: Date.now(),
       });
+      await batch.commit();
       console.log(`✓ Completed approved action ${docSnap.id} (${lockedData.actionType})`);
       return;
     }
 
-    const question = String(lockedData.question || "").trim();
+    const question = String(lockedData.question || lockedData.prompt || "").trim();
     if (!question) throw new Error("השאלה ריקה.");
 
     const ctx = await gatherServerContext(String(lockedData.articleId || "").trim());
@@ -519,25 +566,65 @@ async function processSingleRequest(docSnap) {
     const { reply, provider } = await callAdminAiModel(systemPrompt, userPrompt);
     const suggestion = detectSuggestedAdminAction(question, String(lockedData.articleId || "").trim());
 
-    await docRef.update({
+    const answer = String(reply).slice(0, 12000);
+    const batch = db.batch();
+    batch.update(docRef, {
       status: "done",
-      answer: String(reply).slice(0, 12000),
+      answer,
+      response: answer,
       provider: String(provider).slice(0, 120),
       errorMessage: "",
       ...(suggestion.suggestedActionType ? suggestion : {}),
       completedAt: FieldValue.serverTimestamp(),
       completedAtMs: Date.now(),
     });
+    if (messageRef) {
+      const chatRef = messageRef.parent.parent;
+      const responseRef = messageRef.parent.doc(`${messageRef.id}_assistant`);
+      batch.update(messageRef, {
+        status: "done",
+        errorMessage: "",
+        updatedAt: FieldValue.serverTimestamp(),
+      });
+      batch.set(responseRef, {
+        role: "assistant",
+        content: answer,
+        status: "done",
+        errorMessage: "",
+        requestId: docSnap.id,
+        createdAt: FieldValue.serverTimestamp(),
+        updatedAt: FieldValue.serverTimestamp(),
+      });
+      if (chatRef) {
+        batch.update(chatRef, {
+          lastMessagePreview: answer.slice(0, 240),
+          updatedAt: FieldValue.serverTimestamp(),
+        });
+      }
+    }
+    await batch.commit();
     console.log(`✓ Answered admin AI question ${docSnap.id} via ${provider}`);
   } catch (err) {
     const safeErr = sanitizeErrorMessage(err);
-    await docRef.update({
+    const batch = db.batch();
+    batch.update(docRef, {
       status: "error",
       errorMessage: safeErr,
       completedAt: FieldValue.serverTimestamp(),
       completedAtMs: Date.now(),
-    }).catch(() => {});
-    console.warn(`⚠ Failed admin AI request ${docSnap.id}: ${safeErr}`);
+    });
+    if (messageRef) {
+      batch.update(messageRef, {
+        status: "error",
+        errorMessage: safeErr,
+        updatedAt: FieldValue.serverTimestamp(),
+      });
+    }
+    await batch.commit().catch((writeError) => {
+      console.error(`Failed to persist error status for ${docSnap.id}: ${sanitizeErrorMessage(writeError)}`);
+    });
+    const errorType = err instanceof Error ? err.name : "UnknownError";
+    console.warn(`⚠ Failed admin AI request ${docSnap.id} (${errorType}).`);
   }
 }
 
@@ -568,6 +655,7 @@ async function main() {
 }
 
 main().catch((err) => {
-  console.error("Admin AI processor fatal error:", sanitizeErrorMessage(err));
+  const errorType = err instanceof Error ? err.name : "UnknownError";
+  console.error(`Admin AI processor fatal error (${errorType}).`);
   process.exit(1);
 });

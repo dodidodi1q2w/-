@@ -83,7 +83,7 @@ fun FavoritesScreen(
                 LazyColumn(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .widthIn(max = 720.dp),
+                        .widthIn(max = 960.dp),
                     contentPadding = PaddingValues(horizontal = 20.dp, vertical = 22.dp),
                     verticalArrangement = Arrangement.spacedBy(18.dp),
                 ) {

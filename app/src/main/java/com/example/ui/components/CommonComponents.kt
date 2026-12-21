@@ -225,8 +225,8 @@ fun BreakingTickerStrip(
     val bannerBg = if (darkMode) Color(0xFF9F1D19) else Color(0xFFB3261E)
     val labelBg = if (darkMode) Color(0xFF6B100E) else Color(0xFF7F1611)
     val fg = Color.White
-    val badgeBg = Color(0xFFFFE082)
-    val badgeFg = Color(0xFF1A1614)
+    val badgeBg = Color.White
+    val badgeFg = Color(0xFF101114)
 
     if (headlines.isEmpty()) {
         Surface(
@@ -506,7 +506,7 @@ fun ArticleImage(
                 val request = remember(resolved.remoteUrl, context) {
                     ImageRequest.Builder(context)
                         .data(resolved.remoteUrl)
-                        .crossfade(false) // Zero crossfade ghosting during fast scrolling
+                        .crossfade(true)
                         .build()
                 }
                 AsyncImage(

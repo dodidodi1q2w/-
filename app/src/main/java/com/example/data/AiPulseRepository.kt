@@ -19,6 +19,7 @@ import com.google.firebase.firestore.snapshots
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
@@ -299,19 +300,27 @@ class AiPulseRepository(
             return@flow
         }
         val path = "adminAiRequests"
+        val collection = db.collection(path)
+        val byCurrentUid = collection.whereEqualTo("adminUid", uid).limit(30).snapshots()
+        val legacyByUid = collection.whereEqualTo("requestedBy", uid).limit(30).snapshots()
+        val legacyByEmail = collection.whereEqualTo("requestedBy", ADMIN_EMAIL).limit(30).snapshots()
         emitAll(
-            db.collection(path)
-                .whereEqualTo("adminUid", uid)
-                .limit(30)
-                .snapshots()
-                .map { snapshot ->
-                    snapshot.toObjects(
-                        AdminAiRequest::class.java,
-                        DocumentSnapshot.ServerTimestampBehavior.ESTIMATE,
-                    ).sortedByDescending { req ->
-                        req.createdAt?.toDate()?.time
-                            ?: req.completedAtMs.takeIf { it > 0L }
-                            ?: 0L
+            combine(byCurrentUid, legacyByUid, legacyByEmail) { current, oldUid, oldEmail ->
+                (current.documents + oldUid.documents + oldEmail.documents)
+                    .distinctBy { it.id }
+                    .mapNotNull { doc ->
+                        try {
+                            doc.toObject(
+                                AdminAiRequest::class.java,
+                                DocumentSnapshot.ServerTimestampBehavior.ESTIMATE,
+                            )?.copy(id = doc.id)
+                        } catch (e: Exception) {
+                            android.util.Log.w("AiPulseRepo", "Skipping malformed admin AI request ${doc.id}", e)
+                            null
+                        }
+                    }
+                    .sortedByDescending { req ->
+                        req.createdAt?.toDate()?.time ?: req.completedAtMs.takeIf { it > 0L } ?: 0L
                     }
                 }
                 .catch { error ->
@@ -321,10 +330,88 @@ class AiPulseRepository(
         )
     }
 
+    fun observeAdminAiChats(): Flow<List<AdminAiChat>> = flow {
+        val uid = requireAdminUidOrNull()
+        if (uid == null) {
+            emit(emptyList())
+            return@flow
+        }
+        emitAll(
+            db.collection("adminAiChats")
+                .whereEqualTo("adminUid", uid)
+                .limit(50)
+                .snapshots()
+                .map { snapshot ->
+                    snapshot.toObjects(
+                        AdminAiChat::class.java,
+                        DocumentSnapshot.ServerTimestampBehavior.ESTIMATE,
+                    ).sortedByDescending { it.updatedAt?.toDate()?.time ?: 0L }
+                }
+                .catch { error ->
+                    logFlowError(error, OperationType.LIST, "adminAiChats", "")
+                    throw error
+                }
+        )
+    }
+
+    fun observeAdminAiChatMessages(chatId: String): Flow<List<AdminAiChatMessage>> = flow {
+        val uid = requireAdminUidOrNull()
+        if (uid == null || !VALID_DOC_ID_REGEX.matches(chatId)) {
+            emit(emptyList())
+            return@flow
+        }
+        emitAll(
+            db.collection("adminAiChats").document(chatId).collection("messages")
+                .orderBy("createdAt", Query.Direction.ASCENDING)
+                .limit(200)
+                .snapshots()
+                .map { snapshot ->
+                    snapshot.toObjects(
+                        AdminAiChatMessage::class.java,
+                        DocumentSnapshot.ServerTimestampBehavior.ESTIMATE,
+                    )
+                }
+                .catch { error ->
+                    logFlowError(error, OperationType.LIST, "adminAiChats/$chatId/messages", "")
+                    throw error
+                }
+        )
+    }
+
+    suspend fun deleteAdminAiChat(chatId: String): Result<Unit> {
+        val path = "adminAiChats/$chatId"
+        return try {
+            val uid = requireAdminUidOrNull()
+                ?: return Result.failure(SecurityException("מחיקת שיחות מותרת למנהל בלבד."))
+            require(VALID_DOC_ID_REGEX.matches(chatId)) { "מזהה השיחה אינו תקין." }
+            val chatRef = db.collection("adminAiChats").document(chatId)
+            val chat = chatRef.get().await()
+            check(chat.exists() && chat.getString("adminUid") == uid) {
+                "השיחה אינה קיימת או שאינה שייכת למנהל."
+            }
+            while (true) {
+                val messages = chatRef.collection("messages").limit(400).get().await()
+                if (messages.isEmpty) break
+                val batch = db.batch()
+                messages.documents.forEach { batch.delete(it.reference) }
+                batch.commit().await()
+                if (messages.size() < 400) break
+            }
+            chatRef.delete().await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.DELETE, path)
+            Result.failure(e)
+        }
+    }
+
     suspend fun submitAdminAiQuestion(
         question: String,
+        chatId: String? = null,
         article: NewsArticle? = null,
-    ): Result<String> {
+    ): Result<AdminAiSubmission> {
         var docPath = "adminAiRequests"
         return try {
             val currentUser = auth.currentUser
@@ -336,15 +423,24 @@ class AiPulseRepository(
             val cleanQuestion = question.trim().take(2000)
             require(cleanQuestion.isNotEmpty()) { "השאלה ריקה." }
 
-            val docRef = db.collection("adminAiRequests").document()
-            docPath = docRef.path
+            val chats = db.collection("adminAiChats")
+            val chatRef = chatId?.takeIf { it.isNotBlank() }?.let {
+                require(VALID_DOC_ID_REGEX.matches(it)) { "מזהה השיחה אינו תקין." }
+                chats.document(it)
+            } ?: chats.document()
+            val messageRef = chatRef.collection("messages").document()
+            val requestRef = db.collection("adminAiRequests").document()
+            docPath = requestRef.path
+            val now = FieldValue.serverTimestamp()
             val payload = mutableMapOf<String, Any>(
                 "type" to "question",
                 "question" to cleanQuestion,
                 "adminEmail" to ADMIN_EMAIL,
                 "adminUid" to currentUser.uid,
                 "status" to "pending",
-                "createdAt" to FieldValue.serverTimestamp(),
+                "chatId" to chatRef.id,
+                "messageId" to messageRef.id,
+                "createdAt" to now,
             )
             if (article != null) {
                 val cleanArticleId = article.id.trim()
@@ -362,13 +458,55 @@ class AiPulseRepository(
                 }
             }
 
-            docRef.set(payload).await()
-            Result.success(docRef.id)
+            val batch = db.batch()
+            if (chatId.isNullOrBlank()) {
+                batch.set(
+                    chatRef,
+                    mapOf(
+                        "adminUid" to currentUser.uid,
+                        "title" to cleanQuestion.take(120),
+                        "lastMessagePreview" to cleanQuestion.take(240),
+                        "createdAt" to now,
+                        "updatedAt" to now,
+                    ),
+                )
+            } else {
+                batch.update(
+                    chatRef,
+                    mapOf(
+                        "lastMessagePreview" to cleanQuestion.take(240),
+                        "updatedAt" to now,
+                    ),
+                )
+            }
+            batch.set(
+                messageRef,
+                mapOf(
+                    "role" to "user",
+                    "content" to cleanQuestion,
+                    "status" to "pending",
+                    "errorMessage" to "",
+                    "requestId" to requestRef.id,
+                    "createdAt" to now,
+                    "updatedAt" to now,
+                ),
+            )
+            batch.set(requestRef, payload)
+            batch.commit().await()
+            Result.success(AdminAiSubmission(chatRef.id, messageRef.id))
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             handleFirestoreError(e, OperationType.CREATE, docPath)
             Result.failure(e)
+        }
+    }
+
+    private fun requireAdminUidOrNull(): String? {
+        val currentUser = auth.currentUser ?: return null
+        return currentUser.uid.takeIf {
+            currentUser.email.equals(ADMIN_EMAIL, ignoreCase = true) &&
+                VALID_DOC_ID_REGEX.matches(it)
         }
     }
 

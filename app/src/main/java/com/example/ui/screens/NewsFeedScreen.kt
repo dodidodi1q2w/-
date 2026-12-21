@@ -539,20 +539,21 @@ fun NewsFeedScreen(
                         contentAlignment = Alignment.Center,
                     ) {
                         Column(
-                            modifier = Modifier.padding(horizontal = 32.dp, vertical = 24.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .widthIn(max = 1120.dp)
+                                .padding(horizontal = 16.dp, vertical = 18.dp),
                             verticalArrangement = Arrangement.spacedBy(12.dp),
                         ) {
-                            CircularProgressIndicator(
-                                color = MaterialTheme.colorScheme.primary,
-                                strokeWidth = 2.5.dp,
-                                modifier = Modifier.size(30.dp),
-                            )
-                            Text(
-                                text = "טוען את הגיליון",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
+                            repeat(3) { index ->
+                                Surface(
+                                    color = MaterialTheme.colorScheme.surfaceVariant,
+                                    shape = EditorialPanelCorner,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(if (index == 0) 220.dp else 92.dp),
+                                ) {}
+                            }
                         }
                     }
                 }
@@ -702,6 +703,21 @@ fun NewsFeedScreen(
                                     )
                                 }
 
+                                // Keep the compact daily briefing directly below the lead and its side headlines.
+                                if (dailyBriefingArticles.isNotEmpty() &&
+                                    selectedCategory == NewsCategory.ALL &&
+                                    !hasActiveSearch
+                                ) {
+                                    item(key = "daily_briefing") {
+                                        DailyBriefingCard(
+                                            articles = dailyBriefingArticles.take(3),
+                                            readIds = readIds,
+                                            darkMode = darkMode,
+                                            onArticleClick = onArticleClick,
+                                        )
+                                    }
+                                }
+
                                 // Asymmetric grid of distinct opaque cards
                                 if (asymmetricTrio.isNotEmpty()) {
                                     item(key = "asymmetric_trio") {
@@ -715,20 +731,6 @@ fun NewsFeedScreen(
                                             isArticleSaved = isArticleSaved,
                                             onSaveClick = onSaveClick,
                                             onLongPress = { pendingHideArticle = it },
-                                        )
-                                    }
-                                }
-
-                                if (dailyBriefingArticles.isNotEmpty() &&
-                                    selectedCategory == NewsCategory.ALL &&
-                                    !hasActiveSearch
-                                ) {
-                                    item(key = "daily_briefing") {
-                                        DailyBriefingCard(
-                                            articles = dailyBriefingArticles,
-                                            readIds = readIds,
-                                            darkMode = darkMode,
-                                            onArticleClick = onArticleClick,
                                         )
                                     }
                                 }
@@ -2095,14 +2097,14 @@ private fun DailyBriefingCard(
             .fillMaxWidth()
             .clip(EditorialPanelCorner)
             .background(bg)
-            .padding(horizontal = 16.dp, vertical = 14.dp)
+            .padding(horizontal = 14.dp, vertical = 10.dp)
             .testTag("daily_briefing_card"),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         HorizontalDivider(thickness = 2.dp, color = accent)
         SectionHeading(
             title = "חידושי היום ותקציר המהדורה",
-            subtitle = "המודלים, הכלים והמחקרים הבולטים",
+            subtitle = "הכותרות והמחקרים הבולטים",
             accentColor = accent,
         )
         articles.forEachIndexed { idx, article ->
@@ -2117,14 +2119,14 @@ private fun DailyBriefingCard(
                         stateDescription = if (isRead) "כתבה שנקראה" else "כתבה שלא נקראה"
                     }
                     .clickable { onArticleClick(article) }
-                    .padding(vertical = 4.dp)
+                    .padding(vertical = 2.dp)
                     .testTag("daily_briefing_item_$idx"),
                 verticalAlignment = Alignment.Top,
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 Text(
                     text = "${idx + 1}",
-                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Black),
+                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Black),
                     color = itemAccent,
                     modifier = Modifier.width(20.dp),
                 )
@@ -2138,7 +2140,7 @@ private fun DailyBriefingCard(
                             fontWeight = if (isRead) FontWeight.Normal else FontWeight.Bold,
                         ),
                         color = if (isRead) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onBackground,
-                        maxLines = 2,
+                        maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
                     Text(

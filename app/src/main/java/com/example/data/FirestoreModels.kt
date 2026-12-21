@@ -115,16 +115,21 @@ data class AdminAiRequest(
     @DocumentId val id: String = "",
     val type: String = "question",
     val question: String = "",
+    val prompt: String = "",
     val articleId: String = "",
     val articleContext: String = "",
+    val chatId: String = "",
+    val messageId: String = "",
     val adminEmail: String = "",
     val adminUid: String = "",
+    val requestedBy: String = "",
     val status: String = "pending",
     val approved: Boolean = false,
     val actionType: String = "",
     val actionLabel: String = "",
     val commentId: String = "",
     val answer: String = "",
+    val response: String = "",
     val provider: String = "",
     val errorMessage: String = "",
     val suggestedActionType: String = "",
@@ -147,5 +152,33 @@ data class AdminAiRequest(
         } else {
             null
         }
+
+        @Keep
+        @IgnoreExtraProperties
+        data class AdminAiChat(
+            @DocumentId val id: String = "",
+            val adminUid: String = "",
+            val title: String = "",
+            val lastMessagePreview: String = "",
+            val createdAt: Timestamp? = null,
+            val updatedAt: Timestamp? = null,
+        )
+
+        @Keep
+        @IgnoreExtraProperties
+        data class AdminAiChatMessage(
+            @DocumentId val id: String = "",
+            val role: String = "user",
+            val content: String = "",
+            val status: String = "done",
+            val errorMessage: String = "",
+            val requestId: String = "",
+            val createdAt: Timestamp? = null,
+        )
+
+        data class AdminAiSubmission(
+            val chatId: String,
+            val messageId: String,
+        )
 }
 
