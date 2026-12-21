@@ -1,0 +1,573 @@
+import crypto from "node:crypto";
+import { initializeApp, cert } from "firebase-admin/app";
+import { getFirestore, FieldValue } from "firebase-admin/firestore";
+
+const ADMIN_EMAIL = "d0527102665@gmail.com";
+const DATABASE_ID =
+  process.env.FIREBASE_DATABASE_ID ||
+  "ai-studio-android-aipulse-270afc62-1d29-4fbc-8d37-08b336efbfcc";
+const FIREBASE_SERVICE_ACCOUNT = process.env.FIREBASE_SERVICE_ACCOUNT || "";
+const GEMINI_API_KEY = (process.env.GEMINI_API_KEY || "").trim();
+const GROQ_API_KEY = (process.env.GROQ_API_KEY || "").trim();
+const GROQ_MODEL = (process.env.GROQ_MODEL || "llama-3.3-70b-versatile").trim();
+const GEMINI_MODELS = [
+  process.env.GEMINI_MODEL || "gemini-3.5-flash-lite",
+  "gemini-3.8-flash",
+  "gemini-2.5-flash",
+];
+const MAX_REQUESTS_PER_RUN = 5;
+const REQUEST_TIMEOUT_MS = Number(process.env.ADMIN_AI_TIMEOUT_MS || "45000");
+const STALE_PROCESSING_MS = 10 * 60 * 1000;
+const VALID_ID_RE = /^[a-zA-Z0-9_-]{1,128}$/;
+const RUN_ID = process.env.GITHUB_RUN_ID || crypto.randomBytes(6).toString("hex");
+
+function sanitizeErrorMessage(err) {
+  let msg = err instanceof Error ? err.message : String(err || "Unknown error");
+  if (GEMINI_API_KEY) msg = msg.replaceAll(GEMINI_API_KEY, "[REDACTED]");
+  if (GROQ_API_KEY) msg = msg.replaceAll(GROQ_API_KEY, "[REDACTED]");
+  const ghTok = (process.env.GH_TOKEN || process.env.GITHUB_TOKEN || "").trim();
+  if (ghTok) msg = msg.replaceAll(ghTok, "[REDACTED]");
+  return msg.replace(/key=[^&\s]+/gi, "key=[REDACTED]").slice(0, 400);
+}
+
+function getIsraelDateParts(date = new Date()) {
+  const formatter = new Intl.DateTimeFormat("en-GB", {
+    timeZone: "Asia/Jerusalem",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+  });
+  const parts = Object.fromEntries(
+    formatter.formatToParts(date).map((p) => [p.type, p.value])
+  );
+  const hh = String(Number(parts.hour) % 24).padStart(2, "0");
+  return {
+    dateKey: `${parts.year}-${parts.month}-${parts.day}`,
+    dateLabel: `${parts.day}/${parts.month}/${parts.year}`,
+    timeLabel: `${hh}:${parts.minute}`,
+  };
+}
+
+function timestampToMs(val) {
+  if (!val) return 0;
+  if (typeof val.toMillis === "function") return val.toMillis();
+  if (typeof val._seconds === "number") return val._seconds * 1000;
+  if (typeof val.seconds === "number") return val.seconds * 1000;
+  const n = Number(val);
+  return Number.isFinite(n) ? n : 0;
+}
+
+let app;
+if (FIREBASE_SERVICE_ACCOUNT) {
+  app = initializeApp({ credential: cert(JSON.parse(FIREBASE_SERVICE_ACCOUNT)) });
+} else {
+  app = initializeApp({ projectId: "gen-lang-client-0655823956" });
+}
+const db = getFirestore(app, DATABASE_ID);
+
+async function gatherServerContext(articleId) {
+  const [healthSnap, recentArticlesSnap, usersSnap, reportsSnap, pushControlSnap] = await Promise.all([
+    db.collection("meta").doc("health").get().catch(() => null),
+    db.collection("articles").orderBy("publishedAtMs", "desc").limit(12).get().catch(() => null),
+    db.collection("users").limit(500).get().catch(() => null),
+    db.collection("article_reports").limit(30).get().catch(() => null),
+    db.collection("meta").doc("pushControl").get().catch(() => null),
+  ]);
+
+  let targetArticle = null;
+  if (articleId && VALID_ID_RE.test(articleId)) {
+    const aSnap = await db.collection("articles").doc(articleId).get().catch(() => null);
+    if (aSnap?.exists) {
+      const a = aSnap.data() || {};
+      targetArticle = {
+        id: aSnap.id,
+        title: String(a.title || ""),
+        sourceName: String(a.sourceName || ""),
+        sourceUrl: String(a.sourceUrl || ""),
+        category: String(a.category || ""),
+        importance: Number(a.importance || 5),
+        publishedDateLabel: String(a.publishedDateLabel || ""),
+        publishedTimeLabel: String(a.publishedTimeLabel || ""),
+        summary: String(a.summary || ""),
+        bodySnippet: String(a.bodyMarkdown || "").slice(0, 1500),
+        opinionSummary: String(a.opinionSummary || ""),
+      };
+    }
+  }
+
+  const recentArticles = (recentArticlesSnap?.docs || []).map((d) => {
+    const a = d.data() || {};
+    return {
+      id: d.id,
+      title: String(a.title || ""),
+      sourceName: String(a.sourceName || ""),
+      category: String(a.category || ""),
+      importance: Number(a.importance || 5),
+      isNewModel: Boolean(a.isNewModel),
+      isNewTool: Boolean(a.isNewTool),
+      publishedLabel: `${a.publishedDateLabel || ""} ${a.publishedTimeLabel || ""}`.trim(),
+    };
+  });
+
+  const health = healthSnap?.exists ? healthSnap.data() : null;
+  const pushControl = pushControlSnap?.exists ? pushControlSnap.data() : null;
+
+  // Aggregated users summary ONLY — never leak personal emails or names into LLM prompts
+  const nowIsrael = getIsraelDateParts(new Date()).dateKey;
+  const userDocs = usersSnap?.docs || [];
+  let activeToday = 0;
+  let active7d = 0;
+  const appVersions = new Map();
+  const sevenDaysAgoMs = Date.now() - 7 * 24 * 60 * 60 * 1000;
+  for (const uDoc of userDocs) {
+    const u = uDoc.data() || {};
+    const lastSeenMs = timestampToMs(u.lastSeen);
+    if (lastSeenMs > 0) {
+      if (getIsraelDateParts(new Date(lastSeenMs)).dateKey === nowIsrael) activeToday++;
+      if (lastSeenMs >= sevenDaysAgoMs) active7d++;
+    }
+    const ver = String(u.appVersion || "").trim();
+    if (ver) appVersions.set(ver, (appVersions.get(ver) || 0) + 1);
+  }
+
+  const openReports = (reportsSnap?.docs || [])
+    .map((d) => d.data() || {})
+    .filter((r) => r.status !== "resolved")
+    .slice(0, 6)
+    .map((r) => `${r.reason || "other"}: ${String(r.articleTitle || "").slice(0, 90)}`);
+
+  return {
+    targetArticle,
+    recentArticles,
+    health,
+    pushControl,
+    usersSummary: {
+      totalUsers: userDocs.length,
+      activeToday,
+      active7d,
+      versions: [...appVersions.entries()].map(([v, count]) => `${v}: ${count}`).slice(0, 5),
+    },
+    openReportsCount: openReports.length,
+    openReportSamples: openReports,
+  };
+}
+
+function formatContextForPrompt(reqData, ctx) {
+  const parts = [];
+  if (ctx.targetArticle) {
+    const a = ctx.targetArticle;
+    parts.push(
+      `כתבה ממוקדת (articleId=${a.id}):\n` +
+        `כותרת: ${a.title}\nמקור: ${a.sourceName} | קטגוריה: ${a.category} | חשיבות: ${a.importance}/10\n` +
+        `זמן: ${a.publishedDateLabel} ${a.publishedTimeLabel}\nקישור: ${a.sourceUrl}\n` +
+        `תקציר: ${a.summary}\nגוף הכתבה:\n${a.bodySnippet}` +
+        (a.opinionSummary ? `\nתגובת קהילה: ${a.opinionSummary}` : "")
+    );
+  } else if (reqData.articleContext) {
+    parts.push(`הקשר כתבה מהאפליקציה:\n${String(reqData.articleContext).slice(0, 1500)}`);
+  }
+
+  if (ctx.health) {
+    const h = ctx.health;
+    parts.push(
+      `מצב שרת (meta/health):\n` +
+        `סטטוס=${h.status || "ok"}, עדכון אחרון=${h.lastRunDateLabel || ""} ${h.lastRunTimeLabel || ""}, ` +
+        `מקורות תקינים=${h.healthyFeeds || 0}/${h.totalFeeds || 0}, כתבות שנשמרו בריצה=${h.articlesSaved || 0}, ` +
+        `כפילויות שנמנעו/נמחקו=${h.duplicatesPrevented || 0}/${h.duplicatesDeleted || 0}, ` +
+        `התראות היום=${h.sentToday || 0}/${h.dailyPushLimit || 300}, ספק AI=${h.aiProviderUsed || "gemini"} (${h.geminiModelUsed || ""})` +
+        (Array.isArray(h.failedFeedNames) && h.failedFeedNames.length
+          ? `, מקורות שנכשלו=[${h.failedFeedNames.join(", ")}]`
+          : "") +
+        (Array.isArray(h.recentErrors) && h.recentErrors.length
+          ? `\nשגיאות אחרונות: ${h.recentErrors.slice(0, 4).join(" | ")}`
+          : "")
+    );
+  }
+
+  const pushPausedUntil = Number(ctx.pushControl?.pausedUntilMs || 0);
+  if (pushPausedUntil > Date.now()) {
+    const until = getIsraelDateParts(new Date(pushPausedUntil));
+    parts.push(`השהיית התראות שרת פעילה עד ${until.dateLabel} ${until.timeLabel}`);
+  }
+
+  parts.push(
+    `סיכום משתמשים (סטטיסטי בלבד): סך משתמשים=${ctx.usersSummary.totalUsers}, ` +
+      `פעילים היום=${ctx.usersSummary.activeToday}, פעילים ב-7 ימים=${ctx.usersSummary.active7d}` +
+      (ctx.usersSummary.versions.length ? `, גרסאות=[${ctx.usersSummary.versions.join(", ")}]` : "")
+  );
+
+  if (ctx.openReportsCount > 0) {
+    parts.push(`דיווחי טעויות פתוחים (${ctx.openReportsCount}): ${ctx.openReportSamples.join(" ; ")}`);
+  }
+
+  if (ctx.recentArticles.length > 0) {
+    const lines = ctx.recentArticles
+      .slice(0, 10)
+      .map(
+        (a, idx) =>
+          `${idx + 1}. [${a.importance}/10${a.isNewModel ? " · מודל חדש" : ""}${a.isNewTool ? " · כלי חדש" : ""}] ` +
+          `${a.title} (${a.sourceName}, ${a.publishedLabel})`
+      );
+    parts.push(`כתבות אחרונות במערכת:\n${lines.join("\n")}`);
+  }
+
+  return parts.join("\n\n");
+}
+
+function detectSuggestedAdminAction(question, articleId) {
+  const q = String(question || "").toLowerCase();
+  if ((q.includes("מחק") || q.includes("תמחק") || q.includes("להסיר") || q.includes("delete")) && articleId) {
+    return {
+      suggestedActionType: "delete_article",
+      suggestedActionLabel: "מחק כתבה זו מהמאגר",
+      suggestedArticleId: articleId,
+    };
+  }
+  if (q.includes("סריקה") || q.includes("סרוק") || q.includes("תביא חדשות") || q.includes("רענן שרת")) {
+    return {
+      suggestedActionType: "trigger_scan",
+      suggestedActionLabel: "הפעל סריקת כתבות עכשיו",
+    };
+  }
+  if (q.includes("בדוק שרת") || q.includes("מצב שרת") || q.includes("בריאות") || q.includes("תקלה")) {
+    return {
+      suggestedActionType: "check_server",
+      suggestedActionLabel: "בדוק מצב שרת",
+    };
+  }
+  if (q.includes("עצור התראות") || q.includes("השהה התראות")) {
+    return {
+      suggestedActionType: "pause_notifications",
+      suggestedActionLabel: "השהה התראות שרת לשעה",
+    };
+  }
+  return {};
+}
+
+async function callAdminAiModel(systemPrompt, userPrompt) {
+  if (GEMINI_API_KEY) {
+    for (const model of GEMINI_MODELS) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+      try {
+        const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(GEMINI_API_KEY)}`;
+        const res = await fetch(endpoint, {
+          method: "POST",
+          signal: controller.signal,
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            systemInstruction: { parts: [{ text: systemPrompt }] },
+            contents: [{ role: "user", parts: [{ text: userPrompt }] }],
+            generationConfig: { temperature: 0.3 },
+          }),
+        });
+        if (!res.ok) {
+          console.warn(`Gemini ${model} HTTP ${res.status}`);
+          continue;
+        }
+        const data = await res.json();
+        const text = data?.candidates?.[0]?.content?.parts?.map((p) => p.text || "").join("").trim();
+        if (text) return { reply: text, provider: `Gemini (${model})` };
+      } catch (err) {
+        console.warn(`Gemini ${model} failed: ${sanitizeErrorMessage(err)}`);
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+  }
+
+  if (GROQ_API_KEY) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+    try {
+      const res = await fetch("https://api.groq.com/openai/v1/chat/completions", {
+        method: "POST",
+        signal: controller.signal,
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${GROQ_API_KEY}`,
+        },
+        body: JSON.stringify({
+          model: GROQ_MODEL,
+          temperature: 0.3,
+          messages: [
+            { role: "system", content: systemPrompt },
+            { role: "user", content: userPrompt },
+          ],
+        }),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        const text = data?.choices?.[0]?.message?.content?.trim();
+        if (text) return { reply: text, provider: `Groq (${GROQ_MODEL})` };
+      } else {
+        console.warn(`Groq HTTP ${res.status}`);
+      }
+    } catch (err) {
+      console.warn(`Groq failed: ${sanitizeErrorMessage(err)}`);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  throw new Error("לא הצלחנו לקבל תשובה מספקי ה-AI (בדוק GEMINI_API_KEY או GROQ_API_KEY בסודות GitHub).");
+}
+
+async function executeConfirmedAction(reqData) {
+  if (reqData.approved !== true) {
+    throw new Error("הפעולה חסומה: חסר אישור מפורש מהמנהל (approved=true).");
+  }
+
+  const actionType = String(reqData.actionType || "").trim();
+  if (actionType === "delete_article") {
+    const articleId = String(reqData.articleId || "").trim();
+    if (!VALID_ID_RE.test(articleId)) throw new Error("מזהה כתבה למחיקה אינו תקין.");
+    const ref = db.collection("articles").doc(articleId);
+    const snap = await ref.get();
+    if (!snap.exists) {
+      return {
+        answer: `הכתבה (${articleId}) כבר אינה קיימת במאגר Firestore.`,
+        provider: "GitHub Actions Server",
+      };
+    }
+    const title = String(snap.data()?.title || articleId);
+    await ref.delete();
+    return {
+      answer: `הכתבה "${title}" נמחקה לצמיתות ממאגר Firestore לכל המשתמשים.`,
+      provider: "GitHub Actions Server",
+    };
+  }
+
+  if (actionType === "delete_comment") {
+    const articleId = String(reqData.articleId || "").trim();
+    const commentId = String(reqData.commentId || "").trim();
+    if (!VALID_ID_RE.test(articleId) || !VALID_ID_RE.test(commentId)) {
+      throw new Error("מזהה כתבה או תגובה אינו תקין.");
+    }
+    const ref = db.collection("articles").doc(articleId).collection("comments").doc(commentId);
+    await ref.delete();
+    return {
+      answer: `התגובה (${commentId}) נמחקה לצמיתות מתוך הכתבה ${articleId}.`,
+      provider: "GitHub Actions Server",
+    };
+  }
+
+  if (actionType === "pause_notifications") {
+    const pausedUntilMs = Date.now() + 60 * 60 * 1000;
+    const { dateLabel, timeLabel } = getIsraelDateParts(new Date(pausedUntilMs));
+    await db.collection("meta").doc("pushControl").set(
+      {
+        pausedUntilMs,
+        updatedAtMs: Date.now(),
+        updatedBy: ADMIN_EMAIL,
+      },
+      { merge: true }
+    );
+    return {
+      answer: `שליחת התראות Push מהשרת הושהתה לשעה הקרובה (עד ${dateLabel} בשעה ${timeLabel}). הכתבות ימשיכו להישמר כרגיל באפליקציה.`,
+      provider: "GitHub Actions Server",
+    };
+  }
+
+  if (actionType === "check_server") {
+    const ctx = await gatherServerContext("");
+    const h = ctx.health || {};
+    const statusText =
+      h.status === "ok" ? "תקין" : h.status === "degraded" ? "חלקי" : h.status || "לא ידוע";
+    const errText =
+      Array.isArray(h.recentErrors) && h.recentErrors.length > 0
+        ? `\nשגיאות אחרונות: ${h.recentErrors.slice(0, 3).join(" | ")}`
+        : "\nאין שגיאות רשומות בריצה האחרונה.";
+    return {
+      answer:
+        `בדיקת שרת הושלמה:\n` +
+        `• סטטוס: ${statusText} (עודכן ${h.lastRunDateLabel || ""} ${h.lastRunTimeLabel || ""})\n` +
+        `• מקורות תקינים: ${h.healthyFeeds || 0}/${h.totalFeeds || 0}\n` +
+        `• כתבות שנשמרו בריצה אחרונה: ${h.articlesSaved || 0}\n` +
+        `• כפילויות שנמנעו / הוסרו: ${h.duplicatesPrevented || 0} / ${h.duplicatesDeleted || 0}\n` +
+        `• התראות היום: ${h.sentToday || 0}/${h.dailyPushLimit || 300}\n` +
+        `• משתמשים רשומים: ${ctx.usersSummary.totalUsers} (פעילים היום: ${ctx.usersSummary.activeToday})\n` +
+        `• דיווחי טעויות פתוחים: ${ctx.openReportsCount}` +
+        errText,
+      provider: "GitHub Actions Server",
+    };
+  }
+
+  if (actionType === "trigger_scan") {
+    const ghToken = (process.env.GH_TOKEN || process.env.GITHUB_TOKEN || "").trim();
+    const ghRepo = (process.env.GITHUB_REPOSITORY || "").trim();
+    const ghRef = (process.env.GITHUB_REF_NAME || "main").trim();
+    if (ghToken && ghRepo) {
+      try {
+        const dispatchUrl = `https://api.github.com/repos/${ghRepo}/actions/workflows/news.yml/dispatches`;
+        const res = await fetch(dispatchUrl, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${ghToken}`,
+            Accept: "application/vnd.github+json",
+            "User-Agent": "AI-Pulse-Admin-AI/1.0",
+            "Content-Type": "application/json",
+            "X-GitHub-Api-Version": "2022-11-28",
+          },
+          body: JSON.stringify({ ref: ghRef }),
+        });
+        if (res.ok || res.status === 204) {
+          return {
+            answer: "סריקת החדשות (news.yml) הופעלה ידנית כעת ב-GitHub Actions ותעדכן את הכתבות תוך כדקה.",
+            provider: "GitHub Actions Dispatch",
+          };
+        }
+        console.warn(`workflow_dispatch returned HTTP ${res.status}`);
+      } catch (err) {
+        console.warn(`workflow_dispatch failed: ${sanitizeErrorMessage(err)}`);
+      }
+    }
+    return {
+      answer:
+        "לא ניתן להפעיל workflow_dispatch מיידי עם ההרשאות הנוכחיות, ולכן הבקשה סומנה — סריקת החדשות האוטומטית תופעל ממילא בריצה המתוזמנת הבאה (רצה כל 5 דקות).",
+      provider: "GitHub Actions Schedule",
+    };
+  }
+
+  throw new Error(`סוג פעולה אינו מוכר: ${actionType}`);
+}
+
+async function recoverStuckProcessingDocs() {
+  const procSnap = await db
+    .collection("adminAiRequests")
+    .where("status", "==", "processing")
+    .limit(10)
+    .get()
+    .catch(() => null);
+  if (!procSnap || procSnap.empty) return;
+
+  const cutoffMs = Date.now() - STALE_PROCESSING_MS;
+  for (const doc of procSnap.docs) {
+    const d = doc.data() || {};
+    const startedMs = Number(d.processingStartedAtMs || 0) || timestampToMs(d.processingStartedAt);
+    if (startedMs > 0 && startedMs < cutoffMs) {
+      await doc.ref.update({
+        status: "error",
+        errorMessage: "זמן העיבוד פג לפני השלמת התשובה. ניתן לשלוח שוב.",
+        completedAt: FieldValue.serverTimestamp(),
+        completedAtMs: Date.now(),
+      }).catch(() => {});
+    }
+  }
+}
+
+async function processSingleRequest(docSnap) {
+  const docRef = docSnap.ref;
+  const lockedData = await db.runTransaction(async (tx) => {
+    const fresh = await tx.get(docRef);
+    if (!fresh.exists) return null;
+    const data = fresh.data() || {};
+    if (data.status !== "pending") return null;
+    tx.update(docRef, {
+      status: "processing",
+      processingStartedAt: FieldValue.serverTimestamp(),
+      processingStartedAtMs: Date.now(),
+      processingByRunId: RUN_ID,
+    });
+    return data;
+  });
+
+  if (!lockedData) {
+    console.log(`↷ Skipped ${docSnap.id} (already claimed by another runner).`);
+    return;
+  }
+
+  try {
+    const reqEmail = String(lockedData.adminEmail || "").toLowerCase().trim();
+    if (reqEmail !== ADMIN_EMAIL) {
+      throw new Error("בקשה נדחתה: כתובת המייל אינה מורשית לניהול.");
+    }
+
+    const reqType = String(lockedData.type || "question").trim();
+    if (reqType === "action") {
+      const result = await executeConfirmedAction(lockedData);
+      await docRef.update({
+        status: "done",
+        answer: String(result.answer || "").slice(0, 12000),
+        provider: String(result.provider || "GitHub Actions").slice(0, 120),
+        errorMessage: "",
+        completedAt: FieldValue.serverTimestamp(),
+        completedAtMs: Date.now(),
+      });
+      console.log(`✓ Completed approved action ${docSnap.id} (${lockedData.actionType})`);
+      return;
+    }
+
+    const question = String(lockedData.question || "").trim();
+    if (!question) throw new Error("השאלה ריקה.");
+
+    const ctx = await gatherServerContext(String(lockedData.articleId || "").trim());
+    const contextText = formatContextForPrompt(lockedData, ctx);
+
+    const systemPrompt = `אתה עוזר הניהול הפרטי של דודי (מנהל האפליקציה AI Pulse).
+ענה תמיד בעברית ברורה, עניינית ומדויקת.
+התבסס על הנתונים מהשרת, מהכתבות ומ-meta/health שסופקו להלן. אל תמציא נתונים שאינם בהקשר.
+לעולם אל תבצע או תטען שביצעת פעולות מחיקה או שינוי בעצמך — אם נדרשת פעולה (כגון מחיקת כתבה או עצירת התראות), ציין שהמנהל יכול לאשר אותה מפורשות בכפתור האישור באפליקציה.`;
+
+    const userPrompt = contextText
+      ? `נתוני מערכת עדכניים מ-Firestore:\n${contextText}\n\nשאלת המנהל: ${question}`
+      : `שאלת המנהל: ${question}`;
+
+    const { reply, provider } = await callAdminAiModel(systemPrompt, userPrompt);
+    const suggestion = detectSuggestedAdminAction(question, String(lockedData.articleId || "").trim());
+
+    await docRef.update({
+      status: "done",
+      answer: String(reply).slice(0, 12000),
+      provider: String(provider).slice(0, 120),
+      errorMessage: "",
+      ...(suggestion.suggestedActionType ? suggestion : {}),
+      completedAt: FieldValue.serverTimestamp(),
+      completedAtMs: Date.now(),
+    });
+    console.log(`✓ Answered admin AI question ${docSnap.id} via ${provider}`);
+  } catch (err) {
+    const safeErr = sanitizeErrorMessage(err);
+    await docRef.update({
+      status: "error",
+      errorMessage: safeErr,
+      completedAt: FieldValue.serverTimestamp(),
+      completedAtMs: Date.now(),
+    }).catch(() => {});
+    console.warn(`⚠ Failed admin AI request ${docSnap.id}: ${safeErr}`);
+  }
+}
+
+async function main() {
+  await recoverStuckProcessingDocs();
+
+  // Single-field equality query without orderBy requires zero composite index in Firestore
+  const pendingSnap = await db
+    .collection("adminAiRequests")
+    .where("status", "==", "pending")
+    .limit(20)
+    .get();
+
+  if (pendingSnap.empty) {
+    console.log("No pending admin AI requests. Exiting cleanly.");
+    return;
+  }
+
+  const orderedDocs = [...pendingSnap.docs]
+    .sort((a, b) => timestampToMs(a.data()?.createdAt) - timestampToMs(b.data()?.createdAt))
+    .slice(0, MAX_REQUESTS_PER_RUN);
+
+  console.log(`Found ${pendingSnap.size} pending adminAiRequests; processing ${orderedDocs.length}...`);
+  for (const docSnap of orderedDocs) {
+    await processSingleRequest(docSnap);
+  }
+  console.log("Admin AI queue processing complete.");
+}
+
+main().catch((err) => {
+  console.error("Admin AI processor fatal error:", sanitizeErrorMessage(err));
+  process.exit(1);
+});

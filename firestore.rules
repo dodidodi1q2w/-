@@ -188,6 +188,87 @@ service cloud.firestore {
       allow delete: if isAdmin() && isValidId(reportId);
     }
 
+    function isValidAdminAiRequestCreate(data) {
+      return data.keys().hasAll(['type', 'question', 'adminEmail', 'adminUid', 'status', 'createdAt']) &&
+             data.keys().hasOnly([
+               'type', 'question', 'articleId', 'articleContext',
+               'adminEmail', 'adminUid', 'status',
+               'approved', 'actionType', 'actionLabel', 'commentId', 'createdAt'
+             ]) &&
+             data.adminEmail is string &&
+             data.adminEmail == 'd0527102665@gmail.com' &&
+             data.adminUid is string &&
+             data.adminUid == request.auth.uid &&
+             isValidId(data.adminUid) &&
+             data.status == 'pending' &&
+             isValidTimestamp(data.createdAt) &&
+             data.type is string &&
+             data.type in ['question', 'action'] &&
+             data.question is string &&
+             data.question.size() <= 2000 &&
+             (data.type != 'question' || data.question.size() >= 1) &&
+             (!('articleId' in data) || isValidId(data.articleId)) &&
+             (!('articleContext' in data) || (data.articleContext is string && data.articleContext.size() <= 2000)) &&
+             (!('commentId' in data) || isValidId(data.commentId)) &&
+             (!('actionLabel' in data) || (data.actionLabel is string && data.actionLabel.size() <= 160)) &&
+             (!('approved' in data) || data.approved is bool) &&
+             (!('actionType' in data) || (data.actionType is string && data.actionType in ['delete_article', 'delete_comment', 'pause_notifications', 'check_server', 'trigger_scan'])) &&
+             (
+               data.type == 'question' ||
+               (
+                 ('approved' in data && data.approved == true) &&
+                 ('actionType' in data && data.actionType in ['delete_article', 'delete_comment', 'pause_notifications', 'check_server', 'trigger_scan'])
+               )
+             );
+    }
+
+    function isValidAdminAiRequestUpdate(data, prev) {
+      return data.keys().hasOnly([
+               'type', 'question', 'articleId', 'articleContext',
+               'adminEmail', 'adminUid', 'status',
+               'approved', 'actionType', 'actionLabel', 'commentId',
+               'createdAt', 'completedAt', 'answer', 'provider', 'errorMessage',
+               'suggestedActionType', 'suggestedActionLabel', 'suggestedArticleId'
+             ]) &&
+             data.adminEmail == prev.adminEmail &&
+             data.adminUid == prev.adminUid &&
+             data.type == prev.type &&
+             data.question == prev.question &&
+             data.createdAt == prev.createdAt &&
+             data.status is string &&
+             data.status in ['pending', 'processing', 'done', 'error'] &&
+             (!('approved' in prev) || (('approved' in data) && data.approved == prev.approved)) &&
+             (!('actionType' in prev) || (('actionType' in data) && data.actionType == prev.actionType)) &&
+             (!('articleId' in prev) || (('articleId' in data) && data.articleId == prev.articleId)) &&
+             (!('commentId' in prev) || (('commentId' in data) && data.commentId == prev.commentId)) &&
+             (!('answer' in data) || (data.answer is string && data.answer.size() <= 12000)) &&
+             (!('provider' in data) || (data.provider is string && data.provider.size() <= 120)) &&
+             (!('errorMessage' in data) || (data.errorMessage is string && data.errorMessage.size() <= 1000)) &&
+             (!('suggestedActionType' in data) || (data.suggestedActionType is string && data.suggestedActionType.size() <= 60)) &&
+             (!('suggestedActionLabel' in data) || (data.suggestedActionLabel is string && data.suggestedActionLabel.size() <= 160)) &&
+             (!('suggestedArticleId' in data) || (data.suggestedArticleId is string && data.suggestedArticleId.size() <= 128)) &&
+             (!('completedAt' in data) || isValidTimestamp(data.completedAt)) &&
+             data.diff(prev).affectedKeys().hasOnly([
+               'status', 'answer', 'provider', 'errorMessage', 'completedAt',
+               'suggestedActionType', 'suggestedActionLabel', 'suggestedArticleId'
+             ]);
+    }
+
+    // Private Admin-only AI requests & explicitly approved management actions.
+    // Processed by GitHub Actions (server/admin-ai.mjs) using existing GEMINI_API_KEY / GROQ_API_KEY.
+    match /adminAiRequests/{requestId} {
+      allow list: if isAdmin() && existing().adminUid == request.auth.uid;
+      allow get: if isAdmin() && isValidId(requestId) && existing().adminUid == request.auth.uid;
+      allow create: if isAdmin() &&
+                       isValidId(requestId) &&
+                       isValidAdminAiRequestCreate(incoming());
+      allow update: if isAdmin() &&
+                       isValidId(requestId) &&
+                       existing().adminUid == request.auth.uid &&
+                       isValidAdminAiRequestUpdate(incoming(), existing());
+      allow delete: if isAdmin() && isValidId(requestId) && existing().adminUid == request.auth.uid;
+    }
+
     // User profile records (no passwords, no location).
     // Only admin (d0527102665@gmail.com, verified) can list all users or read others.
     // Each user can read and write ONLY their own document.

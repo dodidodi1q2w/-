@@ -101,3 +101,51 @@ data class ArticleReport(
     val isResolved: Boolean
         get() = status == "resolved"
 }
+
+data class AdminSuggestedAction(
+    val type: String = "",
+    val label: String = "",
+    val articleId: String? = null,
+    val commentId: String? = null,
+)
+
+@Keep
+@IgnoreExtraProperties
+data class AdminAiRequest(
+    @DocumentId val id: String = "",
+    val type: String = "question",
+    val question: String = "",
+    val articleId: String = "",
+    val articleContext: String = "",
+    val adminEmail: String = "",
+    val adminUid: String = "",
+    val status: String = "pending",
+    val approved: Boolean = false,
+    val actionType: String = "",
+    val actionLabel: String = "",
+    val commentId: String = "",
+    val answer: String = "",
+    val provider: String = "",
+    val errorMessage: String = "",
+    val suggestedActionType: String = "",
+    val suggestedActionLabel: String = "",
+    val suggestedArticleId: String = "",
+    val createdAt: Timestamp? = null,
+    val completedAt: Timestamp? = null,
+    val completedAtMs: Long = 0L,
+) {
+    val isWaiting: Boolean
+        get() = status == "pending" || status == "processing"
+
+    val suggestedAction: AdminSuggestedAction?
+        get() = if (suggestedActionType.isNotBlank() && suggestedActionLabel.isNotBlank()) {
+            AdminSuggestedAction(
+                type = suggestedActionType,
+                label = suggestedActionLabel,
+                articleId = suggestedArticleId.takeIf { it.isNotBlank() },
+            )
+        } else {
+            null
+        }
+}
+

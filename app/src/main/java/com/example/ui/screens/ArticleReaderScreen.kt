@@ -88,6 +88,7 @@ import androidx.compose.ui.window.DialogProperties
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import com.example.R
+import com.example.data.AdminAiRequest
 import com.example.data.AdminSuggestedAction
 import com.example.data.ArticleComment
 import com.example.data.ArticleReportReason
@@ -107,7 +108,6 @@ import com.example.ui.theme.EditorialPanelCorner
 import com.example.ui.theme.EditorialPillCorner
 import com.example.ui.theme.categoryAccentColor
 import com.example.ui.theme.categoryTintSurface
-import com.example.viewmodel.AdminChatEntry
 import com.example.viewmodel.DataState
 import java.net.URLEncoder
 
@@ -127,11 +127,10 @@ fun ArticleReaderScreen(
     isSubmittingReport: Boolean,
     currentUserUid: String?,
     isAdmin: Boolean,
-    isAdminWorkerConfigured: Boolean,
-    adminChatMessages: List<AdminChatEntry>,
-    isAdminAiLoading: Boolean,
+    adminAiRequests: List<AdminAiRequest>,
+    isSubmittingAdminAi: Boolean,
     onAskAdminAi: (String, NewsArticle?) -> Unit,
-    onConfirmAdminAction: (String, String?) -> Unit,
+    onConfirmAdminAction: (String, String?, String?, String?) -> Unit,
     onOpenRelatedArticle: (NewsArticle) -> Unit,
     onSubmitMistakeReport: (ArticleReportReason, String, () -> Unit) -> Unit,
     onPostComment: (String, () -> Unit) -> Unit,
@@ -778,7 +777,7 @@ fun ArticleReaderScreen(
                 Button(
                     onClick = {
                         showDeleteArticleDialog = false
-                        onConfirmAdminAction("delete_article", displayArticle.id)
+                        onConfirmAdminAction("delete_article", displayArticle.id, null, "מחיקת כתבה")
                     },
                     shape = EditorialPillCorner,
                     colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary),
@@ -795,19 +794,20 @@ fun ArticleReaderScreen(
     }
 
     if (showAdminAiDialog && isAdmin) {
+        val articleRequests = remember(adminAiRequests, displayArticle.id) {
+            adminAiRequests.filter { it.articleId == displayArticle.id }.take(4)
+        }
         AlertDialog(
             onDismissRequest = { showAdminAiDialog = false },
             shape = EditorialDialogCorner,
             title = { Text("עוזר AI למנהל · על כתבה זו") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    if (!isAdminWorkerConfigured) {
-                        Text(
-                            text = "ה-Cloudflare Worker של המנהל עדיין לא חובר (ADMIN_WORKER_URL ריק). לאחר פריסת ה-Worker ב-Cloudflare החינמי והזנת הכתובת ב-Secrets, תוכל לשאול כאן על הכתבה.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.primary,
-                        )
-                    }
+                    Text(
+                        text = "השאלה נשמרת בתור Firestore ומעובדת אוטומטית על ידי שרת GitHub Actions (עד כ-5 דקות).",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                     OutlinedTextField(
                         value = adminQuestion,
                         onValueChange = { adminQuestion = it },
@@ -817,35 +817,65 @@ fun ArticleReaderScreen(
                         shape = EditorialCorner,
                         modifier = Modifier.fillMaxWidth(),
                     )
-                    if (isAdminAiLoading) {
+                    if (isSubmittingAdminAi) {
                         CircularProgressIndicator(modifier = Modifier.size(22.dp), strokeWidth = 2.dp)
                     }
-                    val latestReplies = adminChatMessages.takeLast(4)
-                    latestReplies.forEach { msg ->
+                    articleRequests.forEach { req ->
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .background(
-                                    if (msg.isUser) MaterialTheme.colorScheme.surfaceVariant
-                                    else MaterialTheme.colorScheme.background,
-                                    EditorialCorner,
-                                )
+                                .background(MaterialTheme.colorScheme.surfaceVariant, EditorialCorner)
                                 .padding(10.dp),
                             verticalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
                             Text(
-                                text = if (msg.isUser) "אתה: ${msg.text}" else msg.text,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurface,
+                                text = "שאלה: ${req.question}",
+                                style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Bold),
+                                color = MaterialTheme.colorScheme.onBackground,
                             )
-                            val sug = msg.suggestedAction
-                            if (!msg.isUser && sug != null) {
-                                OutlinedButton(
-                                    onClick = { pendingSuggestedAction = sug },
-                                    shape = EditorialPillCorner,
-                                    modifier = Modifier.heightIn(min = 48.dp),
-                                ) {
-                                    Text(sug.label, style = MaterialTheme.typography.labelMedium)
+                            when (req.status) {
+                                "pending", "processing" -> {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
+                                        CircularProgressIndicator(
+                                            color = MaterialTheme.colorScheme.primary,
+                                            strokeWidth = 2.dp,
+                                            modifier = Modifier.size(14.dp),
+                                        )
+                                        Text(
+                                            text = "ה-AI חושב… התשובה תופיע כאן אוטומטית.",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.primary,
+                                        )
+                                    }
+                                }
+                                "error" -> {
+                                    Text(
+                                        text = req.errorMessage.ifBlank { "שגיאה בעיבוד הבקשה בשרת." },
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.primary,
+                                    )
+                                }
+                                else -> {
+                                    if (req.answer.isNotBlank()) {
+                                        Text(
+                                            text = req.answer,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurface,
+                                        )
+                                    }
+                                    val sug = req.suggestedAction
+                                    if (sug != null) {
+                                        OutlinedButton(
+                                            onClick = { pendingSuggestedAction = sug },
+                                            shape = EditorialPillCorner,
+                                            modifier = Modifier.heightIn(min = 48.dp),
+                                        ) {
+                                            Text(sug.label, style = MaterialTheme.typography.labelMedium)
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -861,7 +891,7 @@ fun ArticleReaderScreen(
                             adminQuestion = ""
                         }
                     },
-                    enabled = adminQuestion.isNotBlank() && !isAdminAiLoading,
+                    enabled = adminQuestion.isNotBlank() && !isSubmittingAdminAi,
                     shape = EditorialPillCorner,
                 ) {
                     Text("שלח שאלה")
@@ -888,7 +918,12 @@ fun ArticleReaderScreen(
                         val act = pendingSug
                         pendingSuggestedAction = null
                         showAdminAiDialog = false
-                        onConfirmAdminAction(act.type, act.articleId ?: displayArticle.id)
+                        onConfirmAdminAction(
+                            act.type,
+                            act.articleId ?: displayArticle.id,
+                            act.commentId,
+                            act.label,
+                        )
                     },
                     shape = EditorialPillCorner,
                 ) {

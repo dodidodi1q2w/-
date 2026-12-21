@@ -43,18 +43,6 @@ data class CommentsPageResult(
     val hasMore: Boolean,
 )
 
-data class AdminSuggestedAction(
-    val type: String,
-    val label: String,
-    val articleId: String? = null,
-)
-
-data class AdminAiChatResponse(
-    val reply: String,
-    val provider: String = "",
-    val suggestedAction: AdminSuggestedAction? = null,
-)
-
 /**
  * Cloud repository backed by the provisioned named Firestore database (Spark free tier).
  *
@@ -91,14 +79,22 @@ class AiPulseRepository(
     suspend fun fetchLatestArticlesPage(pageSize: Int = ARTICLES_PAGE_SIZE): Result<ArticlesPageResult> {
         val path = "articles"
         return try {
-            val snap = db.collection(path)
-                .orderBy("publishedAtMs", Query.Direction.DESCENDING)
-                .limit(pageSize.toLong())
-                .get()
-                .await()
-            val list = snap.toObjects(NewsArticle::class.java)
-                .filter { it.title.isNotBlank() && it.hasValidSourceUrl }
-                .map { it.sanitizedDisplayCopy() }
+            val snap = kotlinx.coroutines.withTimeout(9000L) {
+                db.collection(path)
+                    .orderBy("publishedAtMs", Query.Direction.DESCENDING)
+                    .limit(pageSize.toLong())
+                    .get()
+                    .await()
+            }
+            val list = snap.documents.mapNotNull { doc ->
+                try {
+                    doc.toObject(NewsArticle::class.java)?.copy(id = doc.id)?.sanitizedDisplayCopy()
+                } catch (e: Exception) {
+                    android.util.Log.w("AiPulseRepo", "Skipping malformed article document ${doc.id}", e)
+                    null
+                }
+            }.filter { it.title.isNotBlank() && it.hasValidSourceUrl }
+
             val lastMs = snap.documents.lastOrNull()?.getLong("publishedAtMs")
                 ?: list.lastOrNull()?.publishedAtMs
             Result.success(
@@ -122,15 +118,23 @@ class AiPulseRepository(
     ): Result<ArticlesPageResult> {
         val path = "articles"
         return try {
-            val snap = db.collection(path)
-                .orderBy("publishedAtMs", Query.Direction.DESCENDING)
-                .startAfter(startAfterMs)
-                .limit(pageSize.toLong())
-                .get()
-                .await()
-            val list = snap.toObjects(NewsArticle::class.java)
-                .filter { it.title.isNotBlank() && it.hasValidSourceUrl }
-                .map { it.sanitizedDisplayCopy() }
+            val snap = kotlinx.coroutines.withTimeout(9000L) {
+                db.collection(path)
+                    .orderBy("publishedAtMs", Query.Direction.DESCENDING)
+                    .startAfter(startAfterMs)
+                    .limit(pageSize.toLong())
+                    .get()
+                    .await()
+            }
+            val list = snap.documents.mapNotNull { doc ->
+                try {
+                    doc.toObject(NewsArticle::class.java)?.copy(id = doc.id)?.sanitizedDisplayCopy()
+                } catch (e: Exception) {
+                    android.util.Log.w("AiPulseRepo", "Skipping malformed older article document ${doc.id}", e)
+                    null
+                }
+            }.filter { it.title.isNotBlank() && it.hasValidSourceUrl }
+
             val lastMs = snap.documents.lastOrNull()?.getLong("publishedAtMs")
                 ?: list.lastOrNull()?.publishedAtMs
             Result.success(
@@ -151,8 +155,19 @@ class AiPulseRepository(
     suspend fun fetchArticleById(articleId: String): Result<NewsArticle?> {
         val docPath = "articles/$articleId"
         return try {
-            val snap = db.collection("articles").document(articleId).get().await()
-            val article = if (snap.exists()) snap.toObject(NewsArticle::class.java)?.sanitizedDisplayCopy() else null
+            val snap = kotlinx.coroutines.withTimeout(8000L) {
+                db.collection("articles").document(articleId).get().await()
+            }
+            val article = if (snap.exists()) {
+                try {
+                    snap.toObject(NewsArticle::class.java)?.copy(id = snap.id)?.sanitizedDisplayCopy()
+                } catch (e: Exception) {
+                    android.util.Log.w("AiPulseRepo", "Failed to deserialize article doc $articleId", e)
+                    null
+                }
+            } else {
+                null
+            }
             Result.success(article)
         } catch (e: CancellationException) {
             throw e
@@ -273,142 +288,143 @@ class AiPulseRepository(
         }
     }
 
-    fun isAdminWorkerConfigured(): Boolean {
-        val url = BuildConfig.ADMIN_WORKER_URL.trim().trim('"')
-        return url.startsWith("https://", ignoreCase = true)
+    // ---- Admin AI Assistant & Confirmed Server Actions (Firestore Queue -> GitHub Actions) ----
+
+    fun observeAdminAiRequests(): Flow<List<AdminAiRequest>> = flow {
+        val currentUser = auth.currentUser
+        val uid = currentUser?.uid.orEmpty()
+        val email = currentUser?.email.orEmpty()
+        if (!email.equals(ADMIN_EMAIL, ignoreCase = true) || !VALID_DOC_ID_REGEX.matches(uid)) {
+            emit(emptyList())
+            return@flow
+        }
+        val path = "adminAiRequests"
+        emitAll(
+            db.collection(path)
+                .whereEqualTo("adminUid", uid)
+                .limit(30)
+                .snapshots()
+                .map { snapshot ->
+                    snapshot.toObjects(
+                        AdminAiRequest::class.java,
+                        DocumentSnapshot.ServerTimestampBehavior.ESTIMATE,
+                    ).sortedByDescending { req ->
+                        req.createdAt?.toDate()?.time
+                            ?: req.completedAtMs.takeIf { it > 0L }
+                            ?: 0L
+                    }
+                }
+                .catch { error ->
+                    logFlowError(error, OperationType.LIST, path, "")
+                    throw error
+                }
+        )
     }
 
-    suspend fun askAdminAiAssistant(
+    suspend fun submitAdminAiQuestion(
         question: String,
         article: NewsArticle? = null,
-        serverHealthSummary: String = "",
-        usersSummary: String = "",
-    ): Result<AdminAiChatResponse> {
-        val currentUser = auth.currentUser
-            ?: return Result.failure(IllegalStateException("יש להתחבר כ-admin."))
-        if (!currentUser.email.equals(ADMIN_EMAIL, ignoreCase = true)) {
-            return Result.failure(SecurityException("עוזר ה-AI זמין למנהל המערכת בלבד."))
-        }
-        val workerBase = BuildConfig.ADMIN_WORKER_URL.trim().trim('"').trimEnd('/')
-        if (!workerBase.startsWith("https://", ignoreCase = true)) {
-            return Result.failure(
-                IllegalStateException(
-                    "עוזר ה-AI למנהל מוכן, אך שרת ה-Cloudflare Worker החינמי טרם נפרס/חובר (יש להגדיר את ADMIN_WORKER_URL לאחר פריסת cloudflare-worker)."
-                )
-            )
-        }
-
+    ): Result<String> {
+        var docPath = "adminAiRequests"
         return try {
-            val idToken = currentUser.getIdToken(false).await().token
-                ?: return Result.failure(IllegalStateException("לא ניתן להפיק טוקן אימות Firebase."))
+            val currentUser = auth.currentUser
+                ?: return Result.failure(IllegalStateException("יש להתחבר כמנהל המערכת."))
+            if (!currentUser.email.equals(ADMIN_EMAIL, ignoreCase = true)) {
+                return Result.failure(SecurityException("עוזר ה-AI זמין למנהל המערכת בלבד."))
+            }
+            require(VALID_DOC_ID_REGEX.matches(currentUser.uid)) { "מזהה מנהל אינו תקין." }
+            val cleanQuestion = question.trim().take(2000)
+            require(cleanQuestion.isNotEmpty()) { "השאלה ריקה." }
 
-            val payload = org.json.JSONObject().apply {
-                put("question", question.trim().take(2000))
-                if (article != null) {
-                    put("articleId", article.id)
-                    put("articleTitle", article.title)
-                    put("articleSource", article.sourceName)
-                    put("articleSummary", article.summary)
-                    put("articleBodySnippet", article.bodyMarkdown.take(1200))
+            val docRef = db.collection("adminAiRequests").document()
+            docPath = docRef.path
+            val payload = mutableMapOf<String, Any>(
+                "type" to "question",
+                "question" to cleanQuestion,
+                "adminEmail" to ADMIN_EMAIL,
+                "adminUid" to currentUser.uid,
+                "status" to "pending",
+                "createdAt" to FieldValue.serverTimestamp(),
+            )
+            if (article != null) {
+                val cleanArticleId = article.id.trim()
+                if (VALID_DOC_ID_REGEX.matches(cleanArticleId)) {
+                    payload["articleId"] = cleanArticleId
                 }
-                if (serverHealthSummary.isNotBlank()) put("serverHealthSummary", serverHealthSummary)
-                if (usersSummary.isNotBlank()) put("usersSummary", usersSummary)
+                val cleanContext = buildString {
+                    appendLine("כותרת: ${article.title.trim()}")
+                    if (article.sourceName.isNotBlank()) appendLine("מקור: ${article.sourceName.trim()}")
+                    if (article.summary.isNotBlank()) appendLine("תקציר: ${article.summary.trim()}")
+                    if (article.bodyMarkdown.isNotBlank()) appendLine(article.bodyMarkdown.trim().take(1000))
+                }.trim().take(2000)
+                if (cleanContext.isNotEmpty()) {
+                    payload["articleContext"] = cleanContext
+                }
             }
 
-            postWorkerJson("$workerBase/admin/ai-chat", idToken, payload).map { json ->
-                val sugObj = json.optJSONObject("suggestedAction")
-                val suggested = if (sugObj != null) {
-                    AdminSuggestedAction(
-                        type = sugObj.optString("type"),
-                        label = sugObj.optString("label"),
-                        articleId = sugObj.optString("articleId").takeIf { it.isNotBlank() },
-                    ).takeIf { it.type.isNotBlank() && it.label.isNotBlank() }
-                } else null
-
-                AdminAiChatResponse(
-                    reply = json.optString("reply").ifBlank { "לא התקבלה תשובה." },
-                    provider = json.optString("provider"),
-                    suggestedAction = suggested,
-                )
-            }
+            docRef.set(payload).await()
+            Result.success(docRef.id)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.CREATE, docPath)
             Result.failure(e)
         }
     }
 
-    suspend fun executeAdminWorkerAction(
-        action: String,
+    suspend fun submitConfirmedAdminAction(
+        actionType: String,
+        actionLabel: String,
         articleId: String? = null,
         commentId: String? = null,
     ): Result<String> {
-        val currentUser = auth.currentUser
-            ?: return Result.failure(IllegalStateException("יש להתחבר כ-admin."))
-        if (!currentUser.email.equals(ADMIN_EMAIL, ignoreCase = true)) {
-            return Result.failure(SecurityException("פעולת ניהול זמינה למנהל בלבד."))
-        }
-        val workerBase = BuildConfig.ADMIN_WORKER_URL.trim().trim('"').trimEnd('/')
-        if (!workerBase.startsWith("https://", ignoreCase = true)) {
-            return Result.failure(
-                IllegalStateException("יש לפרוס ולהגדיר את ADMIN_WORKER_URL כדי להפעיל פעולות שרת דרך ה-Worker.")
-            )
-        }
-
+        var docPath = "adminAiRequests"
         return try {
-            val idToken = currentUser.getIdToken(false).await().token
-                ?: return Result.failure(IllegalStateException("לא ניתן להפיק טוקן אימות Firebase."))
+            val currentUser = auth.currentUser
+                ?: return Result.failure(IllegalStateException("יש להתחבר כמנהל המערכת."))
+            if (!currentUser.email.equals(ADMIN_EMAIL, ignoreCase = true)) {
+                return Result.failure(SecurityException("פעולת ניהול זמינה למנהל בלבד."))
+            }
+            require(VALID_DOC_ID_REGEX.matches(currentUser.uid)) { "מזהה מנהל אינו תקין." }
+            val allowedActions = setOf(
+                "delete_article",
+                "delete_comment",
+                "pause_notifications",
+                "check_server",
+                "trigger_scan",
+            )
+            require(actionType in allowedActions) { "סוג פעולה אינו נתמך." }
+            val safeLabel = actionLabel.trim().ifBlank { actionType }.take(160)
 
-            val payload = org.json.JSONObject().apply {
-                put("action", action)
-                put("confirmed", true)
-                if (!articleId.isNullOrBlank()) put("articleId", articleId)
-                if (!commentId.isNullOrBlank()) put("commentId", commentId)
+            val docRef = db.collection("adminAiRequests").document()
+            docPath = docRef.path
+            val payload = mutableMapOf<String, Any>(
+                "type" to "action",
+                "question" to safeLabel,
+                "adminEmail" to ADMIN_EMAIL,
+                "adminUid" to currentUser.uid,
+                "status" to "pending",
+                "approved" to true,
+                "actionType" to actionType,
+                "actionLabel" to safeLabel,
+                "createdAt" to FieldValue.serverTimestamp(),
+            )
+            val cleanArticleId = articleId?.trim().orEmpty()
+            if (cleanArticleId.isNotEmpty() && VALID_DOC_ID_REGEX.matches(cleanArticleId)) {
+                payload["articleId"] = cleanArticleId
+            }
+            val cleanCommentId = commentId?.trim().orEmpty()
+            if (cleanCommentId.isNotEmpty() && VALID_DOC_ID_REGEX.matches(cleanCommentId)) {
+                payload["commentId"] = cleanCommentId
             }
 
-            postWorkerJson("$workerBase/admin/action", idToken, payload).map { json ->
-                json.optString("message").ifBlank { "הפעולה הושלמה." }
-            }
+            docRef.set(payload).await()
+            Result.success(docRef.id)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.CREATE, docPath)
             Result.failure(e)
-        }
-    }
-
-    private suspend fun postWorkerJson(
-        endpoint: String,
-        idToken: String,
-        body: org.json.JSONObject,
-    ): Result<org.json.JSONObject> = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-        var conn: java.net.HttpURLConnection? = null
-        try {
-            conn = (java.net.URL(endpoint).openConnection() as java.net.HttpURLConnection).apply {
-                requestMethod = "POST"
-                connectTimeout = 10000
-                readTimeout = 25000
-                doOutput = true
-                setRequestProperty("Content-Type", "application/json; charset=utf-8")
-                setRequestProperty("Authorization", "Bearer $idToken")
-            }
-            conn.outputStream.use { out ->
-                out.write(body.toString().toByteArray(Charsets.UTF_8))
-            }
-            val code = conn.responseCode
-            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-            val raw = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
-            val json = if (raw.isNotBlank()) org.json.JSONObject(raw) else org.json.JSONObject()
-            if (code !in 200..299 || !json.optBoolean("ok", true)) {
-                val errMsg = json.optString("error").ifBlank { json.optString("message") }
-                    .ifBlank { "שגיאה משרת ה-Worker (קוד $code)" }
-                Result.failure(IllegalStateException(errMsg))
-            } else {
-                Result.success(json)
-            }
-        } catch (e: Exception) {
-            Result.failure(e)
-        } finally {
-            conn?.disconnect()
         }
     }
 

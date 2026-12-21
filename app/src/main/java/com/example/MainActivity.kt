@@ -201,8 +201,8 @@ private fun AiPulseRoot(
     val serverHealthState by viewModel.serverHealthState.collectAsStateWithLifecycle()
     val adminReportsState by viewModel.adminReportsState.collectAsStateWithLifecycle()
     val isSubmittingReport by viewModel.isSubmittingReport.collectAsStateWithLifecycle()
-    val adminChatMessages by viewModel.adminChatMessages.collectAsStateWithLifecycle()
-    val isAdminAiLoading by viewModel.isAdminAiLoading.collectAsStateWithLifecycle()
+    val adminAiRequests by viewModel.adminAiRequests.collectAsStateWithLifecycle()
+    val isSubmittingAdminAi by viewModel.isSubmittingAdminAi.collectAsStateWithLifecycle()
     val commentsState by viewModel.commentsState.collectAsStateWithLifecycle()
     val commentsCount by viewModel.commentsCount.collectAsStateWithLifecycle()
     val commentsHasMore by viewModel.commentsHasMore.collectAsStateWithLifecycle()
@@ -343,9 +343,8 @@ private fun AiPulseRoot(
                         isSubmittingReport = isSubmittingReport,
                         currentUserUid = currentUser?.uid,
                         isAdmin = isAdminUser,
-                        isAdminWorkerConfigured = viewModel.isAdminWorkerConfigured,
-                        adminChatMessages = adminChatMessages,
-                        isAdminAiLoading = isAdminAiLoading,
+                        adminAiRequests = adminAiRequests,
+                        isSubmittingAdminAi = isSubmittingAdminAi,
                         onAskAdminAi = viewModel::askAdminAi,
                         onConfirmAdminAction = viewModel::executeConfirmedAdminAction,
                         onOpenRelatedArticle = viewModel::openArticle,
@@ -380,9 +379,8 @@ private fun AiPulseRoot(
                         usersState = adminUsersState,
                         serverHealthState = serverHealthState,
                         reportsState = adminReportsState,
-                        isAdminWorkerConfigured = viewModel.isAdminWorkerConfigured,
-                        adminChatMessages = adminChatMessages,
-                        isAdminAiLoading = isAdminAiLoading,
+                        adminAiRequests = adminAiRequests,
+                        isSubmittingAdminAi = isSubmittingAdminAi,
                         onAskAdminAi = { question -> viewModel.askAdminAi(question, null) },
                         onConfirmAdminAction = viewModel::executeConfirmedAdminAction,
                         onUpdateReportStatus = viewModel::updateReportStatusForAdmin,

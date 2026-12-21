@@ -222,13 +222,65 @@ fun BreakingTickerStrip(
     onHeadlineClick: (NewsArticle) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    if (headlines.isEmpty()) return
-
     val bannerBg = if (darkMode) Color(0xFF9F1D19) else Color(0xFFB3261E)
     val labelBg = if (darkMode) Color(0xFF6B100E) else Color(0xFF7F1611)
     val fg = Color.White
     val badgeBg = Color(0xFFFFE082)
     val badgeFg = Color(0xFF1A1614)
+
+    if (headlines.isEmpty()) {
+        Surface(
+            color = bannerBg,
+            tonalElevation = 0.dp,
+            modifier = modifier.fillMaxWidth(),
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 60.dp)
+                    .padding(start = 14.dp, end = 12.dp, top = 8.dp, bottom = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .background(labelBg, RoundedCornerShape(8.dp))
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(8.dp)
+                            .background(Color(0xFFFF5252), CircleShape)
+                    )
+                    Text(
+                        text = "מבזקים",
+                        style = MaterialTheme.typography.labelLarge.copy(
+                            fontFamily = HeeboFontFamily,
+                            fontWeight = FontWeight.ExtraBold,
+                            fontSize = 13.sp,
+                        ),
+                        color = fg,
+                        maxLines = 1,
+                    )
+                }
+                Text(
+                    text = "מערכת AI Pulse סורקת מקורות מידע ומתעדכנת ברציפות…",
+                    style = MaterialTheme.typography.bodyMedium.copy(
+                        fontFamily = HeeboFontFamily,
+                        fontWeight = FontWeight.Medium,
+                        fontSize = 14.sp,
+                    ),
+                    color = fg.copy(alpha = 0.92f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+            }
+        }
+        return
+    }
 
     var currentIndex by remember(headlines.size) { mutableIntStateOf(0) }
     var isTouchPaused by remember { mutableStateOf(false) }
@@ -267,14 +319,19 @@ fun BreakingTickerStrip(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            // Bold TV-style "מבזקים" tag block
-            Column(
+            // Bold TV-style "מבזקים" tag block with live dot
+            Row(
                 modifier = Modifier
                     .background(labelBg, RoundedCornerShape(8.dp))
                     .padding(horizontal = 10.dp, vertical = 6.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.Center,
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
+                Box(
+                    modifier = Modifier
+                        .size(8.dp)
+                        .background(Color(0xFFFF5252), CircleShape)
+                )
                 Text(
                     text = "מבזקים",
                     style = MaterialTheme.typography.labelLarge.copy(
@@ -287,21 +344,15 @@ fun BreakingTickerStrip(
                 )
             }
 
-            // Clean, crisp animated transition on opaque surface (no text ghosting)
+            // Clean, crisp animated transition on opaque surface (zero text ghosting/overlapping)
             androidx.compose.animation.AnimatedContent(
                 targetState = safeIndex,
                 transitionSpec = {
                     val enter = androidx.compose.animation.fadeIn(
-                        animationSpec = androidx.compose.animation.core.tween(180)
-                    ) + androidx.compose.animation.slideInVertically(
-                        animationSpec = androidx.compose.animation.core.tween(180),
-                        initialOffsetY = { it / 5 },
+                        animationSpec = androidx.compose.animation.core.tween(200)
                     )
                     val exit = androidx.compose.animation.fadeOut(
-                        animationSpec = androidx.compose.animation.core.tween(140)
-                    ) + androidx.compose.animation.slideOutVertically(
-                        animationSpec = androidx.compose.animation.core.tween(140),
-                        targetOffsetY = { -it / 5 },
+                        animationSpec = androidx.compose.animation.core.tween(150)
                     )
                     enter togetherWith exit
                 },
@@ -323,7 +374,11 @@ fun BreakingTickerStrip(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        val badge = item.headlineBadgeLabel
+                        val badge = item.headlineBadgeLabel ?: when {
+                            item.hasInnovationPriority -> "חידוש חשוב"
+                            item.categoryEnum == NewsCategory.MODELS -> "מודל חדש"
+                            else -> null
+                        }
                         if (!badge.isNullOrBlank()) {
                             Box(
                                 modifier = Modifier
@@ -410,7 +465,7 @@ fun BreakingTickerStrip(
  * High-performance editorial image using Coil AsyncImage (NO SubcomposeAsyncImage
  * to prevent flickering, layout jumps, and ghosting during fast scrolling).
  * Automatically falls back to bespoke zero-people local tech artwork when the
- * server URL is missing, generic stock/people, or fails to load.
+ * server URL is missing, duplicate, generic stock/people, or fails to load.
  */
 @Composable
 fun ArticleImage(
@@ -421,16 +476,20 @@ fun ArticleImage(
     summary: String = "",
     aspectRatio: Float = 16f / 9f,
     showCredit: Boolean = true,
+    forceFallback: Boolean = false,
+    seed: Int = 0,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
-    val resolved = remember(imageUrl, credit, category, contentDescription, summary) {
+    val resolved = remember(imageUrl, credit, category, contentDescription, summary, forceFallback, seed) {
         resolveArticleImage(
             rawUrl = imageUrl,
             rawCredit = credit,
             category = category,
             title = contentDescription,
             summary = summary,
+            forceFallback = forceFallback,
+            seed = seed,
         )
     }
     var remoteFailed by remember(resolved.remoteUrl) { mutableStateOf(false) }

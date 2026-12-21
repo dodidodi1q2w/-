@@ -231,6 +231,36 @@
         }
       },
       "required": ["articleId", "articleTitle", "reason", "reporterUid", "status", "createdAt"]
+    },
+    "AdminAiRequest": {
+      "title": "AdminAiRequest",
+      "description": "Admin-only AI question or explicitly approved management action processed asynchronously by GitHub Actions (server/admin-ai.mjs).",
+      "type": "object",
+      "properties": {
+        "type": { "type": "string", "enum": ["question", "action"] },
+        "question": { "type": "string" },
+        "articleId": { "type": "string" },
+        "articleContext": { "type": "string" },
+        "adminEmail": { "type": "string" },
+        "adminUid": { "type": "string" },
+        "status": { "type": "string", "enum": ["pending", "processing", "done", "error"] },
+        "approved": { "type": "boolean" },
+        "actionType": {
+          "type": "string",
+          "enum": ["delete_article", "delete_comment", "pause_notifications", "check_server", "trigger_scan"]
+        },
+        "actionLabel": { "type": "string" },
+        "commentId": { "type": "string" },
+        "answer": { "type": "string" },
+        "provider": { "type": "string" },
+        "errorMessage": { "type": "string" },
+        "suggestedActionType": { "type": "string" },
+        "suggestedActionLabel": { "type": "string" },
+        "suggestedArticleId": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "completedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["type", "question", "adminEmail", "adminUid", "status", "createdAt"]
     }
   },
   "firestore": {
@@ -241,6 +271,10 @@
     "/article_reports/{reportId}": {
       "schema": { "$ref": "#/entities/ArticleReport" },
       "description": "Reader mistake reports created by signed-in users without exposing PII, readable/manageable only by verified admin."
+    },
+    "/adminAiRequests/{requestId}": {
+      "schema": { "$ref": "#/entities/AdminAiRequest" },
+      "description": "Private admin-only AI Q&A and confirmed management actions queue processed by GitHub Actions."
     },
     "/users/{userId}/favorites/{favoriteId}": {
       "schema": { "$ref": "#/entities/FavoriteItem" },

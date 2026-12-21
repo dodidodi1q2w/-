@@ -265,22 +265,27 @@ object ArticleDeduplicator {
         if (aNorm.isEmpty() || bNorm.isEmpty()) return 0.0
         if (aNorm == bNorm) return 1.0
         val maxLen = max(aNorm.length, bNorm.length)
-        if (maxLen < 12) return 0.0
-        if (abs(aNorm.length - bNorm.length).toDouble() / maxLen.toDouble() > 0.35) return 0.0
+        if (maxLen < 10) return 0.0
+        if (abs(aNorm.length - bNorm.length).toDouble() / maxLen.toDouble() > 0.30) return 0.0
 
-        var prev = IntArray(bNorm.length + 1) { it }
-        var curr = IntArray(bNorm.length + 1)
-        for (i in 1..aNorm.length) {
+        // Cap evaluation string lengths to first 80 characters to prevent quadratic CPU blowup
+        val aSub = if (aNorm.length > 80) aNorm.substring(0, 80) else aNorm
+        val bSub = if (bNorm.length > 80) bNorm.substring(0, 80) else bNorm
+        val subMaxLen = max(aSub.length, bSub.length)
+
+        var prev = IntArray(bSub.length + 1) { it }
+        var curr = IntArray(bSub.length + 1)
+        for (i in 1..aSub.length) {
             curr[0] = i
-            for (j in 1..bNorm.length) {
-                val cost = if (aNorm[i - 1] == bNorm[j - 1]) 0 else 1
+            for (j in 1..bSub.length) {
+                val cost = if (aSub[i - 1] == bSub[j - 1]) 0 else 1
                 curr[j] = min(min(curr[j - 1] + 1, prev[j] + 1), prev[j - 1] + cost)
             }
             val tmp = prev
             prev = curr
             curr = tmp
         }
-        return 1.0 - prev[bNorm.length].toDouble() / maxLen.toDouble()
+        return 1.0 - prev[bSub.length].toDouble() / subMaxLen.toDouble()
     }
 
     private fun matchGroups(normHay: String, groups: List<Pair<String, List<String>>>): Set<String> {
@@ -380,21 +385,29 @@ object ArticleDeduplicator {
         if (a.normTitle.isNotEmpty() && b.normTitle.isNotEmpty() && a.normTitle == b.normTitle) return true
         if (a.normSourceTitle.isNotEmpty() && b.normSourceTitle.isNotEmpty() && a.normSourceTitle == b.normSourceTitle) return true
 
-        if (levenshteinRatio(a.normTitle, b.normTitle) >= 0.78) return true
-        if (levenshteinRatio(a.normSourceTitle, b.normSourceTitle) >= 0.78) return true
+        // Time window short-circuit: stories outside 48 hours are distinct unless identical keys above
+        val bothTimed = a.publishedAtMs > 0L && b.publishedAtMs > 0L
+        if (bothTimed && abs(a.publishedAtMs - b.publishedAtMs) > SAME_STORY_WINDOW_MS) {
+            return false
+        }
 
+        // Fast token overlap checks BEFORE running Levenshtein dynamic programming
         val titleOverlap = overlap(a.titleTokens, b.titleTokens)
         if ((titleOverlap.inter >= 2 && titleOverlap.jaccard >= 0.50) || (titleOverlap.inter >= 3 && titleOverlap.containment >= 0.65)) return true
 
         val srcOverlap = overlap(a.sourceTitleTokens, b.sourceTitleTokens)
         if ((srcOverlap.inter >= 2 && srcOverlap.jaccard >= 0.50) || (srcOverlap.inter >= 3 && srcOverlap.containment >= 0.65)) return true
 
+        // Only run Levenshtein if there is already at least 1 overlapping word or string is very short
+        if (titleOverlap.inter >= 1 || a.normTitle.length <= 30) {
+            if (levenshteinRatio(a.normTitle, b.normTitle) >= 0.78) return true
+        }
+        if (srcOverlap.inter >= 1 || a.normSourceTitle.length <= 30) {
+            if (levenshteinRatio(a.normSourceTitle, b.normSourceTitle) >= 0.78) return true
+        }
+
         val kwOverlap = overlap(a.kwTokens, b.kwTokens)
         if ((kwOverlap.inter >= 3 && kwOverlap.jaccard >= 0.55) || (kwOverlap.inter >= 4 && kwOverlap.containment >= 0.70)) return true
-
-        val bothTimed = a.publishedAtMs > 0L && b.publishedAtMs > 0L
-        val withinWindow = !bothTimed || abs(a.publishedAtMs - b.publishedAtMs) <= SAME_STORY_WINDOW_MS
-        if (!withinWindow) return false
 
         if (a.storyKey.isNotEmpty() && b.storyKey.isNotEmpty() && a.storyKey == b.storyKey) {
             val partsCount = a.storyKey.split('|').count { it.isNotBlank() }
@@ -439,9 +452,10 @@ object ArticleDeduplicator {
             compareByDescending<NewsArticle> { it.publishedAtMs }
                 .thenByDescending { qualityScore(it) }
         )
+        // Precompute fingerprints once to avoid repeated allocations in candidate comparisons
+        val sortedWithFps = sorted.map { it to fingerprint(it) }
         val kept = mutableListOf<Pair<NewsArticle, Fingerprint>>()
-        for (candidate in sorted) {
-            val fp = fingerprint(candidate)
+        for ((candidate, fp) in sortedWithFps) {
             val matchIdx = kept.indexOfFirst { (_, existingFp) -> areSameStory(fp, existingFp) }
             if (matchIdx < 0) {
                 kept.add(candidate to fp)

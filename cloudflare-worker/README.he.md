@@ -1,4 +1,7 @@
-# Cloudflare Worker חינמי — שומר השרת + עוזר AI למנהל
+# Cloudflare Worker (ארכיון / אופציה עתידית בלבד — ללא תלות)
+
+> **שימו לב:** עוזר ה-AI למנהל וגיבוי הסריקה עובדים היום **ישירות דרך Firestore (`adminAiRequests`) + GitHub Actions (`.github/workflows/admin-ai.yml` ו-`news-watchdog.yml`)** — ללא צורך בחשבון Cloudflare, ללא טוקן נוסף וללא פריסת Worker.
+> הקבצים בתיקייה זו שמורים כאופציה עתידית בלבד אם תרצו בעתיד שרת HTTP בזמן אמת (תגובה תוך שניות במקום המתנה לריצת GitHub Actions המתוזמנת).
 
 הקובץ `cloudflare-worker/watchdog-worker.js` מאחד במקום אחד (בתוכנית **החינמית** של Cloudflare, ללא כרטיס אשראי) שתי יכולות:
 1. **שומר חיצוני לשרת החדשות (`news.yml`)**: בודק כל 15 דקות שאין תקיעה ב-GitHub Actions, ומפעיל מחדש רק אם עברו מעל 20 דקות ללא ריצה.
@@ -7,7 +10,7 @@
    - שומר את מפתחות ה-AI (`GEMINI_API_KEY` וגיבוי `GROQ_API_KEY`) **ב-Cloudflare Secrets בלבד** — שום מפתח לא נמצא באפליקציה.
    - פעולות כמו מחיקת כתבה או הפעלת סריקה מחייבות אישור מפורש בחלונית דיאלוג (`confirmed: true`).
 
-## מה נשאר לעשות כדי להפעיל בפועל?
+## אופציונלי לעתיד (לא חובה כלל):
 1. לפתוח חשבון חינמי ב-Cloudflare (ללא כרטיס אשראי).
 2. לפרוס את התיקייה `cloudflare-worker` עם הקובץ `wrangler.toml` (העתק של `wrangler.toml.example`) ולהגדיר סודות ב-Cloudflare Worker:
    ```bash

@@ -9,6 +9,7 @@ import {
   articleRichnessScore,
   buildStoryFingerprint,
   docIdForUrl,
+  getDiverseFallbackImage,
   isRelevantCandidate,
   isSameStory,
   normalizeImageKey,
@@ -500,7 +501,9 @@ function findMatchingOfficialYouTubeVideo({ rawTitle = "", sourceName = "", publ
   return best;
 }
 
-function fallbackImage(category) { return FALLBACK_IMAGES[category] || FALLBACK_IMAGES.ai; }
+function fallbackImage(category, seed = 0, usedImageKeys = new Set()) {
+  return getDiverseFallbackImage(category, seed, usedImageKeys);
+}
 
 function hasHebrew(text) {
   return /[\u0590-\u05FF]/.test(String(text || ""));
@@ -868,6 +871,7 @@ async function runPeriodicMaintenance(db, cleanup, statsRef, nowMs, youtubeCatal
 
     let remoteChecks = 0;
     let videoBackfills = 0;
+    const seenImageKeysInHeal = new Set();
     for (const k of kept) {
       const data = k.data;
       const patch = sanitizeArticleTextFields(data);
@@ -906,19 +910,30 @@ async function runPeriodicMaintenance(db, cleanup, statsRef, nowMs, youtubeCatal
       }
 
       const curImg = normalizeHttpsImage(data.imageUrl);
+      const curKey = normalizeImageKey(curImg);
       const isFallback = Object.values(FALLBACK_IMAGES).includes(curImg);
-      if (!curImg) {
-        patch.imageUrl = fallbackImage(validCat);
+      const isDuplicateImage = curKey && seenImageKeysInHeal.has(curKey);
+
+      if (!curImg || isDuplicateImage) {
+        patch.imageUrl = fallbackImage(validCat, pubMs, seenImageKeysInHeal);
         patch.imageCredit = "Unsplash";
         imagesBackfilled++;
+        const newKey = normalizeImageKey(patch.imageUrl);
+        if (newKey) seenImageKeysInHeal.add(newKey);
       } else if (!isFallback && remoteChecks < MAINTENANCE_IMAGE_CHECKS_MAX) {
         remoteChecks++;
         const ok = await verifyImageUrlReachable(curImg);
         if (!ok) {
-          patch.imageUrl = fallbackImage(validCat);
+          patch.imageUrl = fallbackImage(validCat, pubMs, seenImageKeysInHeal);
           patch.imageCredit = "Unsplash";
           imagesBackfilled++;
+          const newKey = normalizeImageKey(patch.imageUrl);
+          if (newKey) seenImageKeysInHeal.add(newKey);
+        } else {
+          if (curKey) seenImageKeysInHeal.add(curKey);
         }
+      } else {
+        if (curKey) seenImageKeysInHeal.add(curKey);
       }
 
       // Safely backfill official YouTube video on recent articles if missing
@@ -1715,6 +1730,7 @@ async function main() {
     // Validate & save verified articles to Firestore (with post-translation dedup check)
     const savedForPush = [];
     const savedFps = [];
+    const usedImageKeysInRun = new Set(cleanup.imageKeys || []);
     const saveNowMs = Date.now();
     for (let i = 0; i < filteredForAi.length; i++) {
       const src = filteredForAi[i];
@@ -1765,8 +1781,16 @@ async function main() {
       const opinionSources = hasVerifiedConsensus ? consensusSources.slice(0, 6) : [];
 
       const { dateLabel, timeLabel } = getIsraelDateParts(new Date(src.publishedAtMs));
-      const finalImageUrl = src.imageUrl || fallbackImage(category);
-      const finalImageCredit = src.imageUrl ? src.imageCredit : "Unsplash";
+      const rawImgKey = normalizeImageKey(src.imageUrl);
+      const isImgDuplicate = rawImgKey && usedImageKeysInRun.has(rawImgKey);
+      const finalImageUrl = (!src.imageUrl || isImgDuplicate)
+        ? fallbackImage(category, src.publishedAtMs || i, usedImageKeysInRun)
+        : src.imageUrl;
+      const finalImageCredit = (!src.imageUrl || isImgDuplicate)
+        ? "Unsplash"
+        : src.imageCredit;
+      const finalKey = normalizeImageKey(finalImageUrl);
+      if (finalKey) usedImageKeysInRun.add(finalKey);
       const postAiFp = buildStoryFingerprint({
         id: src.id,
         title: aiTitle,
@@ -1878,11 +1902,22 @@ async function main() {
       );
     }
 
-    // Push via FCM Topics (`news` and `wonder`) respecting Shabbat (Fri 16:00 -> Sat 20:30) & daily cap (300)
+    // Push via FCM Topics (`news` and `wonder`) respecting Shabbat (Fri 16:00 -> Sat 20:30), admin pause, & daily cap (300)
     const quietReason = isQuietOrShabbatIsrael(new Date());
     if (quietReason) {
       console.log(`Quiet mode active (${quietReason}). Saved ${savedForPush.length} articles; skipping push notifications.`);
       return;
+    }
+
+    try {
+      const pushControlSnap = await db.collection("meta").doc("pushControl").get();
+      const pausedUntilMs = pushControlSnap.exists ? Number(pushControlSnap.data()?.pausedUntilMs || 0) : 0;
+      if (pausedUntilMs > Date.now()) {
+        console.log(`Admin push pause active until ${new Date(pausedUntilMs).toISOString()}. Saved ${savedForPush.length} articles; skipping push notifications.`);
+        return;
+      }
+    } catch {
+      // Non-fatal: continue normal push dispatch
     }
 
     // Prioritize pushing major innovations & new models first, then newest timestamp

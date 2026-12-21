@@ -1,6 +1,7 @@
 package com.example
 
 import com.example.data.ArticleDeduplicator
+import com.example.data.LeadStorySelector
 import com.example.data.NewsArticle
 import com.example.data.NotificationPauseMode
 import com.example.data.NotificationSettings
@@ -383,6 +384,76 @@ class ExampleUnitTest {
       nowMs = now,
     )
     assertEquals(listOf("rel_real"), related.map { it.id })
+  }
+
+  @Test
+  fun leadStorySelector_replacesStaleHighImportanceHeroWithFreshStoryWithoutDuplication() {
+    val now = 1_760_000_000_000L
+    val staleVeryImportant = NewsArticle(
+      id = "stale-10",
+      title = "השקת ענק מלפני 4.5 שעות",
+      importance = 10,
+      isNewModel = true,
+      publishedAtMs = now - (4.5 * 3_600_000L).toLong(),
+    )
+    val freshImportant = NewsArticle(
+      id = "fresh-7",
+      title = "כלי פיתוח חדש שפורסם לפני חצי שעה",
+      importance = 7,
+      isNewTool = false,
+      publishedAtMs = now - 30 * 60_000L,
+    )
+    val freshMinor = NewsArticle(
+      id = "fresh-4",
+      title = "דיווח שולי מלפני דקה",
+      importance = 4,
+      publishedAtMs = now - 60_000L,
+    )
+
+    val selection = LeadStorySelector.selectLeadAndRest(
+      articles = listOf(freshMinor, freshImportant, staleVeryImportant),
+      nowMs = now,
+    )
+
+    assertEquals("fresh-7", selection.lead?.id)
+    assertEquals(2, selection.rest.size)
+    assertFalse(selection.rest.any { it.id == "fresh-7" })
+    assertTrue(selection.rest.any { it.id == "stale-10" })
+  }
+
+  @Test
+  fun leadStorySelector_preservesEditorialImportanceAmongFreshArticlesAndDuringQuietGaps() {
+    val now = 1_760_000_000_000L
+    val freshMajorModel = NewsArticle(
+      id = "fresh-model-9",
+      title = "מודל AI חדש פורץ דרך",
+      importance = 9,
+      isNewModel = true,
+      publishedAtMs = now - 35 * 60_000L,
+    )
+    val freshRoutine = NewsArticle(
+      id = "fresh-routine-5",
+      title = "עדכון שגרתי מלפני 3 דקות",
+      importance = 5,
+      publishedAtMs = now - 3 * 60_000L,
+    )
+
+    val freshSelection = LeadStorySelector.selectLeadAndRest(
+      articles = listOf(freshRoutine, freshMajorModel),
+      nowMs = now,
+    )
+    assertEquals("fresh-model-9", freshSelection.lead?.id)
+    assertEquals(listOf("fresh-routine-5"), freshSelection.rest.map { it.id })
+
+    // Quiet gap (>8 hours since any article): highest importance old article still leads safely
+    val quietImportant = freshMajorModel.copy(id = "quiet-9", publishedAtMs = now - 10L * 3_600_000L)
+    val quietMinor = freshRoutine.copy(id = "quiet-5", publishedAtMs = now - 8L * 3_600_000L)
+    val quietSelection = LeadStorySelector.selectLeadAndRest(
+      articles = listOf(quietMinor, quietImportant),
+      nowMs = now,
+    )
+    assertEquals("quiet-5", quietSelection.lead?.id)
+    assertEquals(listOf("quiet-9"), quietSelection.rest.map { it.id })
   }
 }
 

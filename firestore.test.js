@@ -651,3 +651,135 @@ test("Article mistake reports allow signed-in creation without PII and restrict 
   await assertSucceeds(adminDb.collection("article_reports").doc("rep_2").delete());
 });
 
+test("adminAiRequests restricts read/write/update solely to verified admin own requests and requires approved=true for actions", async () => {
+  const past = new Date(Date.now() - 2000);
+  const nowish = new Date(Date.now() - 1000);
+  const ADMIN_UID = "admin_uid_001";
+  const ADMIN_EMAIL = "d0527102665@gmail.com";
+
+  const unauthDb = testEnv.unauthenticatedContext().firestore();
+  const readerDb = testEnv.authenticatedContext(OTHER_UID, {
+    email: "reader@example.com",
+    email_verified: true,
+  }).firestore();
+  const unverifiedAdminDb = testEnv.authenticatedContext(ADMIN_UID, {
+    email: ADMIN_EMAIL,
+    email_verified: false,
+  }).firestore();
+  const adminDb = testEnv.authenticatedContext(ADMIN_UID, {
+    email: ADMIN_EMAIL,
+    email_verified: true,
+  }).firestore();
+
+  const adminQuery = (db) => db.collection("adminAiRequests").where("adminUid", "==", ADMIN_UID);
+
+  // Empty admin query must succeed for verified admin
+  await assertSucceeds(adminQuery(adminDb).get());
+
+  // Unauthenticated, regular users, and unverified admin are denied
+  await assertFails(adminQuery(unauthDb).get());
+  await assertFails(adminQuery(readerDb).get());
+  await assertFails(readerDb.collection("adminAiRequests").get());
+  await assertFails(adminQuery(unverifiedAdminDb).get());
+
+  await assertFails(
+    readerDb.collection("adminAiRequests").doc("req_hack").set({
+      type: "question",
+      question: "סכם חדשות",
+      adminEmail: ADMIN_EMAIL,
+      adminUid: OTHER_UID,
+      status: "pending",
+      createdAt: past,
+    })
+  );
+
+  // Verified admin creates a valid question request
+  await assertSucceeds(
+    adminDb.collection("adminAiRequests").doc("req_q1").set({
+      type: "question",
+      question: "מה מצב השרת ומה המודל החדש היום?",
+      articleId: "art_001",
+      articleContext: "כותרת: GPT-5\nמקור: OpenAI",
+      adminEmail: ADMIN_EMAIL,
+      adminUid: ADMIN_UID,
+      status: "pending",
+      createdAt: past,
+    })
+  );
+
+  // Verified admin can list & get own request; reader cannot
+  await assertSucceeds(adminQuery(adminDb).get());
+  await assertSucceeds(adminDb.collection("adminAiRequests").doc("req_q1").get());
+  await assertFails(readerDb.collection("adminAiRequests").doc("req_q1").get());
+
+  // Verified admin can update status/answer cleanly without mutating immutable fields
+  await assertSucceeds(
+    adminDb.collection("adminAiRequests").doc("req_q1").update({
+      status: "done",
+      answer: "השרת תקין לחלוטין.",
+      provider: "Gemini (gemini-3.5-flash-lite)",
+      completedAt: nowish,
+    })
+  );
+
+  // Cannot create action without approved: true
+  await assertFails(
+    adminDb.collection("adminAiRequests").doc("req_act_unapproved").set({
+      type: "action",
+      question: "מחק כתבה",
+      actionType: "delete_article",
+      actionLabel: "מחיקת כתבה",
+      articleId: "art_001",
+      approved: false,
+      adminEmail: ADMIN_EMAIL,
+      adminUid: ADMIN_UID,
+      status: "pending",
+      createdAt: past,
+    })
+  );
+
+  // Cannot create with status != pending or invalid actionType
+  await assertFails(
+    adminDb.collection("adminAiRequests").doc("req_bad_status").set({
+      type: "question",
+      question: "בדיקה",
+      adminEmail: ADMIN_EMAIL,
+      adminUid: ADMIN_UID,
+      status: "done",
+      createdAt: past,
+    })
+  );
+  await assertFails(
+    adminDb.collection("adminAiRequests").doc("req_bad_action").set({
+      type: "action",
+      question: "הרס",
+      actionType: "drop_all",
+      approved: true,
+      adminEmail: ADMIN_EMAIL,
+      adminUid: ADMIN_UID,
+      status: "pending",
+      createdAt: past,
+    })
+  );
+
+  // Valid explicitly approved action request succeeds
+  await assertSucceeds(
+    adminDb.collection("adminAiRequests").doc("req_act_ok").set({
+      type: "action",
+      question: "בדיקת שרת",
+      actionType: "check_server",
+      actionLabel: "בדיקת שרת",
+      approved: true,
+      adminEmail: ADMIN_EMAIL,
+      adminUid: ADMIN_UID,
+      status: "pending",
+      createdAt: past,
+    })
+  );
+
+  // Non-admin cannot delete; verified admin can delete own request
+  await assertFails(readerDb.collection("adminAiRequests").doc("req_q1").delete());
+  await assertSucceeds(adminDb.collection("adminAiRequests").doc("req_q1").delete());
+});
+
+

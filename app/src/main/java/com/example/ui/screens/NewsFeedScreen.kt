@@ -69,6 +69,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -83,6 +84,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.data.LeadStorySelector
 import com.example.data.NewsArticle
 import com.example.data.NewsCategory
 import com.example.data.ReaderInterest
@@ -172,6 +174,30 @@ fun NewsFeedScreen(
     var searchFiltersExpanded by remember { mutableStateOf(hasActiveSearch) }
     var searchFocused by remember { mutableStateOf(false) }
     var pendingHideArticle by remember { mutableStateOf<NewsArticle?>(null) }
+    var leadEvalNowMs by remember(filteredArticles) { mutableStateOf(System.currentTimeMillis()) }
+
+    val duplicateImageArticleIds = remember(filteredArticles) {
+        val seenKeys = mutableSetOf<String>()
+        val dupes = mutableSetOf<String>()
+        for (article in filteredArticles) {
+            val key = com.example.data.ArticleDeduplicator.normalizeImageKey(article.imageUrl)
+            if (key.isNotEmpty()) {
+                if (key in seenKeys) {
+                    dupes.add(article.id)
+                } else {
+                    seenKeys.add(key)
+                }
+            }
+        }
+        dupes
+    }
+
+    LaunchedEffect(Unit) {
+        while (true) {
+            delay(5L * 60L * 1000L)
+            leadEvalNowMs = System.currentTimeMillis()
+        }
+    }
 
     val listState = rememberLazyListState()
     val coroutineScope = rememberCoroutineScope()
@@ -570,10 +596,24 @@ fun NewsFeedScreen(
                             contentAlignment = Alignment.TopCenter,
                         ) {
                             val isWide = maxWidth >= 700.dp
-                            val lead = filteredArticles.first()
-                            val sideHeadlines = filteredArticles.drop(1).take(4)
-                            val asymmetricTrio = filteredArticles.drop(5).take(3)
-                            val remaining = filteredArticles.drop(8)
+                            val leadSelection = remember(filteredArticles, hasActiveSearch, leadEvalNowMs) {
+                                if (hasActiveSearch) {
+                                    com.example.data.LeadSelectionResult(
+                                        lead = filteredArticles.first(),
+                                        rest = filteredArticles.drop(1),
+                                    )
+                                } else {
+                                    LeadStorySelector.selectLeadAndRest(
+                                        articles = filteredArticles,
+                                        nowMs = leadEvalNowMs,
+                                    )
+                                }
+                            }
+                            val lead = leadSelection.lead!!
+                            val feedAfterLead = leadSelection.rest
+                            val sideHeadlines = feedAfterLead.take(4)
+                            val asymmetricTrio = feedAfterLead.drop(4).take(3)
+                            val remaining = feedAfterLead.drop(7)
 
                             LazyColumn(
                                 state = listState,
@@ -687,6 +727,7 @@ fun NewsFeedScreen(
                                         isWide = isWide,
                                         darkMode = darkMode,
                                         leadSaved = isArticleSaved(lead),
+                                        duplicateImageIds = duplicateImageArticleIds,
                                         onArticleClick = onArticleClick,
                                         onSaveLead = { onSaveClick(lead) },
                                         onLongPress = { pendingHideArticle = it },
@@ -701,6 +742,7 @@ fun NewsFeedScreen(
                                             readIds = readIds,
                                             isWide = isWide,
                                             darkMode = darkMode,
+                                            duplicateImageIds = duplicateImageArticleIds,
                                             onArticleClick = onArticleClick,
                                             isArticleSaved = isArticleSaved,
                                             onSaveClick = onSaveClick,
@@ -765,6 +807,7 @@ fun NewsFeedScreen(
                                             isRead = article.id in readIds,
                                             darkMode = darkMode,
                                             saved = isArticleSaved(article),
+                                            forceFallback = article.id in duplicateImageArticleIds,
                                             onClick = { onArticleClick(article) },
                                             onSave = { onSaveClick(article) },
                                             onDismissFromDevice = { onHideArticle(article) },
@@ -896,6 +939,7 @@ private fun SwipeableArticleRow(
     isRead: Boolean,
     darkMode: Boolean,
     saved: Boolean,
+    forceFallback: Boolean = false,
     onClick: () -> Unit,
     onSave: () -> Unit,
     onDismissFromDevice: () -> Unit,
@@ -965,6 +1009,7 @@ private fun SwipeableArticleRow(
                         isRead = isRead,
                         darkMode = darkMode,
                         saved = saved,
+                        forceFallback = forceFallback,
                         onClick = onClick,
                         onSave = onSave,
                         onLongPress = onLongPress,
@@ -985,6 +1030,7 @@ private fun HeroWithHeadlinesSection(
     isWide: Boolean,
     darkMode: Boolean,
     leadSaved: Boolean,
+    duplicateImageIds: Set<String> = emptySet(),
     onArticleClick: (NewsArticle) -> Unit,
     onSaveLead: () -> Unit,
     onLongPress: (NewsArticle) -> Unit,
@@ -1014,6 +1060,8 @@ private fun HeroWithHeadlinesSection(
                 category = lead.categoryEnum,
                 summary = lead.summary,
                 aspectRatio = 16f / 9f,
+                forceFallback = lead.id in duplicateImageIds,
+                seed = lead.id.hashCode(),
             )
             KickerLabel(
                 text = buildString {
@@ -1335,6 +1383,7 @@ private fun AsymmetricTrioSection(
     readIds: Set<String>,
     isWide: Boolean,
     darkMode: Boolean,
+    duplicateImageIds: Set<String> = emptySet(),
     onArticleClick: (NewsArticle) -> Unit,
     isArticleSaved: (NewsArticle) -> Boolean,
     onSaveClick: (NewsArticle) -> Unit,
@@ -1372,6 +1421,8 @@ private fun AsymmetricTrioSection(
                         category = first.categoryEnum,
                         summary = first.summary,
                         aspectRatio = 4f / 3f,
+                        forceFallback = first.id in duplicateImageIds,
+                        seed = first.id.hashCode(),
                     )
                     KickerLabel(
                         text = buildString {
@@ -1450,6 +1501,8 @@ private fun AsymmetricTrioSection(
                             category = article.categoryEnum,
                             summary = article.summary,
                             aspectRatio = 16f / 10f,
+                            forceFallback = article.id in duplicateImageIds,
+                            seed = article.id.hashCode(),
                         )
                         KickerLabel(
                             text = buildString {
@@ -1496,6 +1549,7 @@ private fun EditorialRowStory(
     isRead: Boolean,
     darkMode: Boolean,
     saved: Boolean,
+    forceFallback: Boolean = false,
     onClick: () -> Unit,
     onSave: () -> Unit,
     onLongPress: () -> Unit,
@@ -1554,6 +1608,8 @@ private fun EditorialRowStory(
             summary = article.summary,
             aspectRatio = 4f / 3f,
             showCredit = false,
+            forceFallback = forceFallback,
+            seed = article.id.hashCode(),
             modifier = Modifier.width(106.dp),
         )
     }
