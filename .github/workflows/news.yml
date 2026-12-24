@@ -18,7 +18,7 @@ concurrency:
 jobs:
   fetch-and-publish:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 65
 
     steps:
       - name: Checkout repository
@@ -39,9 +39,37 @@ jobs:
         working-directory: server
         run: npm install --omit=dev --no-audit --no-fund
 
-      - name: Fetch RSS, process with Gemini, save to Firestore & send FCM
+      - name: Fetch RSS, process with Gemini, save to Firestore & send FCM (11 cycles, every 300 seconds)
         working-directory: server
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
-        run: node fetch-news.mjs
+        run: |
+          successes=0
+          failures=0
+          for cycle in $(seq 1 11); do
+            cycle_start=$(date +%s)
+            echo "===== Cycle $cycle/11 started at $(date -u '+%Y-%m-%dT%H:%M:%SZ') UTC ====="
+            if node fetch-news.mjs; then
+              successes=$((successes + 1))
+              echo "Cycle $cycle succeeded. Successes: $successes, failures: $failures"
+            else
+              failures=$((failures + 1))
+              echo "Cycle $cycle failed. Successes: $successes, failures: $failures"
+            fi
+            if [ "$cycle" -lt 11 ]; then
+              elapsed=$(( $(date +%s) - cycle_start ))
+              wait_seconds=$((300 - elapsed))
+              if [ "$wait_seconds" -gt 0 ]; then
+                echo "Waiting ${wait_seconds}s so the next cycle starts 300s after this cycle started."
+                sleep "$wait_seconds"
+              fi
+            fi
+          done
+          echo "===== Finished at $(date -u '+%Y-%m-%dT%H:%M:%SZ') UTC: $successes successes, $failures failures out of 11 cycles ====="
+          if [ "$successes" -gt 0 ]; then
+            exit 0
+          else
+            echo "All 11 cycles failed."
+            exit 1
+          fi
