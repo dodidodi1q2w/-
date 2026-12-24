@@ -152,33 +152,33 @@ data class AdminAiRequest(
         } else {
             null
         }
-
-        @Keep
-        @IgnoreExtraProperties
-        data class AdminAiChat(
-            @DocumentId val id: String = "",
-            val adminUid: String = "",
-            val title: String = "",
-            val lastMessagePreview: String = "",
-            val createdAt: Timestamp? = null,
-            val updatedAt: Timestamp? = null,
-        )
-
-        @Keep
-        @IgnoreExtraProperties
-        data class AdminAiChatMessage(
-            @DocumentId val id: String = "",
-            val role: String = "user",
-            val content: String = "",
-            val status: String = "done",
-            val errorMessage: String = "",
-            val requestId: String = "",
-            val createdAt: Timestamp? = null,
-        )
-
-        data class AdminAiSubmission(
-            val chatId: String,
-            val messageId: String,
-        )
 }
+
+@Keep
+@IgnoreExtraProperties
+data class AdminAiChat(
+    @DocumentId val id: String = "",
+    val adminUid: String = "",
+    val title: String = "",
+    val lastMessagePreview: String = "",
+    val createdAt: Timestamp? = null,
+    val updatedAt: Timestamp? = null,
+)
+
+@Keep
+@IgnoreExtraProperties
+data class AdminAiChatMessage(
+    @DocumentId val id: String = "",
+    val role: String = "user",
+    val content: String = "",
+    val status: String = "done",
+    val errorMessage: String = "",
+    val requestId: String = "",
+    val createdAt: Timestamp? = null,
+)
+
+data class AdminAiSubmission(
+    val chatId: String,
+    val messageId: String,
+)
 

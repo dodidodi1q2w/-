@@ -142,7 +142,7 @@ class PreferencesManager(private val context: Context) {
             ThemeMode.LIGHT.name -> ThemeMode.LIGHT
             ThemeMode.DARK.name -> ThemeMode.DARK
             ThemeMode.AUTO.name -> ThemeMode.AUTO
-            else -> if (prefs[darkModeLegacyKey] == true) ThemeMode.DARK else ThemeMode.AUTO
+            else -> if (prefs[darkModeLegacyKey] == true) ThemeMode.DARK else ThemeMode.LIGHT
         }
     }
 

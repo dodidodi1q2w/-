@@ -1,5 +1,6 @@
 package com.example.ui.screens
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -23,6 +24,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
@@ -84,6 +86,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.data.ARTICLES_PAGE_SIZE
 import com.example.data.LeadStorySelector
 import com.example.data.NewsArticle
 import com.example.data.NewsCategory
@@ -93,10 +96,10 @@ import com.example.data.SearchDateFilter
 import com.example.data.SearchFilterState
 import com.example.ui.components.AccountAvatarMenu
 import com.example.ui.components.ArticleImage
-import com.example.ui.components.BreakingTickerStrip
 import com.example.ui.components.ErrorRetryCard
 import com.example.ui.components.HairlineRule
 import com.example.ui.components.KickerLabel
+import com.example.ui.components.LatestHeadlineRow
 import com.example.ui.components.SectionHeading
 import com.example.ui.components.formatMastheadDateLine
 import com.example.ui.theme.EditorialCorner
@@ -107,7 +110,6 @@ import com.example.ui.theme.EditorialPillCorner
 import com.example.ui.theme.EditorialRankStyle
 import com.example.ui.theme.FrankRuhlLibreFontFamily
 import com.example.ui.theme.categoryAccentColor
-import com.example.ui.theme.categoryTintSurface
 import com.example.viewmodel.DataState
 import com.example.viewmodel.GlossaryEntry
 import com.google.firebase.auth.FirebaseUser
@@ -127,6 +129,7 @@ fun NewsFeedScreen(
     dailyBriefingArticles: List<NewsArticle>,
     mostReadArticles: List<NewsArticle>,
     longReadArticles: List<NewsArticle>,
+    duplicateImageArticleIds: Set<String> = emptySet(),
     glossaryTerms: List<GlossaryEntry>,
     selectedCategory: NewsCategory,
     searchQuery: String,
@@ -164,6 +167,7 @@ fun NewsFeedScreen(
     onClearDeviceCache: () -> Unit,
     onOpenAdminUsers: () -> Unit,
     onSignOut: () -> Unit,
+    listState: LazyListState = rememberLazyListState(),
 ) {
     val dateLine = remember { formatMastheadDateLine() }
     val weeklyCount = readingProgress.readArticleIdsThisWeek.size
@@ -176,22 +180,6 @@ fun NewsFeedScreen(
     var pendingHideArticle by remember { mutableStateOf<NewsArticle?>(null) }
     var leadEvalNowMs by remember(filteredArticles) { mutableStateOf(System.currentTimeMillis()) }
 
-    val duplicateImageArticleIds = remember(filteredArticles) {
-        val seenKeys = mutableSetOf<String>()
-        val dupes = mutableSetOf<String>()
-        for (article in filteredArticles) {
-            val key = com.example.data.ArticleDeduplicator.normalizeImageKey(article.imageUrl)
-            if (key.isNotEmpty()) {
-                if (key in seenKeys) {
-                    dupes.add(article.id)
-                } else {
-                    seenKeys.add(key)
-                }
-            }
-        }
-        dupes
-    }
-
     LaunchedEffect(Unit) {
         while (true) {
             delay(5L * 60L * 1000L)
@@ -199,7 +187,6 @@ fun NewsFeedScreen(
         }
     }
 
-    val listState = rememberLazyListState()
     val coroutineScope = rememberCoroutineScope()
 
     // Automatically trigger next 20-article Firestore page when nearing the bottom
@@ -228,11 +215,6 @@ fun NewsFeedScreen(
             modifier = Modifier.fillMaxWidth(),
         ) {
             Column {
-                // Subtle top editorial accent bar
-                HorizontalDivider(
-                    thickness = 3.dp,
-                    color = categoryAccentColor(selectedCategory, darkMode),
-                )
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -356,10 +338,10 @@ fun NewsFeedScreen(
                         singleLine = true,
                         shape = EditorialPillCorner,
                         colors = OutlinedTextFieldDefaults.colors(
-                            focusedContainerColor = MaterialTheme.colorScheme.surfaceVariant,
-                            unfocusedContainerColor = MaterialTheme.colorScheme.surfaceVariant,
-                            focusedBorderColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.55f),
-                            unfocusedBorderColor = Color.Transparent,
+                            focusedContainerColor = MaterialTheme.colorScheme.surface,
+                            unfocusedContainerColor = MaterialTheme.colorScheme.surface,
+                            focusedBorderColor = MaterialTheme.colorScheme.onBackground,
+                            unfocusedBorderColor = MaterialTheme.colorScheme.outline,
                         ),
                         modifier = Modifier
                             .fillMaxWidth()
@@ -383,8 +365,9 @@ fun NewsFeedScreen(
                             SearchDateFilter.entries.forEach { df ->
                                 val selected = searchFilterState.dateFilter == df
                                 Surface(
-                                    color = if (selected) MaterialTheme.colorScheme.onBackground else MaterialTheme.colorScheme.surfaceVariant,
+                                    color = if (selected) MaterialTheme.colorScheme.onBackground else MaterialTheme.colorScheme.surface,
                                     shape = EditorialPillCorner,
+                                    border = if (selected) null else BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
                                     tonalElevation = 0.dp,
                                     modifier = Modifier
                                         .heightIn(min = 48.dp)
@@ -410,8 +393,9 @@ fun NewsFeedScreen(
                             availableSources.take(10).forEach { source ->
                                 val selected = searchFilterState.sourceFilter == source
                                 Surface(
-                                    color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant,
+                                    color = if (selected) MaterialTheme.colorScheme.onBackground else MaterialTheme.colorScheme.surface,
                                     shape = EditorialPillCorner,
+                                    border = if (selected) null else BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
                                     tonalElevation = 0.dp,
                                     modifier = Modifier
                                         .heightIn(min = 48.dp)
@@ -427,7 +411,7 @@ fun NewsFeedScreen(
                                             style = MaterialTheme.typography.labelMedium.copy(
                                                 fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
                                             ),
-                                            color = if (selected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                            color = if (selected) MaterialTheme.colorScheme.background else MaterialTheme.colorScheme.onSurface,
                                         )
                                     }
                                 }
@@ -455,8 +439,9 @@ fun NewsFeedScreen(
                                 }
                                 chipItems.forEach { term ->
                                     Surface(
-                                        color = MaterialTheme.colorScheme.surfaceVariant,
+                                        color = MaterialTheme.colorScheme.surface,
                                         shape = EditorialPillCorner,
+                                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
                                         tonalElevation = 0.dp,
                                         modifier = Modifier
                                             .heightIn(min = 48.dp)
@@ -511,10 +496,9 @@ fun NewsFeedScreen(
             }
         }
 
-        // Static, spacious, high-contrast breaking headline banner (ZERO scrolling/smearing)
-        BreakingTickerStrip(
-            headlines = breakingHeadlines,
-            darkMode = darkMode,
+        // Minimal clean white "הכי חדש" row (zero red TV banner, zero live dot)
+        LatestHeadlineRow(
+            article = breakingHeadlines.firstOrNull(),
             onHeadlineClick = onArticleClick,
         )
 
@@ -549,6 +533,7 @@ fun NewsFeedScreen(
                                 Surface(
                                     color = MaterialTheme.colorScheme.surfaceVariant,
                                     shape = EditorialPanelCorner,
+                                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.5f)),
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .height(if (index == 0) 220.dp else 92.dp),
@@ -823,7 +808,7 @@ fun NewsFeedScreen(
                                                         modifier = Modifier.size(18.dp),
                                                     )
                                                     Text(
-                                                        text = "טוען 20 כתבות נוספות",
+                                                        text = "טוען $ARTICLES_PAGE_SIZE כתבות נוספות",
                                                         style = MaterialTheme.typography.bodySmall,
                                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                                     )
@@ -1036,7 +1021,6 @@ private fun HeroWithHeadlinesSection(
                 .testTag("lead_article_card"),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            HorizontalDivider(thickness = 3.dp, color = leadAccent)
             ArticleImage(
                 imageUrl = lead.imageUrl,
                 contentDescription = lead.title,
@@ -1046,6 +1030,8 @@ private fun HeroWithHeadlinesSection(
                 aspectRatio = 16f / 9f,
                 forceFallback = lead.id in duplicateImageIds,
                 seed = lead.id.hashCode(),
+                maxWidthPx = 960,
+                maxHeightPx = 540,
             )
             KickerLabel(
                 text = buildString {
@@ -1158,6 +1144,10 @@ private fun HeroWithHeadlinesSection(
                         summary = article.summary,
                         aspectRatio = 4f / 3f,
                         showCredit = false,
+                        forceFallback = article.id in duplicateImageIds,
+                        seed = article.id.hashCode(),
+                        maxWidthPx = 320,
+                        maxHeightPx = 240,
                         modifier = Modifier.width(92.dp),
                     )
                 }
@@ -1207,7 +1197,6 @@ private fun CategoryTabStrip(
     ) {
         NewsCategory.entries.forEach { category ->
             val selected = category == selectedCategory
-            val accent = categoryAccentColor(category, darkMode)
             Column(
                 modifier = Modifier
                     .heightIn(min = 48.dp)
@@ -1222,17 +1211,17 @@ private fun CategoryTabStrip(
                     style = MaterialTheme.typography.labelLarge.copy(
                         fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
                     ),
-                    color = if (selected) accent else MaterialTheme.colorScheme.onSurfaceVariant,
+                    color = if (selected) MaterialTheme.colorScheme.onBackground else MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,
                 )
                 Spacer(Modifier.height(6.dp))
                 Box(
                     modifier = Modifier
                         .width(28.dp)
-                        .height(3.dp)
+                        .height(2.dp)
                         .background(
-                            if (selected) accent
-                            else MaterialTheme.colorScheme.surface
+                            if (selected) MaterialTheme.colorScheme.onBackground
+                            else Color.Transparent
                         )
                 )
             }
@@ -1248,8 +1237,9 @@ private fun InterestOnboardingStrip(
     onDone: () -> Unit,
 ) {
     Surface(
-        color = MaterialTheme.colorScheme.surfaceVariant,
+        color = MaterialTheme.colorScheme.surface,
         shape = EditorialPanelCorner,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
         tonalElevation = 0.dp,
         modifier = Modifier.fillMaxWidth(),
     ) {
@@ -1281,6 +1271,7 @@ private fun InterestOnboardingStrip(
                     Surface(
                         color = if (isSelected) MaterialTheme.colorScheme.onBackground else MaterialTheme.colorScheme.surface,
                         shape = EditorialPillCorner,
+                        border = if (isSelected) null else BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
                         tonalElevation = 0.dp,
                         modifier = Modifier
                             .heightIn(min = 48.dp)
@@ -1313,8 +1304,9 @@ private fun ContinueReadingStrip(
     onClick: () -> Unit,
 ) {
     Surface(
-        color = MaterialTheme.colorScheme.surfaceVariant,
+        color = MaterialTheme.colorScheme.surface,
         shape = EditorialCorner,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
         tonalElevation = 0.dp,
         modifier = Modifier
             .fillMaxWidth()
@@ -1407,6 +1399,8 @@ private fun AsymmetricTrioSection(
                         aspectRatio = 4f / 3f,
                         forceFallback = first.id in duplicateImageIds,
                         seed = first.id.hashCode(),
+                        maxWidthPx = 720,
+                        maxHeightPx = 540,
                     )
                     KickerLabel(
                         text = buildString {
@@ -1450,6 +1444,7 @@ private fun AsymmetricTrioSection(
                             isRead = article.id in readIds,
                             darkMode = darkMode,
                             saved = isArticleSaved(article),
+                            forceFallback = article.id in duplicateImageIds,
                             onClick = { onArticleClick(article) },
                             onSave = { onSaveClick(article) },
                             onLongPress = { onLongPress(article) },
@@ -1487,6 +1482,8 @@ private fun AsymmetricTrioSection(
                             aspectRatio = 16f / 10f,
                             forceFallback = article.id in duplicateImageIds,
                             seed = article.id.hashCode(),
+                            maxWidthPx = 720,
+                            maxHeightPx = 450,
                         )
                         KickerLabel(
                             text = buildString {
@@ -1515,6 +1512,7 @@ private fun AsymmetricTrioSection(
                         isRead = isRead,
                         darkMode = darkMode,
                         saved = isArticleSaved(article),
+                        forceFallback = article.id in duplicateImageIds,
                         onClick = { onArticleClick(article) },
                         onSave = { onSaveClick(article) },
                         onLongPress = { onLongPress(article) },
@@ -1594,6 +1592,8 @@ private fun EditorialRowStory(
             showCredit = false,
             forceFallback = forceFallback,
             seed = article.id.hashCode(),
+            maxWidthPx = 320,
+            maxHeightPx = 240,
             modifier = Modifier.width(106.dp),
         )
     }
@@ -1610,11 +1610,10 @@ private fun MostReadBlock(
         modifier = Modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        HorizontalDivider(thickness = 2.dp, color = categoryAccentColor(NewsCategory.AI, darkMode))
         SectionHeading(
             title = "הנקראים ביותר",
             subtitle = "דירוג עורכים",
-            accentColor = categoryAccentColor(NewsCategory.AI, darkMode),
+            accentColor = MaterialTheme.colorScheme.onBackground,
         )
         articles.forEachIndexed { index, article ->
             val accent = categoryAccentColor(article.categoryEnum, darkMode)
@@ -1677,16 +1676,14 @@ private fun LongReadBlock(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(EditorialPanelCorner)
-            .background(categoryTintSurface(NewsCategory.MODELS, darkMode))
-            .padding(vertical = 16.dp, horizontal = 14.dp),
+            .background(MaterialTheme.colorScheme.surface)
+            .padding(vertical = 4.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
-        HorizontalDivider(thickness = 2.dp, color = categoryAccentColor(NewsCategory.MODELS, darkMode))
         SectionHeading(
             title = "המבט הארוך",
             subtitle = "קריאת עומק",
-            accentColor = categoryAccentColor(NewsCategory.MODELS, darkMode),
+            accentColor = MaterialTheme.colorScheme.onBackground,
         )
         val chunkSize = if (isWide) 2 else 1
         articles.chunked(chunkSize).forEachIndexed { rowIdx, row ->
@@ -1753,7 +1750,6 @@ private fun GlossaryBlock(
         modifier = Modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        HorizontalDivider(thickness = 2.dp, color = MaterialTheme.colorScheme.onBackground)
         SectionHeading(title = "מילון המונחים", subtitle = "${terms.size} מונחים שנאספו")
         shown.forEachIndexed { idx, entry ->
             if (idx > 0) HairlineRule()
@@ -1866,8 +1862,9 @@ private fun EmptyEditionState(
         contentAlignment = Alignment.Center,
     ) {
         Surface(
-            color = MaterialTheme.colorScheme.surfaceVariant,
+            color = MaterialTheme.colorScheme.surface,
             shape = EditorialPanelCorner,
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
             tonalElevation = 0.dp,
             modifier = Modifier
                 .fillMaxWidth()
@@ -1911,7 +1908,7 @@ private fun EmptyEditionState(
                         isOffline && !hasAnyArticles -> "אין כתבות שמורות במטמון. התחברו ל-Wi‑Fi או לרשת הסלולרית ולחצו על ניסיון חוזר."
                         isSearching -> "נסו מילה קצרה יותר או נקו את החיפוש כדי לחזור לגיליון."
                         hasAnyArticles -> "ניתן לחזור למדור הכול כדי לקרוא את יתר הידיעות העדכניות."
-                        else -> "לחצו על רענון או משכו למטה כדי לטעון את 20 הכתבות העדכניות מהשרת."
+                        else -> "לחצו על רענון או משכו למטה כדי לטעון את $ARTICLES_PAGE_SIZE הכתבות העדכניות מהשרת."
                     },
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -1946,7 +1943,7 @@ private fun OfflineCacheBanner(
     onRetry: () -> Unit,
 ) {
     Surface(
-        color = MaterialTheme.colorScheme.surfaceVariant,
+        color = MaterialTheme.colorScheme.surface,
         tonalElevation = 0.dp,
         modifier = Modifier
             .fillMaxWidth()
@@ -2011,18 +2008,16 @@ private fun NewSinceLastVisitBlock(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(EditorialPanelCorner)
             .background(bg)
-            .padding(horizontal = 16.dp, vertical = 14.dp)
+            .padding(vertical = 4.dp)
             .testTag("new_since_last_visit_section"),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        HorizontalDivider(thickness = 2.dp, color = accent)
         // Intentionally shows NO article count or numeric badge per user request
         SectionHeading(
             title = "מה חדש מאז שנכנסת",
             subtitle = "עדכונים אחרונים",
-            accentColor = accent,
+            accentColor = MaterialTheme.colorScheme.onBackground,
         )
         articles.forEachIndexed { idx, article ->
             val isRead = article.id in readIds
@@ -2089,23 +2084,18 @@ private fun DailyBriefingCard(
     darkMode: Boolean,
     onArticleClick: (NewsArticle) -> Unit,
 ) {
-    val accent = categoryAccentColor(NewsCategory.AI, darkMode)
-    val bg = categoryTintSurface(NewsCategory.TOOLS, darkMode)
-
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(EditorialPanelCorner)
-            .background(bg)
-            .padding(horizontal = 14.dp, vertical = 10.dp)
+            .background(MaterialTheme.colorScheme.surface)
+            .padding(vertical = 4.dp)
             .testTag("daily_briefing_card"),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        HorizontalDivider(thickness = 2.dp, color = accent)
         SectionHeading(
             title = "חידושי היום ותקציר המהדורה",
             subtitle = "הכותרות והמחקרים הבולטים",
-            accentColor = accent,
+            accentColor = MaterialTheme.colorScheme.onBackground,
         )
         articles.forEachIndexed { idx, article ->
             val itemAccent = categoryAccentColor(article.categoryEnum, darkMode)

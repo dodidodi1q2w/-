@@ -1,5 +1,6 @@
 package com.example.ui.screens
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -84,7 +85,7 @@ fun AuthScreen(
                 .padding(horizontal = 28.dp, vertical = 28.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            HorizontalDivider(thickness = 4.dp, color = MaterialTheme.colorScheme.primary)
+            HorizontalDivider(thickness = 1.dp, color = MaterialTheme.colorScheme.onBackground)
             Spacer(Modifier.height(18.dp))
 
             Text(
@@ -141,15 +142,16 @@ fun AuthScreen(
 
             if (errorMessage != null) {
                 Surface(
-                    color = MaterialTheme.colorScheme.primaryContainer,
+                    color = MaterialTheme.colorScheme.surface,
                     shape = EditorialCorner,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
                     tonalElevation = 0.dp,
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Text(
                         text = errorMessage.orEmpty(),
                         style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                        color = MaterialTheme.colorScheme.error,
                         textAlign = TextAlign.Center,
                         modifier = Modifier
                             .fillMaxWidth()

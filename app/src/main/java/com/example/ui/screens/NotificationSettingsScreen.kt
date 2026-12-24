@@ -2,6 +2,7 @@ package com.example.ui.screens
 
 import android.app.TimePickerDialog
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -188,8 +189,9 @@ fun NotificationSettingsScreen(
                                 color = MaterialTheme.colorScheme.onBackground,
                             )
                             Surface(
-                                color = MaterialTheme.colorScheme.surfaceVariant,
+                                color = MaterialTheme.colorScheme.surface,
                                 shape = EditorialCorner,
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
                                 tonalElevation = 0.dp,
                                 modifier = Modifier.fillMaxWidth(),
                             ) {
@@ -232,8 +234,9 @@ fun NotificationSettingsScreen(
                                 )
                             }
                             Surface(
-                                color = MaterialTheme.colorScheme.surfaceVariant,
+                                color = MaterialTheme.colorScheme.surface,
                                 shape = EditorialCorner,
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
                                 tonalElevation = 0.dp,
                                 modifier = Modifier.fillMaxWidth(),
                             ) {
@@ -279,9 +282,10 @@ fun NotificationSettingsScreen(
                                     color = if (selected) {
                                         MaterialTheme.colorScheme.onBackground
                                     } else {
-                                        MaterialTheme.colorScheme.surfaceVariant
+                                        MaterialTheme.colorScheme.surface
                                     },
                                     shape = EditorialPillCorner,
+                                    border = if (selected) null else BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
                                     tonalElevation = 0.dp,
                                     modifier = Modifier
                                         .heightIn(min = 48.dp)
@@ -333,8 +337,9 @@ fun NotificationSettingsScreen(
                         )
 
                         Surface(
-                            color = MaterialTheme.colorScheme.surfaceVariant,
+                            color = MaterialTheme.colorScheme.surface,
                             shape = EditorialPanelCorner,
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
                             tonalElevation = 0.dp,
                             modifier = Modifier.fillMaxWidth(),
                         ) {
@@ -765,10 +770,9 @@ private fun EditorialSegmentOption(
     modifier: Modifier = Modifier,
 ) {
     Surface(
-        color = if (selected) MaterialTheme.colorScheme.surface else MaterialTheme.colorScheme.surfaceVariant,
+        color = if (selected) MaterialTheme.colorScheme.onBackground else MaterialTheme.colorScheme.surface,
         shape = RoundedCornerShape(9.dp),
         tonalElevation = 0.dp,
-        shadowElevation = if (selected) 1.dp else 0.dp,
         modifier = modifier
             .height(48.dp)
             .clip(RoundedCornerShape(9.dp))
@@ -781,7 +785,7 @@ private fun EditorialSegmentOption(
                     fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
                 ),
                 color = if (selected) {
-                    MaterialTheme.colorScheme.onBackground
+                    MaterialTheme.colorScheme.background
                 } else {
                     MaterialTheme.colorScheme.onSurfaceVariant
                 },
@@ -852,8 +856,9 @@ private fun QuietTimeButton(
     modifier: Modifier = Modifier,
 ) {
     Surface(
-        color = MaterialTheme.colorScheme.surfaceVariant,
+        color = MaterialTheme.colorScheme.surface,
         shape = EditorialCorner,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
         tonalElevation = 0.dp,
         modifier = modifier
             .height(48.dp)

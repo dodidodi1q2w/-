@@ -26,7 +26,7 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.tasks.await
 
 const val ADMIN_EMAIL = "d0527102665@gmail.com"
-const val ARTICLES_PAGE_SIZE = 20
+const val ARTICLES_PAGE_SIZE = 12
 const val COMMENTS_PAGE_SIZE = 20
 const val COMMENT_MAX_LENGTH = 1000
 const val REPORT_DETAILS_MAX_LENGTH = 500
@@ -48,7 +48,7 @@ data class CommentsPageResult(
  * Cloud repository backed by the provisioned named Firestore database (Spark free tier).
  *
  * Cost-optimized for 200+ users:
- * - Loads articles in pages of 20 with `startAfter(publishedAtMs)`.
+ * - Loads articles in pages of 12 with `startAfter(publishedAtMs)`.
  * - NEVER loads all historical articles at once.
  * - Client never creates/modifies/deletes `/articles`.
  * - User profiles stored in `/users/{uid}` (no passwords, no location); list is admin-only.

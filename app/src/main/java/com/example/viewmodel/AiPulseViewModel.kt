@@ -42,13 +42,17 @@ import com.google.firebase.Firebase
 import com.google.firebase.auth.auth
 import com.google.firebase.firestore.DocumentSnapshot
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.debounce
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
@@ -77,7 +81,7 @@ private const val CACHE_STALE_MS = 10L * 60L * 1000L        // 10 minutes
 /**
  * Spark-optimized ViewModel designed for 200+ users:
  * - Cache-first startup (reads local JSON cache immediately; auto-prunes >30 days or >300 items).
- * - Paginates Firestore `/articles` strictly 20 items at a time using `startAfter(publishedAtMs)`.
+ * - Paginates Firestore `/articles` strictly 12 items at a time using `startAfter(publishedAtMs)`.
  * - Supports device-only hide/delete (with undo) and full local cache wipe without touching Firestore.
  * - Throttles `users/{uid}.lastSeen` updates (max once every 30 minutes).
  * - Gates `/users` listing strictly to admin `d0527102665@gmail.com`.
@@ -93,7 +97,11 @@ class AiPulseViewModel(application: Application) : AndroidViewModel(application)
     private var adminAiListenerJob: Job? = null
     private var adminAiChatsListenerJob: Job? = null
     private var adminAiMessagesListenerJob: Job? = null
+    private var firstPageFetchJob: Job? = null
+    private var cacheLoadJob: Job? = null
     private var activeUserId: String? = null
+    private var cacheLoadCompleted = false
+    private var userRequestedNewAdminAiChat = false
 
     private var rawArticles: List<NewsArticle> = emptyList()
     private var hiddenIds: Set<String> = emptySet()
@@ -112,7 +120,7 @@ class AiPulseViewModel(application: Application) : AndroidViewModel(application)
     val lastSyncedFullLabel: StateFlow<String> = _lastSyncedFullLabel.asStateFlow()
 
     val themeMode: StateFlow<ThemeMode> = prefs.themeModeFlow
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), ThemeMode.AUTO)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), ThemeMode.LIGHT)
 
     val textScale: StateFlow<TextScaleOption> = prefs.textScaleFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), TextScaleOption.NORMAL)
@@ -231,20 +239,26 @@ class AiPulseViewModel(application: Application) : AndroidViewModel(application)
             .filter { it.isNotBlank() }
             .distinct()
             .sorted()
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    }.flowOn(Dispatchers.Default)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    @OptIn(FlowPreview::class)
+    private val debouncedSearchQuery = _searchQuery
+        .debounce { query -> if (query.isBlank()) 0L else 160L }
 
     val searchSuggestions: StateFlow<List<String>> = combine(
         _articlesState,
-        _searchQuery,
+        debouncedSearchQuery,
     ) { state, query ->
         val list = (state as? DataState.Success)?.data.orEmpty()
         SmartNewsSearch.generateSuggestions(list, query)
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    }.flowOn(Dispatchers.Default)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val filteredArticles: StateFlow<List<NewsArticle>> = combine(
         _articlesState,
         _selectedCategory,
-        _searchQuery,
+        debouncedSearchQuery,
         _searchFilterState,
     ) { state, category, rawQuery, filters ->
         val list = (state as? DataState.Success)?.data.orEmpty()
@@ -259,7 +273,8 @@ class AiPulseViewModel(application: Application) : AndroidViewModel(application)
             rawQuery = rawQuery,
             filterState = filters,
         )
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    }.flowOn(Dispatchers.Default)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     // New articles published since the user's previous visit (strictly newest-first, no counters shown)
     val newSinceLastVisitArticles: StateFlow<List<NewsArticle>> = combine(
@@ -272,7 +287,8 @@ class AiPulseViewModel(application: Application) : AndroidViewModel(application)
             val list = (state as? DataState.Success)?.data.orEmpty()
             list.filter { it.publishedAtMs > prevVisitMs }
         }
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    }.flowOn(Dispatchers.Default)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     // Related articles derived purely from already-loaded/cached articles (zero extra Firestore reads)
     val relatedArticles: StateFlow<List<NewsArticle>> = combine(
@@ -289,7 +305,8 @@ class AiPulseViewModel(application: Application) : AndroidViewModel(application)
                 maxCount = 3,
             )
         }
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    }.flowOn(Dispatchers.Default)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     private val _dailyBriefingArticles = MutableStateFlow<List<NewsArticle>>(emptyList())
     val dailyBriefingArticles: StateFlow<List<NewsArticle>> = _dailyBriefingArticles.asStateFlow()
@@ -302,6 +319,9 @@ class AiPulseViewModel(application: Application) : AndroidViewModel(application)
 
     private val _longReadArticles = MutableStateFlow<List<NewsArticle>>(emptyList())
     val longReadArticles: StateFlow<List<NewsArticle>> = _longReadArticles.asStateFlow()
+
+    private val _duplicateImageArticleIds = MutableStateFlow<Set<String>>(emptySet())
+    val duplicateImageArticleIds: StateFlow<Set<String>> = _duplicateImageArticleIds.asStateFlow()
 
     val glossaryTerms: StateFlow<List<GlossaryEntry>> = _articlesState.map { state ->
         val list = (state as? DataState.Success)?.data.orEmpty()
@@ -320,7 +340,8 @@ class AiPulseViewModel(application: Application) : AndroidViewModel(application)
             }
         }
         seen.values.toList()
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    }.flowOn(Dispatchers.Default)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
@@ -337,14 +358,20 @@ class AiPulseViewModel(application: Application) : AndroidViewModel(application)
     }
 
     init {
-        ensureNotificationChannels(context)
-        try {
-            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
-            cm.registerDefaultNetworkCallback(networkCallback)
-            networkCallbackRegistered = true
-        } catch (_: Exception) {
-        }
-        viewModelScope.launch {
+        // 1. Immediately read local cache off the main thread so cached articles render on open
+        //    without waiting for auth, settings DataStore, or notification setup.
+        loadLocalCacheImmediately()
+
+        // 2. Defer non-critical initializations (network callback, channels, FCM topic sync) until after first frame.
+        viewModelScope.launch(Dispatchers.IO) {
+            delay(350L)
+            try {
+                val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+                cm.registerDefaultNetworkCallback(networkCallback)
+                networkCallbackRegistered = true
+            } catch (_: Exception) {
+            }
+            ensureNotificationChannels(context)
             val snapshot = prefs.readSnapshotSettings()
             syncFcmTopics(
                 newsEnabled = snapshot.newsTopicEnabled,
@@ -395,13 +422,24 @@ class AiPulseViewModel(application: Application) : AndroidViewModel(application)
         val uid = user.uid
         _isOffline.value = !isNetworkAvailable()
         if (activeUserId == uid && _articlesState.value is DataState.Success) {
-            maybeSyncUserProfile(force = false)
+            refreshFromCloudIfNeeded()
+            viewModelScope.launch(Dispatchers.IO) {
+                delay(400L)
+                maybeSyncUserProfile(force = false)
+            }
             return
+        }
+        if (activeUserId != null && activeUserId != uid) {
+            detachUserSession()
         }
         activeUserId = uid
 
-        maybeSyncUserProfile(force = false)
+        // Kick off cloud refresh immediately (cache already started loading in init) without waiting for profile sync
         loadInitialArticlesCacheFirst()
+        viewModelScope.launch(Dispatchers.IO) {
+            delay(400L)
+            maybeSyncUserProfile(force = false)
+        }
 
         favoritesListenerJob?.cancel()
         favoritesListenerJob = viewModelScope.launch {
@@ -440,7 +478,9 @@ class AiPulseViewModel(application: Application) : AndroidViewModel(application)
                     .collect { chats ->
                         _adminAiChats.value = chats
                         val selected = _selectedAdminAiChatId.value
-                        if (selected == null || chats.none { it.id == selected }) {
+                        val selectedMissing = selected != null && chats.none { it.id == selected }
+                        val shouldAutoSelectInitial = selected == null && !userRequestedNewAdminAiChat
+                        if (selectedMissing || shouldAutoSelectInitial) {
                             selectAdminAiChat(chats.firstOrNull()?.id)
                         }
                     }
@@ -525,54 +565,97 @@ class AiPulseViewModel(application: Application) : AndroidViewModel(application)
         val deep = visible.filter { it.readTimeMinutes >= 3 || it.bodyMarkdown.length >= 600 }
         val longRead = (if (deep.isNotEmpty()) deep else visible).take(4)
 
+        val seenImgKeys = mutableSetOf<String>()
+        val dupImgIds = mutableSetOf<String>()
+        for (article in visible) {
+            val key = ArticleDeduplicator.normalizeImageKey(article.imageUrl)
+            if (key.isNotEmpty()) {
+                if (!seenImgKeys.add(key)) dupImgIds.add(article.id)
+            }
+        }
+
         withContext(Dispatchers.Main.immediate) {
             _breakingHeadlines.value = breaking
             _dailyBriefingArticles.value = briefing
             _mostReadArticles.value = mostRead
             _longReadArticles.value = longRead
+            _duplicateImageArticleIds.value = dupImgIds
             _articlesState.value = DataState.Success(visible)
             _lastUpdatedLabel.value = updatedLabel
             _lastSyncedFullLabel.value = syncedFullLabel
         }
     }
 
-    private fun loadInitialArticlesCacheFirst() {
-        viewModelScope.launch {
-            if (!visitRotatedThisSession) {
-                visitRotatedThisSession = true
-                val prevVisit = prefs.readAndRotateLastVisitMs()
-                _previousVisitAtMs.value = prevVisit
-            }
-
+    private fun loadLocalCacheImmediately() {
+        if (cacheLoadJob != null) return
+        cacheLoadJob = viewModelScope.launch {
             val cached = withContext(Dispatchers.IO) { cache.load() }
-            rawArticles = cached.articles
-            hiddenIds = cached.hiddenIds
-            lastSyncedAtMs = cached.lastSyncedAtMs
-            lastCursorMs = rawArticles.minOfOrNull { it.publishedAtMs }
+            if (rawArticles.isEmpty()) {
+                rawArticles = cached.articles
+                hiddenIds = cached.hiddenIds
+                lastSyncedAtMs = cached.lastSyncedAtMs
+                lastCursorMs = rawArticles.minOfOrNull { it.publishedAtMs }
+            }
+            cacheLoadCompleted = true
 
             if (cached.recoveredFromCorrupt) {
                 _statusBanner.value = "המטמון המקומי שוחזר אוטומטית. נטענות כתבות מעודכנות."
             }
 
             val visibleCached = rawArticles.filter { it.id !in hiddenIds }
+            if (visibleCached.isNotEmpty()) {
+                publishVisibleArticles(rawArticles, hiddenIds, lastSyncedAtMs)
+            }
+        }
+    }
+
+    private fun refreshFromCloudIfNeeded() {
+        viewModelScope.launch {
+            val networkReady = isNetworkAvailable()
+            _isOffline.value = !networkReady
+            if (!networkReady) return@launch
+            val lastFetch = withContext(Dispatchers.IO) { prefs.readLastFeedFetchMs() }
+            val isStale = System.currentTimeMillis() - lastFetch >= CACHE_STALE_MS
+            val hasVisible = rawArticles.any { it.id !in hiddenIds }
+            if (!hasVisible || isStale) {
+                fetchFirstPageFromCloud(showRefreshSpinner = false)
+            }
+        }
+    }
+
+    private fun loadInitialArticlesCacheFirst() {
+        viewModelScope.launch {
+            // Join the in-flight init cache read instead of reading disk twice
+            if (!cacheLoadCompleted) {
+                loadLocalCacheImmediately()
+                cacheLoadJob?.join()
+            }
+
+            val visibleCached = rawArticles.any { it.id !in hiddenIds }
             val networkReady = isNetworkAvailable()
             _isOffline.value = !networkReady
 
-            if (visibleCached.isNotEmpty()) {
-                publishVisibleArticles(rawArticles, hiddenIds, lastSyncedAtMs)
-            } else if (!networkReady) {
+            if (!visibleCached && !networkReady) {
                 _articlesState.value = DataState.Error(
                     "אין חיבור לאינטרנט כרגע.\nהמכשיר מנותק ואין כתבות שמורות במטמון. התחברו לרשת ונסו שוב."
                 )
                 return@launch
-            } else {
+            } else if (!visibleCached) {
                 _articlesState.value = DataState.Loading
             }
 
-            val lastFetch = prefs.readLastFeedFetchMs()
+            // Refresh silently in background if empty or stale
+            val lastFetch = withContext(Dispatchers.IO) { prefs.readLastFeedFetchMs() }
             val isStale = System.currentTimeMillis() - lastFetch >= CACHE_STALE_MS
-            if (networkReady && (cached.recoveredFromCorrupt || visibleCached.isEmpty() || isStale)) {
+            if (networkReady && (!visibleCached || isStale)) {
                 fetchFirstPageFromCloud(showRefreshSpinner = false)
+            }
+
+            // Rotate "what's new since last visit" AFTER cache is already visible on screen
+            if (!visitRotatedThisSession) {
+                visitRotatedThisSession = true
+                val prevVisit = withContext(Dispatchers.IO) { prefs.readAndRotateLastVisitMs() }
+                _previousVisitAtMs.value = prevVisit
             }
         }
     }
@@ -596,7 +679,12 @@ class AiPulseViewModel(application: Application) : AndroidViewModel(application)
     }
 
     private fun fetchFirstPageFromCloud(showRefreshSpinner: Boolean) {
-        viewModelScope.launch {
+        // Deduplicate in-flight first-page requests so init/foreground/refresh never double-query Firestore
+        if (firstPageFetchJob?.isActive == true) {
+            if (showRefreshSpinner) _isRefreshing.value = true
+            return
+        }
+        firstPageFetchJob = viewModelScope.launch {
             if (showRefreshSpinner) _isRefreshing.value = true
             val res = repository.fetchLatestArticlesPage(pageSize = ARTICLES_PAGE_SIZE)
             res.onSuccess { page ->
@@ -610,7 +698,7 @@ class AiPulseViewModel(application: Application) : AndroidViewModel(application)
                 }
                 lastCursorMs = rawArticles.minOfOrNull { it.publishedAtMs }
                 _hasMoreArticles.value = page.hasMore
-                prefs.markFeedFetched(lastSyncedAtMs)
+                withContext(Dispatchers.IO) { prefs.markFeedFetched(lastSyncedAtMs) }
                 publishVisibleArticles(rawArticles, hiddenIds, lastSyncedAtMs)
             }.onFailure {
                 val networkNow = isNetworkAvailable()
@@ -840,6 +928,8 @@ class AiPulseViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun detachUserSession() {
+        firstPageFetchJob?.cancel()
+        firstPageFetchJob = null
         favoritesListenerJob?.cancel()
         favoritesListenerJob = null
         adminAiListenerJob?.cancel()
@@ -852,6 +942,7 @@ class AiPulseViewModel(application: Application) : AndroidViewModel(application)
         commentsFetchJob = null
         activeUserId = null
         activeCommentArticleId = null
+        userRequestedNewAdminAiChat = false
         commentsCache.clear()
         _favoritesState.value = DataState.Loading
         _adminUsersState.value = DataState.Loading
@@ -936,6 +1027,7 @@ class AiPulseViewModel(application: Application) : AndroidViewModel(application)
                 article = article,
             )
             res.onSuccess { submission ->
+                userRequestedNewAdminAiChat = false
                 _selectedAdminAiChatId.value = submission.chatId
                 observeSelectedAdminAiChat(submission.chatId)
                 onSubmitted?.invoke()
@@ -950,7 +1042,17 @@ class AiPulseViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun selectAdminAiChat(chatId: String?) {
-        val validId = chatId?.takeIf { id -> _adminAiChats.value.any { it.id == id } }
+        if (chatId == null) {
+            userRequestedNewAdminAiChat = true
+            _selectedAdminAiChatId.value = null
+            observeSelectedAdminAiChat(null)
+            return
+        }
+        val validId = chatId.takeIf { id -> _adminAiChats.value.any { it.id == id } }
+        userRequestedNewAdminAiChat = false
+        if (validId == _selectedAdminAiChatId.value && adminAiMessagesListenerJob?.isActive == true) {
+            return
+        }
         _selectedAdminAiChatId.value = validId
         observeSelectedAdminAiChat(validId)
     }
@@ -1093,9 +1195,22 @@ class AiPulseViewModel(application: Application) : AndroidViewModel(application)
             openArticle(existing)
             return
         }
+        if (!isNetworkAvailable()) {
+            _isOffline.value = true
+            _statusBanner.value = "אין חיבור לאינטרנט לפתיחת כתבה שאינה שמורה במכשיר."
+            return
+        }
         viewModelScope.launch {
             val res = repository.fetchArticleById(articleId)
-            res.getOrNull()?.let { openArticle(it) }
+            res.onSuccess { loaded ->
+                if (loaded != null) {
+                    openArticle(loaded)
+                } else {
+                    _statusBanner.value = "הכתבה המבוקשת לא נמצאה."
+                }
+            }.onFailure {
+                _statusBanner.value = "לא הצלחנו לטעון את הכתבה כרגע. נסו שוב בעוד רגע."
+            }
         }
     }
 
@@ -1182,15 +1297,16 @@ class AiPulseViewModel(application: Application) : AndroidViewModel(application)
             val res = repository.fetchCommentsPage(articleId, startAfter = cursor, pageSize = COMMENTS_PAGE_SIZE)
             if (activeCommentArticleId == articleId) {
                 res.onSuccess { page ->
-                    val existingIds = current.comments.map { it.id }.toSet()
+                    val latest = commentsCache[articleId] ?: current
+                    val existingIds = latest.comments.map { it.id }.toSet()
                     val trulyNew = page.comments.filter { it.id !in existingIds }
-                    val merged = (current.comments + trulyNew).distinctBy { it.id }
+                    val merged = (latest.comments + trulyNew).distinctBy { it.id }
                     val hasMoreNext = page.hasMore && trulyNew.isNotEmpty() && page.lastSnapshot != cursor
-                    val updatedEntry = current.copy(
+                    val updatedEntry = latest.copy(
                         comments = merged,
-                        lastSnapshot = page.lastSnapshot ?: current.lastSnapshot,
+                        lastSnapshot = page.lastSnapshot ?: latest.lastSnapshot,
                         hasMore = hasMoreNext,
-                        totalCount = maxOf(current.totalCount, merged.size),
+                        totalCount = maxOf(latest.totalCount, merged.size),
                     )
                     commentsCache[articleId] = updatedEntry
                     _commentsState.value = DataState.Success(merged)
@@ -1245,14 +1361,23 @@ class AiPulseViewModel(application: Application) : AndroidViewModel(application)
         viewModelScope.launch {
             val res = repository.deleteComment(articleId, commentId)
             res.onSuccess {
-                val current = commentsCache[articleId] ?: return@onSuccess
-                val filtered = current.comments.filterNot { it.id == commentId }
-                val newCount = (current.totalCount - 1).coerceAtLeast(filtered.size)
-                val updated = current.copy(comments = filtered, totalCount = newCount)
-                commentsCache[articleId] = updated
-                if (activeCommentArticleId == articleId) {
-                    _commentsState.value = DataState.Success(filtered)
-                    _commentsCount.value = newCount
+                val current = commentsCache[articleId]
+                if (current != null) {
+                    val filtered = current.comments.filterNot { it.id == commentId }
+                    val newCount = (current.totalCount - 1).coerceAtLeast(filtered.size)
+                    val updated = current.copy(comments = filtered, totalCount = newCount)
+                    commentsCache[articleId] = updated
+                    if (activeCommentArticleId == articleId) {
+                        _commentsState.value = DataState.Success(filtered)
+                        _commentsCount.value = newCount
+                    }
+                } else if (activeCommentArticleId == articleId) {
+                    val visible = (_commentsState.value as? DataState.Success)?.data
+                    if (visible != null) {
+                        val filtered = visible.filterNot { it.id == commentId }
+                        _commentsState.value = DataState.Success(filtered)
+                        _commentsCount.value = (_commentsCount.value - 1).coerceAtLeast(filtered.size)
+                    }
                 }
                 _statusBanner.value = "התגובה נמחקה."
             }.onFailure {

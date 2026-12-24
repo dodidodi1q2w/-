@@ -2,6 +2,7 @@ package com.example.ui.screens
 
 import android.content.Intent
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -107,8 +108,9 @@ fun FavoritesScreen(
                     if (items.isEmpty()) {
                         item(key = "fav_empty") {
                             Surface(
-                                color = MaterialTheme.colorScheme.surfaceVariant,
+                                color = MaterialTheme.colorScheme.surface,
                                 shape = EditorialPanelCorner,
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
                                 tonalElevation = 0.dp,
                                 modifier = Modifier.fillMaxWidth(),
                             ) {
@@ -136,12 +138,9 @@ fun FavoritesScreen(
                                     Spacer(Modifier.height(8.dp))
                                 }
                                 Surface(
-                                    color = if (isExpanded) {
-                                        MaterialTheme.colorScheme.surfaceVariant
-                                    } else {
-                                        MaterialTheme.colorScheme.background
-                                    },
+                                    color = MaterialTheme.colorScheme.surface,
                                     shape = EditorialPanelCorner,
+                                    border = if (isExpanded) BorderStroke(1.dp, MaterialTheme.colorScheme.outline) else null,
                                     tonalElevation = 0.dp,
                                     modifier = Modifier
                                         .fillMaxWidth()

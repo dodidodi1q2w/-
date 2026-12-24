@@ -8,6 +8,7 @@ import android.webkit.WebChromeClient
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -107,7 +108,6 @@ import com.example.ui.theme.EditorialImageCorner
 import com.example.ui.theme.EditorialPanelCorner
 import com.example.ui.theme.EditorialPillCorner
 import com.example.ui.theme.categoryAccentColor
-import com.example.ui.theme.categoryTintSurface
 import com.example.viewmodel.DataState
 import java.net.URLEncoder
 
@@ -151,7 +151,6 @@ fun ArticleReaderScreen(
     val coroutineScope = rememberCoroutineScope()
     val displayArticle = remember(article) { article.sanitizedDisplayCopy() }
     val accent = categoryAccentColor(displayArticle.categoryEnum, darkMode)
-    val softTint = categoryTintSurface(displayArticle.categoryEnum, darkMode)
     var showAdminAiDialog by remember { mutableStateOf(false) }
     var showDeleteArticleDialog by remember { mutableStateOf(false) }
     var showYouTubePlayerDialog by remember { mutableStateOf(false) }
@@ -369,8 +368,9 @@ fun ArticleReaderScreen(
                         )
                     }
                     Surface(
-                        color = MaterialTheme.colorScheme.surfaceVariant,
+                        color = MaterialTheme.colorScheme.surface,
                         shape = EditorialPillCorner,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
                         tonalElevation = 0.dp,
                         modifier = Modifier
                             .heightIn(min = 48.dp)
@@ -415,8 +415,9 @@ fun ArticleReaderScreen(
                 // Section 1: מה קרה (factual summary)
                 if (displayArticle.summary.isNotBlank()) {
                     Surface(
-                        color = softTint,
+                        color = MaterialTheme.colorScheme.surface,
                         shape = EditorialPanelCorner,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
                         tonalElevation = 0.dp,
                         modifier = Modifier.fillMaxWidth(),
                     ) {
@@ -456,8 +457,9 @@ fun ArticleReaderScreen(
                 // Multi-source Consensus Section ("מה אומרים על זה") — ONLY if >= 3 independent sources agree
                 if (displayArticle.hasValidConsensusOpinions) {
                     Surface(
-                        color = MaterialTheme.colorScheme.surfaceVariant,
+                        color = MaterialTheme.colorScheme.surface,
                         shape = EditorialPanelCorner,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
                         tonalElevation = 0.dp,
                         modifier = Modifier
                             .fillMaxWidth()
@@ -516,8 +518,9 @@ fun ArticleReaderScreen(
                         }
                         Spacer(Modifier.height(10.dp))
                         Surface(
-                            color = MaterialTheme.colorScheme.surfaceVariant,
+                            color = MaterialTheme.colorScheme.surface,
                             shape = EditorialPanelCorner,
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
                             tonalElevation = 0.dp,
                             modifier = Modifier.fillMaxWidth(),
                         ) {
@@ -824,7 +827,8 @@ fun ArticleReaderScreen(
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .background(MaterialTheme.colorScheme.surfaceVariant, EditorialCorner)
+                                .border(1.dp, MaterialTheme.colorScheme.outline, EditorialCorner)
+                                .background(MaterialTheme.colorScheme.surface, EditorialCorner)
                                 .padding(10.dp),
                             verticalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
@@ -1177,8 +1181,9 @@ private fun ArticleYouTubeVideoCard(
 ) {
     val context = LocalContext.current
     Surface(
-        color = MaterialTheme.colorScheme.surfaceVariant,
+        color = MaterialTheme.colorScheme.surface,
         shape = EditorialPanelCorner,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
         tonalElevation = 0.dp,
         modifier = Modifier
             .fillMaxWidth()

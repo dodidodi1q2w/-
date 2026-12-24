@@ -26,9 +26,9 @@ val EditorialShapes = Shapes(
 
 private val DarkColorScheme = darkColorScheme(
     primary = EditorialAccentDark,
-    onPrimary = Color(0xFF111214),
+    onPrimary = Color(0xFF0E1012),
     primaryContainer = EditorialAccentSoftDark,
-    onPrimaryContainer = Color(0xFFF3B8B4),
+    onPrimaryContainer = DarkTextPrimary,
     secondary = DarkTextSecondary,
     onSecondary = DarkBackground,
     secondaryContainer = DarkSurfaceMuted,
@@ -43,7 +43,7 @@ private val DarkColorScheme = darkColorScheme(
     onSurfaceVariant = DarkTextSecondary,
     outline = DarkBorder,
     outlineVariant = DarkBorder,
-    error = EditorialAccentDark,
+    error = ErrorMutedDark,
     onError = DarkBackground,
 )
 
@@ -51,7 +51,7 @@ private val LightColorScheme = lightColorScheme(
     primary = EditorialAccentLight,
     onPrimary = Color.White,
     primaryContainer = EditorialAccentSoftLight,
-    onPrimaryContainer = EditorialAccentLight,
+    onPrimaryContainer = LightTextPrimary,
     secondary = LightTextSecondary,
     onSecondary = Color.White,
     secondaryContainer = LightSurfaceMuted,
@@ -66,7 +66,7 @@ private val LightColorScheme = lightColorScheme(
     onSurfaceVariant = LightTextSecondary,
     outline = LightBorder,
     outlineVariant = LightBorder,
-    error = EditorialAccentLight,
+    error = ErrorMutedLight,
     onError = Color.White,
 )
 

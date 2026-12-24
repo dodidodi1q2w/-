@@ -1,6 +1,7 @@
 package com.example.ui.screens
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -37,6 +38,7 @@ import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -305,10 +307,10 @@ fun AdminUsersScreen(
                                 singleLine = true,
                                 shape = EditorialPillCorner,
                                 colors = OutlinedTextFieldDefaults.colors(
-                                    focusedContainerColor = MaterialTheme.colorScheme.surfaceVariant,
-                                    unfocusedContainerColor = MaterialTheme.colorScheme.surfaceVariant,
-                                    focusedBorderColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.55f),
-                                    unfocusedBorderColor = Color.Transparent,
+                                    focusedContainerColor = MaterialTheme.colorScheme.surface,
+                                    unfocusedContainerColor = MaterialTheme.colorScheme.surface,
+                                    focusedBorderColor = MaterialTheme.colorScheme.onBackground,
+                                    unfocusedBorderColor = MaterialTheme.colorScheme.outline,
                                 ),
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -469,8 +471,9 @@ private fun AdminAiAssistantCard(
     val scope = rememberCoroutineScope()
 
     Surface(
-        color = MaterialTheme.colorScheme.surfaceVariant,
+        color = MaterialTheme.colorScheme.surface,
         shape = EditorialPanelCorner,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
         tonalElevation = 0.dp,
         modifier = Modifier
             .fillMaxWidth()
@@ -733,8 +736,8 @@ private fun AdminAiAssistantCard(
                     colors = OutlinedTextFieldDefaults.colors(
                         focusedContainerColor = MaterialTheme.colorScheme.surface,
                         unfocusedContainerColor = MaterialTheme.colorScheme.surface,
-                        focusedBorderColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.55f),
-                        unfocusedBorderColor = Color.Transparent,
+                        focusedBorderColor = MaterialTheme.colorScheme.onBackground,
+                        unfocusedBorderColor = MaterialTheme.colorScheme.outline,
                     ),
                     modifier = Modifier
                         .weight(1f)
@@ -750,8 +753,8 @@ private fun AdminAiAssistantCard(
                     enabled = prompt.isNotBlank() && !isSubmitting,
                     shape = EditorialPillCorner,
                     colors = ButtonDefaults.buttonColors(
-                        containerColor = MaterialTheme.colorScheme.primary,
-                        contentColor = MaterialTheme.colorScheme.onPrimary,
+                        containerColor = MaterialTheme.colorScheme.onBackground,
+                        contentColor = MaterialTheme.colorScheme.background,
                     ),
                     modifier = Modifier.heightIn(min = 56.dp).testTag("admin_ai_send_button"),
                 ) {
@@ -759,7 +762,7 @@ private fun AdminAiAssistantCard(
                         CircularProgressIndicator(
                             modifier = Modifier.size(20.dp),
                             strokeWidth = 2.dp,
-                            color = MaterialTheme.colorScheme.onPrimary,
+                            color = MaterialTheme.colorScheme.background,
                         )
                     } else {
                         Icon(Icons.AutoMirrored.Rounded.Send, contentDescription = null)
@@ -841,8 +844,12 @@ private fun ChatHistoryList(
             chats.forEach { chat ->
                 val selected = chat.id == selectedChatId
                 Surface(
-                    color = if (selected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surface,
+                    color = MaterialTheme.colorScheme.surface,
                     shape = EditorialCorner,
+                    border = BorderStroke(
+                        width = 1.dp,
+                        color = if (selected) MaterialTheme.colorScheme.onBackground else MaterialTheme.colorScheme.outline,
+                    ),
                     modifier = Modifier
                         .fillMaxWidth()
                         .clickable { onSelectChat(chat.id) },
@@ -912,8 +919,9 @@ private fun ChatTranscript(
             messages.forEach { message ->
                 val isUser = message.role == "user"
                 Surface(
-                    color = if (isUser) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant,
+                    color = if (isUser) MaterialTheme.colorScheme.surfaceVariant else MaterialTheme.colorScheme.surface,
                     shape = EditorialCorner,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Column(
@@ -961,8 +969,9 @@ private fun ChatTranscript(
                                     messages.none { it.role == "user" && it.content == optimisticPrompt }
                                 ) {
                                     Surface(
-                                        color = MaterialTheme.colorScheme.primaryContainer,
+                                        color = MaterialTheme.colorScheme.surfaceVariant,
                                         shape = EditorialCorner,
+                                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
                                         modifier = Modifier.fillMaxWidth(),
                                     ) {
                                         Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -1000,8 +1009,9 @@ private fun AdminKpiBox(
     modifier: Modifier = Modifier,
 ) {
     Surface(
-        color = MaterialTheme.colorScheme.surfaceVariant,
+        color = MaterialTheme.colorScheme.surface,
         shape = EditorialPanelCorner,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
         tonalElevation = 0.dp,
         modifier = modifier,
     ) {
@@ -1031,8 +1041,9 @@ private fun ServerHealthCard(
     var showErrors by remember { mutableStateOf(false) }
 
     Surface(
-        color = MaterialTheme.colorScheme.surfaceVariant,
+        color = MaterialTheme.colorScheme.surface,
         shape = EditorialPanelCorner,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
         tonalElevation = 0.dp,
         modifier = Modifier
             .fillMaxWidth()
@@ -1270,8 +1281,9 @@ private fun AdminArticleReportsCard(
     onDelete: (String) -> Unit,
 ) {
     Surface(
-        color = MaterialTheme.colorScheme.surfaceVariant,
+        color = MaterialTheme.colorScheme.surface,
         shape = EditorialPanelCorner,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
         tonalElevation = 0.dp,
         modifier = Modifier
             .fillMaxWidth()

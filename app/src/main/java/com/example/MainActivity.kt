@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.BookmarkBorder
 import androidx.compose.material.icons.rounded.Bookmark
@@ -90,6 +91,10 @@ import com.example.ui.theme.AiPulseTheme
 import com.example.ui.theme.EditorialDialogCorner
 import com.example.ui.theme.EditorialPillCorner
 import com.example.viewmodel.AiPulseViewModel
+import coil.Coil
+import coil.ImageLoader
+import coil.disk.DiskCache
+import coil.memory.MemoryCache
 import com.google.firebase.Firebase
 import com.google.firebase.auth.auth
 import kotlinx.coroutines.launch
@@ -117,6 +122,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        configureImageLoader()
         pendingArticleId = intent?.getStringExtra(EXTRA_TARGET_ARTICLE_ID)
 
         setContent {
@@ -155,6 +161,27 @@ class MainActivity : ComponentActivity() {
         setIntent(intent)
         pendingArticleId = intent.getStringExtra(EXTRA_TARGET_ARTICLE_ID)
     }
+
+    private fun configureImageLoader() {
+        val appCtx = applicationContext
+        Coil.setImageLoader(
+            ImageLoader.Builder(appCtx)
+                .memoryCache {
+                    MemoryCache.Builder(appCtx)
+                        .maxSizePercent(0.20)
+                        .strongReferencesEnabled(true)
+                        .build()
+                }
+                .diskCache {
+                    DiskCache.Builder()
+                        .directory(appCtx.cacheDir.resolve("image_cache"))
+                        .maxSizeBytes(50L * 1024L * 1024L)
+                        .build()
+                }
+                .crossfade(false)
+                .build()
+        )
+    }
 }
 
 @Composable
@@ -173,6 +200,7 @@ private fun AiPulseRoot(
     var overlayScreen by rememberSaveable { mutableStateOf(OverlayScreen.NONE) }
     var showPermissionDialog by remember { mutableStateOf(false) }
     val snackbarHostState = remember { SnackbarHostState() }
+    val feedListState = rememberLazyListState()
 
     val themeMode by viewModel.themeMode.collectAsStateWithLifecycle()
     val textScale by viewModel.textScale.collectAsStateWithLifecycle()
@@ -188,6 +216,7 @@ private fun AiPulseRoot(
     val dailyBriefingArticles by viewModel.dailyBriefingArticles.collectAsStateWithLifecycle()
     val mostReadArticles by viewModel.mostReadArticles.collectAsStateWithLifecycle()
     val longReadArticles by viewModel.longReadArticles.collectAsStateWithLifecycle()
+    val duplicateImageArticleIds by viewModel.duplicateImageArticleIds.collectAsStateWithLifecycle()
     val glossaryTerms by viewModel.glossaryTerms.collectAsStateWithLifecycle()
     val selectedCategory by viewModel.selectedCategory.collectAsStateWithLifecycle()
     val searchQuery by viewModel.searchQuery.collectAsStateWithLifecycle()
@@ -494,7 +523,7 @@ private fun AiPulseRoot(
                                                 )
                                             },
                                             colors = NavigationBarItemDefaults.colors(
-                                                selectedIconColor = MaterialTheme.colorScheme.primary,
+                                                selectedIconColor = MaterialTheme.colorScheme.onBackground,
                                                 selectedTextColor = MaterialTheme.colorScheme.onBackground,
                                                 indicatorColor = Color.Transparent,
                                                 unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -538,7 +567,7 @@ private fun AiPulseRoot(
                                             )
                                         },
                                         colors = NavigationRailItemDefaults.colors(
-                                            selectedIconColor = MaterialTheme.colorScheme.primary,
+                                            selectedIconColor = MaterialTheme.colorScheme.onBackground,
                                             selectedTextColor = MaterialTheme.colorScheme.onBackground,
                                             indicatorColor = Color.Transparent,
                                             unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -562,6 +591,7 @@ private fun AiPulseRoot(
                                     dailyBriefingArticles = dailyBriefingArticles,
                                     mostReadArticles = mostReadArticles,
                                     longReadArticles = longReadArticles,
+                                    duplicateImageArticleIds = duplicateImageArticleIds,
                                     glossaryTerms = glossaryTerms,
                                     selectedCategory = selectedCategory,
                                     searchQuery = searchQuery,
@@ -599,6 +629,7 @@ private fun AiPulseRoot(
                                     onClearDeviceCache = viewModel::clearAllDeviceArticles,
                                     onOpenAdminUsers = { overlayScreen = OverlayScreen.ADMIN_USERS },
                                     onSignOut = doSignOut,
+                                    listState = feedListState,
                                 )
                                 AppTab.SAVED -> FavoritesScreen(
                                     favoritesState = favoritesState,

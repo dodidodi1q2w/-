@@ -38,13 +38,21 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import coil.compose.SubcomposeAsyncImage
-import coil.compose.SubcomposeAsyncImageContent
+import coil.compose.AsyncImage
+import coil.request.CachePolicy
+import coil.request.ImageRequest
+import coil.size.Precision
 import com.example.BuildConfig
 import com.example.data.ADMIN_EMAIL
 import com.example.ui.theme.EditorialDialogCorner
@@ -73,6 +81,10 @@ fun UserAvatarCircle(
         photoUrl?.trim()?.takeIf { it.startsWith("https://", ignoreCase = true) }
     }
 
+    val context = LocalContext.current
+    val sizePx = with(LocalDensity.current) { size.roundToPx().coerceAtLeast(64) }
+    var imageFailed by remember(safePhoto) { mutableStateOf(false) }
+
     Box(
         modifier = modifier
             .size(size)
@@ -81,33 +93,31 @@ fun UserAvatarCircle(
             .border(1.dp, MaterialTheme.colorScheme.outline, CircleShape),
         contentAlignment = Alignment.Center,
     ) {
-        if (safePhoto != null) {
-            SubcomposeAsyncImage(
-                model = safePhoto,
+        Text(
+            text = initial,
+            style = MaterialTheme.typography.labelLarge.copy(
+                fontFamily = HeeboFontFamily,
+                fontWeight = FontWeight.Bold,
+            ),
+            color = MaterialTheme.colorScheme.background,
+        )
+        if (safePhoto != null && !imageFailed) {
+            val request = remember(safePhoto, sizePx, context) {
+                ImageRequest.Builder(context)
+                    .data(safePhoto)
+                    .size(sizePx, sizePx)
+                    .precision(Precision.INEXACT)
+                    .memoryCachePolicy(CachePolicy.ENABLED)
+                    .diskCachePolicy(CachePolicy.ENABLED)
+                    .crossfade(false)
+                    .build()
+            }
+            AsyncImage(
+                model = request,
                 contentDescription = displayName ?: email ?: "חשבון",
                 contentScale = ContentScale.Crop,
+                onError = { imageFailed = true },
                 modifier = Modifier.fillMaxSize(),
-            ) {
-                when (painter.state) {
-                    is coil.compose.AsyncImagePainter.State.Success -> SubcomposeAsyncImageContent()
-                    else -> Text(
-                        text = initial,
-                        style = MaterialTheme.typography.labelLarge.copy(
-                            fontFamily = HeeboFontFamily,
-                            fontWeight = FontWeight.Bold,
-                        ),
-                        color = MaterialTheme.colorScheme.background,
-                    )
-                }
-            }
-        } else {
-            Text(
-                text = initial,
-                style = MaterialTheme.typography.labelLarge.copy(
-                    fontFamily = HeeboFontFamily,
-                    fontWeight = FontWeight.Bold,
-                ),
-                color = MaterialTheme.colorScheme.background,
             )
         }
     }
@@ -146,6 +156,10 @@ fun AccountAvatarMenu(
             modifier = Modifier
                 .size(48.dp)
                 .clip(CircleShape)
+                .semantics {
+                    contentDescription = "תפריט חשבון והגדרות"
+                    role = Role.Button
+                }
                 .clickable { expanded = true }
                 .testTag("account_avatar_button"),
             contentAlignment = Alignment.Center,
