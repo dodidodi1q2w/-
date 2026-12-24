@@ -2,8 +2,10 @@ name: AI Pulse News Watchdog
 
 on:
   schedule:
-    # Offset from main */5 cron: checks every 15 minutes at :03, :18, :33, :48
-    - cron: "3,18,33,48 * * * *"
+    # News loop starts hourly at :07 and refreshes meta/health every cycle.
+    # Check twice an hour; only recover if health is stale AND no news run
+    # is already queued/running (avoids duplicate dispatches and cancellations).
+    - cron: "23,53 * * * *"
   workflow_dispatch:
 
 permissions:
@@ -58,6 +60,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          # Main workflow uses concurrency group ai-pulse-news-fetch + atomic Firestore create() so no duplicates or double pushes
+          ACTIVE=$(gh run list --workflow news.yml --limit 10 --json status --jq '[.[] | select(.status == "in_progress" or .status == "queued" or .status == "waiting" or .status == "pending")] | length')
+          if [ "$ACTIVE" -gt 0 ]; then
+            echo "News workflow already active/queued ($ACTIVE); not dispatching a duplicate."
+            exit 0
+          fi
           gh workflow run news.yml --ref "${{ github.ref_name }}"
           echo "Dispatched news.yml recovery run."

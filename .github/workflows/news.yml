@@ -2,8 +2,10 @@ name: AI Pulse News Fetcher
 
 on:
   schedule:
-    # Runs automatically every 5 minutes (100% free on GitHub Actions)
-    - cron: "*/5 * * * *"
+    # Once an hour; the job itself loops 11 cycles x 5 minutes (~55 min).
+    # A */5 cron on top of a 55-minute job only queues runs that GitHub then
+    # cancels ("higher priority waiting request"), as in run #242.
+    - cron: "7 * * * *"
   workflow_dispatch:
     # Lets you run it manually with one tap from the GitHub Actions tab
 
