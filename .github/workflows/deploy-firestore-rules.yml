@@ -1,0 +1,65 @@
+name: Deploy AI Pulse Firestore Rules
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - firestore.rules
+      - .github/workflows/deploy-firestore-rules.yml
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: ai-pulse-firestore-rules
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Authenticate to Google Cloud (Workload Identity Federation)
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: projects/443905862511/locations/global/workloadIdentityPools/github-ai-pulse/providers/github
+          service_account: firebase-adminsdk-fbsvc@gen-lang-client-0655823956.iam.gserviceaccount.com
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install server dependencies
+        working-directory: server
+        run: npm install --omit=dev --no-audit --no-fund
+
+      - name: Publish rules only to AI Pulse named database
+        working-directory: server
+        shell: bash
+        run: |
+          cat > /tmp/deploy-rules.mjs <<'EOF'
+          import fs from "node:fs";
+          import { initializeApp } from "firebase-admin/app";
+          import { getSecurityRules } from "firebase-admin/security-rules";
+
+          const projectId = "gen-lang-client-0655823956";
+          const databaseId = "ai-studio-android-aipulse-270afc62-1d29-4fbc-8d37-08b336efbfcc";
+          const source = fs.readFileSync("../firestore.rules", "utf8");
+          if (!source.includes("service cloud.firestore")) {
+            throw new Error("firestore.rules does not look like Firestore rules");
+          }
+          const app = initializeApp({ projectId });
+          const securityRules = getSecurityRules(app);
+          const rulesFile = securityRules.createRulesFileFromSource("firestore.rules", source);
+          const ruleset = await securityRules.createRuleset(rulesFile);
+          const releaseName = `projects/${projectId}/releases/cloud.firestore/${databaseId}`;
+          await securityRules.releaseFirestoreRuleset(ruleset, releaseName);
+          console.log(`Published ${ruleset.name} to ${releaseName}`);
+          EOF
+          node /tmp/deploy-rules.mjs
