@@ -24,6 +24,8 @@ import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.tasks.await
+import java.security.MessageDigest
+import java.util.UUID
 
 const val ADMIN_EMAIL = "d0527102665@gmail.com"
 const val ARTICLES_PAGE_SIZE = 12
@@ -407,10 +409,57 @@ class AiPulseRepository(
         }
     }
 
+    /** Long-term memory for the admin-only general AI chat (adminAiMemory/{uid}). */
+    fun observeAdminAiMemory(): Flow<AdminAiMemory?> = flow {
+        val uid = requireAdminUidOrNull()
+        if (uid == null) {
+            emit(null)
+            return@flow
+        }
+        emitAll(
+            db.collection("adminAiMemory").document(uid)
+                .snapshots()
+                .map { doc ->
+                    if (!doc.exists()) {
+                        null
+                    } else {
+                        try {
+                            doc.toObject(
+                                AdminAiMemory::class.java,
+                                DocumentSnapshot.ServerTimestampBehavior.ESTIMATE,
+                            )?.copy(id = doc.id)
+                        } catch (e: Exception) {
+                            android.util.Log.w("AiPulseRepo", "Malformed admin AI memory", e)
+                            null
+                        }
+                    }
+                }
+                .catch { error ->
+                    logFlowError(error, OperationType.GET, "adminAiMemory/$uid", "")
+                    throw error
+                }
+        )
+    }
+
+    suspend fun deleteAdminAiMemory(): Result<Unit> {
+        val uid = requireAdminUidOrNull()
+            ?: return Result.failure(SecurityException("מחיקת זיכרון ה-AI מותרת למנהל בלבד."))
+        return try {
+            db.collection("adminAiMemory").document(uid).delete().await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.DELETE, "adminAiMemory/$uid")
+            Result.failure(e)
+        }
+    }
+
     suspend fun submitAdminAiQuestion(
         question: String,
         chatId: String? = null,
         article: NewsArticle? = null,
+        submissionId: String = UUID.randomUUID().toString(),
     ): Result<AdminAiSubmission> {
         var docPath = "adminAiRequests"
         return try {
@@ -420,17 +469,45 @@ class AiPulseRepository(
                 return Result.failure(SecurityException("עוזר ה-AI זמין למנהל המערכת בלבד."))
             }
             require(VALID_DOC_ID_REGEX.matches(currentUser.uid)) { "מזהה מנהל אינו תקין." }
-            val cleanQuestion = question.trim().take(2000)
+            val cleanQuestion = question.trim().take(30000)
             require(cleanQuestion.isNotEmpty()) { "השאלה ריקה." }
 
-            val chats = db.collection("adminAiChats")
-            val chatRef = chatId?.takeIf { it.isNotBlank() }?.let {
-                require(VALID_DOC_ID_REGEX.matches(it)) { "מזהה השיחה אינו תקין." }
-                chats.document(it)
-            } ?: chats.document()
-            val messageRef = chatRef.collection("messages").document()
-            val requestRef = db.collection("adminAiRequests").document()
+            // Deterministic ids: pressing "נסה שוב" for the same draft reuses the
+            // same chat/message/request documents instead of creating duplicates.
+            fun stableId(prefix: String, seed: String): String {
+                val digest = MessageDigest.getInstance("SHA-256")
+                    .digest(seed.toByteArray(Charsets.UTF_8))
+                    .joinToString("") { "%02x".format(it) }
+                return prefix + digest.take(32)
+            }
+            val isNewChat = chatId.isNullOrBlank()
+            val resolvedChatId = if (isNewChat) {
+                stableId("chat_", "$submissionId|chat")
+            } else {
+                require(VALID_DOC_ID_REGEX.matches(chatId)) { "מזהה השיחה אינו תקין." }
+                chatId
+            }
+            val messageId = stableId("msg_", "$submissionId|message")
+            val requestId = stableId("req_", "$submissionId|request")
+            val chatRef = db.collection("adminAiChats").document(resolvedChatId)
+            val messageRef = chatRef.collection("messages").document(messageId)
+            val requestRef = db.collection("adminAiRequests").document(requestId)
             docPath = requestRef.path
+
+            // Idempotency: if a previous attempt actually reached Firestore but
+            // the response was lost, do not create a second request.
+            val alreadySubmitted = runCatching { requestRef.get().await() }
+                .getOrNull()
+                ?.let { snap ->
+                    snap.exists() &&
+                        (snap.getString("adminUid") == currentUser.uid ||
+                            snap.getString("requestedBy") == currentUser.uid ||
+                            snap.getString("requestedBy") == ADMIN_EMAIL)
+                } == true
+            if (alreadySubmitted) {
+                return Result.success(AdminAiSubmission(resolvedChatId, messageId, requestId))
+            }
+
             val now = FieldValue.serverTimestamp()
             val payload = mutableMapOf<String, Any>(
                 "type" to "question",
@@ -438,8 +515,8 @@ class AiPulseRepository(
                 "adminEmail" to ADMIN_EMAIL,
                 "adminUid" to currentUser.uid,
                 "status" to "pending",
-                "chatId" to chatRef.id,
-                "messageId" to messageRef.id,
+                "chatId" to resolvedChatId,
+                "messageId" to messageId,
                 "createdAt" to now,
             )
             if (article != null) {
@@ -451,49 +528,93 @@ class AiPulseRepository(
                     appendLine("כותרת: ${article.title.trim()}")
                     if (article.sourceName.isNotBlank()) appendLine("מקור: ${article.sourceName.trim()}")
                     if (article.summary.isNotBlank()) appendLine("תקציר: ${article.summary.trim()}")
-                    if (article.bodyMarkdown.isNotBlank()) appendLine(article.bodyMarkdown.trim().take(1000))
-                }.trim().take(2000)
+                    if (article.bodyMarkdown.isNotBlank()) appendLine(article.bodyMarkdown.trim().take(8000))
+                }.trim().take(10000)
                 if (cleanContext.isNotEmpty()) {
                     payload["articleContext"] = cleanContext
                 }
             }
 
-            val batch = db.batch()
-            if (chatId.isNullOrBlank()) {
+            try {
+                val batch = db.batch()
+                if (isNewChat) {
+                    batch.set(
+                        chatRef,
+                        mapOf(
+                            "adminUid" to currentUser.uid,
+                            "title" to cleanQuestion.take(120),
+                            "lastMessagePreview" to cleanQuestion.take(240),
+                            "createdAt" to now,
+                            "updatedAt" to now,
+                        ),
+                    )
+                } else {
+                    batch.update(
+                        chatRef,
+                        mapOf(
+                            "lastMessagePreview" to cleanQuestion.take(240),
+                            "updatedAt" to now,
+                        ),
+                    )
+                }
                 batch.set(
-                    chatRef,
+                    messageRef,
                     mapOf(
-                        "adminUid" to currentUser.uid,
-                        "title" to cleanQuestion.take(120),
-                        "lastMessagePreview" to cleanQuestion.take(240),
+                        "role" to "user",
+                        "content" to cleanQuestion,
+                        "status" to "pending",
+                        "errorMessage" to "",
+                        "requestId" to requestId,
                         "createdAt" to now,
                         "updatedAt" to now,
                     ),
                 )
-            } else {
-                batch.update(
-                    chatRef,
-                    mapOf(
-                        "lastMessagePreview" to cleanQuestion.take(240),
-                        "updatedAt" to now,
+                batch.set(requestRef, payload)
+                batch.commit().await()
+                Result.success(AdminAiSubmission(resolvedChatId, messageId, requestId))
+            } catch (batchError: FirebaseFirestoreException) {
+                if (batchError.code != FirebaseFirestoreException.Code.PERMISSION_DENIED) {
+                    throw batchError
+                }
+                // Production rules on the named database may predate the chat-history
+                // collections. The batch is atomic, so one denied collection used to
+                // block the whole question. Fall back to the request queue alone:
+                // current schema first, then the legacy prompt schema the server
+                // still processes. Same requestId keeps retries duplicate-free.
+                android.util.Log.w(
+                    "AiPulseRepo",
+                    "Admin AI history batch denied; retrying request-only. " +
+                        "Publish firestore.rules to the named AI Pulse database for history.",
+                    batchError,
+                )
+                val requestOnly = payload.toMutableMap().apply {
+                    remove("chatId")
+                    remove("messageId")
+                }
+                try {
+                    requestRef.set(requestOnly).await()
+                } catch (requestError: FirebaseFirestoreException) {
+                    if (requestError.code != FirebaseFirestoreException.Code.PERMISSION_DENIED) {
+                        throw requestError
+                    }
+                    requestRef.set(
+                        mapOf(
+                            "prompt" to cleanQuestion,
+                            "status" to "pending",
+                            "requestedBy" to currentUser.uid,
+                            "createdAt" to FieldValue.serverTimestamp(),
+                        ),
+                    ).await()
+                }
+                Result.success(
+                    AdminAiSubmission(
+                        chatId = "",
+                        messageId = "",
+                        requestId = requestId,
+                        usedRequestOnlyFallback = true,
                     ),
                 )
             }
-            batch.set(
-                messageRef,
-                mapOf(
-                    "role" to "user",
-                    "content" to cleanQuestion,
-                    "status" to "pending",
-                    "errorMessage" to "",
-                    "requestId" to requestRef.id,
-                    "createdAt" to now,
-                    "updatedAt" to now,
-                ),
-            )
-            batch.set(requestRef, payload)
-            batch.commit().await()
-            Result.success(AdminAiSubmission(chatRef.id, messageRef.id))
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {

@@ -182,8 +182,21 @@ data class AdminAiChatMessage(
     val createdAt: Timestamp? = null,
 )
 
+@Keep
+@IgnoreExtraProperties
+data class AdminAiMemory(
+    @DocumentId val id: String = "",
+    val adminUid: String = "",
+    val summary: String = "",
+    val updatedAt: Timestamp? = null,
+    val updatedAtMs: Long = 0L,
+)
+
 data class AdminAiSubmission(
     val chatId: String,
     val messageId: String,
+    val requestId: String = "",
+    /** True when history collections were denied and only the request queue write succeeded. */
+    val usedRequestOnlyFallback: Boolean = false,
 )
 

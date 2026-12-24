@@ -27,6 +27,19 @@ val DarkBorder = Color(0xFF2E333A)
 val ErrorMutedLight = Color(0xFF5C2B29)
 val ErrorMutedDark = Color(0xFFE2B4B1)
 
+// Exact colors from the AI Pulse launcher icon (pulse wave + spark).
+val AiPulseIconCyan = Color(0xFF00D4FF)
+val AiPulseIconViolet = Color(0xFF8B5CF6)
+val AiPulseIconPink = Color(0xFFEC4899)
+val AiPulseIconCoral = Color(0xFFFF6B6B)
+
+// Deeper versions of the same icon hues for the colorful home masthead,
+// so white title/search controls stay readable on top of the gradient.
+val AiPulseMastheadCyan = Color(0xFF0E7490)
+val AiPulseMastheadViolet = Color(0xFF6D28D9)
+val AiPulseMastheadPink = Color(0xFFBE185D)
+val AiPulseMastheadCoral = Color(0xFFC2410C)
+
 // One restrained muted slate accent for small category/section labels only (no rainbow, no red).
 @Suppress("UNUSED_PARAMETER")
 fun categoryAccentColor(category: NewsCategory, darkTheme: Boolean): Color =

@@ -321,13 +321,104 @@ async function fetchImageCandidatesFromPage(pageUrl, timeoutMs = 6000) {
     if (!res.ok) return [];
     const ct = res.headers.get("content-type") || "";
     if (!ct.includes("text/html")) return [];
-    const html = (await res.text()).slice(0, 180000);
+    const html = (await res.text()).slice(0, 350000);
     return extractRankedImageCandidatesFromHtml(html, res.url || pageUrl);
   } catch {
     return [];
   } finally {
     clearTimeout(timer);
   }
+}
+
+
+function decodeHtmlEntities(text) {
+  return String(text || "")
+    .replace(/&#x([0-9a-f]+);/gi, (_, h) => String.fromCodePoint(parseInt(h, 16)))
+    .replace(/&#(\d+);/g, (_, d) => String.fromCodePoint(parseInt(d, 10)))
+    .replace(/&nbsp;/gi, " ")
+    .replace(/&quot;/gi, '"')
+    .replace(/&apos;/gi, "'")
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/&amp;/gi, "&");
+}
+
+/**
+ * Extract the publisher's own article text from HTML we already downloaded for
+ * images. Without this the model only saw a <=700-char RSS snippet, which is
+ * why articles came out short and generic no matter what the prompt asked.
+ */
+function extractArticleTextFromHtml(html) {
+  const source = String(html || "");
+  const blocks = [];
+
+  // 1) JSON-LD articleBody / description (cleanest when present)
+  for (const m of source.matchAll(/<script[^>]+type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi)) {
+    try {
+      const parsed = JSON.parse(m[1].trim());
+      const nodes = Array.isArray(parsed) ? parsed : [parsed, ...(parsed?.["@graph"] || [])];
+      for (const node of nodes) {
+        if (typeof node?.articleBody === "string" && node.articleBody.trim().length > 200) {
+          blocks.push(node.articleBody.trim());
+        } else if (typeof node?.description === "string" && node.description.trim().length > 80) {
+          blocks.push(node.description.trim());
+        }
+      }
+    } catch { /* ignore malformed JSON-LD */ }
+    if (blocks.join("\n").length > 6000) break;
+  }
+
+  // 2) Paragraphs/headings from <article>/<main>, boilerplate stripped
+  if (blocks.join("\n").length < 2500) {
+    let region = source;
+    const articleMatch = source.match(/<article[\s>][\s\S]*?<\/article>/i);
+    const mainMatch = source.match(/<main[\s>][\s\S]*?<\/main>/i);
+    if (articleMatch) region = articleMatch[0];
+    else if (mainMatch) region = mainMatch[0];
+    region = region
+      .replace(/<script[\s\S]*?<\/script>/gi, " ")
+      .replace(/<style[\s\S]*?<\/style>/gi, " ")
+      .replace(/<(nav|header|footer|aside|form|noscript|svg|button|select)[\s\S]*?<\/\1>/gi, " ");
+    const boilerplate = /subscribe|sign in|log in|cookie|advertisement|related (articles|stories)|read more|share this|follow us|all rights reserved|privacy policy|terms of (use|service)|הירשמו|התחברו|פרסומת|כתבות נוספות|קראו עוד|שתפו/i;
+    for (const m of region.matchAll(/<(h2|h3|p|li|blockquote)[^>]*>([\s\S]*?)<\/\1>/gi)) {
+      const text = decodeHtmlEntities(m[2].replace(/<[^>]+>/g, " "))
+        .replace(/\s+/g, " ")
+        .trim();
+      if (text.length < 40 || boilerplate.test(text)) continue;
+      blocks.push(/^h[23]$/.test(m[1].toLowerCase()) ? `## ${text}` : text);
+      if (blocks.join("\n\n").length > 13000) break;
+    }
+  }
+
+  const seen = new Set();
+  const unique = [];
+  for (const block of blocks) {
+    const key = block.toLowerCase().replace(/\s+/g, " ").slice(0, 160);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    unique.push(block);
+  }
+  return unique.join("\n\n").slice(0, 14000);
+}
+
+function countWords(text) {
+  return String(text || "").trim().split(/\s+/).filter(Boolean).length;
+}
+
+const GENERIC_AI_PHRASES = [
+  "בעולם המתפתח", "בעידן הדיגיטלי", "חשוב לציין", "לסיכום", "בנוסף לכך",
+  "יתרה מכך", "מהפכני", "פורץ דרך", "משנה את כללי המשחק", "צעד משמעותי קדימה",
+  "אין ספק ש", "בסופו של דבר", "כידוע", "לאחרונה,",
+];
+
+function assessArticleQuality(ai, item) {
+  const body = String(ai?.bodyMarkdown || "");
+  const words = countWords(body.replace(/[#>*_-]/g, " "));
+  const genericHits = GENERIC_AI_PHRASES.filter((phrase) => body.includes(phrase)).length;
+  const headings = (body.match(/^#{2,3}\s/gm) || []).length;
+  const materialChars = String(item?.articleText || item?.rawContentText || "").length;
+  const tooShort = materialChars >= 2500 && words < 380;
+  return { words, genericHits, headings, materialChars, needsRewrite: tooShort || genericHits >= 3 || (words >= 300 && headings < 2) };
 }
 
 async function fetchArticlePageMetadata(articleUrl) {
@@ -344,10 +435,10 @@ async function fetchArticlePageMetadata(articleUrl) {
       },
     });
     const finalUrl = normalizeUrl(res.url || "") || "";
-    if (!res.ok) return { imageUrl: "", imageCandidates: [], sameSiteLinks: [], youtubeVideoId: "", finalUrl };
+    if (!res.ok) return { imageUrl: "", imageCandidates: [], sameSiteLinks: [], youtubeVideoId: "", finalUrl, articleText: "" };
     const contentType = res.headers.get("content-type") || "";
     if (!contentType.includes("text/html")) {
-      return { imageUrl: "", imageCandidates: [], sameSiteLinks: [], youtubeVideoId: "", finalUrl };
+      return { imageUrl: "", imageCandidates: [], sameSiteLinks: [], youtubeVideoId: "", finalUrl, articleText: "" };
     }
 
     // Read bounded chunk to stay fast & light while capturing JSON-LD and body <img>/srcset
@@ -374,9 +465,10 @@ async function fetchArticlePageMetadata(articleUrl) {
         }
       }
     }
-    return { imageUrl, imageCandidates, sameSiteLinks, youtubeVideoId, finalUrl };
+    const articleText = extractArticleTextFromHtml(html);
+    return { imageUrl, imageCandidates, sameSiteLinks, youtubeVideoId, finalUrl, articleText };
   } catch {
-    return { imageUrl: "", imageCandidates: [], sameSiteLinks: [], youtubeVideoId: "", finalUrl: "" };
+    return { imageUrl: "", imageCandidates: [], sameSiteLinks: [], youtubeVideoId: "", finalUrl: "", articleText: "" };
   } finally {
     clearTimeout(timer);
   }
@@ -965,8 +1057,78 @@ async function runPeriodicMaintenance(db, cleanup, statsRef, nowMs, youtubeCatal
       }
     }
 
+    // Gradually enrich short legacy articles from their own source page.
+    // Only summary/body/terms/readTime change; comments, saves, images and
+    // identity are untouched. Max 2 per maintenance cycle to bound AI quota.
+    let enriched = 0;
+    const shortDocs = kept
+      .filter((k) => {
+        const d = k.data;
+        return (
+          Number(d.bodyVersion || 0) < 2 &&
+          countWords(String(d.bodyMarkdown || "")) < 320 &&
+          String(d.sourceUrl || "").startsWith("https://") &&
+          nowMs - Number(d.bodyEnrichmentAttemptMs || 0) > 7 * 24 * 60 * 60 * 1000
+        );
+      })
+      .sort((a, b) => Number(b.data.publishedAtMs || 0) - Number(a.data.publishedAtMs || 0))
+      .slice(0, 2);
+    for (const doc of shortDocs) {
+      try {
+        const meta = await fetchArticlePageMetadata(doc.data.sourceUrl);
+        const articleText = meta.articleText || "";
+        if (articleText.length < 1400) {
+          await doc.ref.update({ bodyEnrichmentAttemptMs: nowMs });
+          continue;
+        }
+        const item = {
+          sourceName: doc.data.sourceName || "AI Pulse",
+          defaultCategory: doc.data.category || "ai",
+          rawTitle: doc.data.sourceTitle || doc.data.title || "",
+          rawSnippet: doc.data.summary || "",
+          rawContentText: "",
+          articleText,
+          sourceUrl: doc.data.sourceUrl,
+          consensus: null,
+        };
+        const out = await callGeminiBatch([item]);
+        const improved = await improveArticleQuality([item], out.results);
+        const ai = improved.find((entry) => entry.index === 0);
+        const newBody = sanitizeReaderAddressing(String(ai?.bodyMarkdown || "").trim()).slice(0, 12000);
+        const oldWords = countWords(String(doc.data.bodyMarkdown || ""));
+        const newWords = countWords(newBody.replace(/[#>*_-]/g, " "));
+        if (!ai || newWords < Math.max(320, oldWords + 80)) {
+          await doc.ref.update({ bodyEnrichmentAttemptMs: nowMs });
+          continue;
+        }
+        const terms = Array.isArray(ai.terms)
+          ? ai.terms
+              .filter((t) => t?.term && t?.simple)
+              .slice(0, 5)
+              .map((t) => ({
+                term: sanitizeReaderAddressing(String(t.term).trim()).slice(0, 80),
+                simple: sanitizeReaderAddressing(String(t.simple).trim()).slice(0, 400),
+              }))
+          : doc.data.terms || [];
+        await doc.ref.update({
+          summary: sanitizeReaderAddressing(String(ai.summary || doc.data.summary || "").trim()).slice(0, 300),
+          bodyMarkdown: newBody,
+          terms,
+          readTimeMinutes: Math.max(1, Math.min(8, Math.ceil(newWords / 180))),
+          bodyVersion: 2,
+          bodyWordCount: newWords,
+          bodyEnrichedAtMs: nowMs,
+        });
+        enriched++;
+        console.log(`✓ Enriched short article ${doc.id}: ${oldWords} -> ${newWords} words.`);
+      } catch (err) {
+        errors.push(`enrich(${doc.id}): ${sanitizeErrorMessage(err)}`);
+        console.warn(`⚠ Article enrichment failed for ${doc.id}: ${sanitizeErrorMessage(err)}`);
+      }
+    }
+
     console.log(
-      `Maintenance: scanned ${docs.length}, deleted ${duplicatesDeleted} dupes, backfilled ${imagesBackfilled} images, repaired ${fieldsRepaired} docs.`
+      `Maintenance: scanned ${docs.length}, deleted ${duplicatesDeleted} dupes, backfilled ${imagesBackfilled} images, repaired ${fieldsRepaired} docs, enriched ${enriched} short articles.`
     );
   } catch (err) {
     errors.push(`maintenance: ${sanitizeErrorMessage(err)}`);
@@ -992,10 +1154,15 @@ async function runImageRegistryAndAudit(db, registry, health, { forceAudit = fal
   }
 
   const needsSeed = !rootData.seeded;
+  const seedRetryDue =
+    Date.now() - Number(rootData.lastSeedAttemptMs || 0) >= 60 * 60 * 1000;
+  // A 300-article audit scan every 5-minute cycle burns Firestore Spark read
+  // quota (300 reads x 288 cycles/day) and can exhaust it, failing every
+  // cycle. Audit at most once per maintenance interval (6h); "remaining"
+  // work simply continues on the next maintenance cycle.
   const shouldAudit =
     forceAudit ||
-    needsSeed ||
-    Number(rootData.lastAuditRemaining || 0) > 0 ||
+    (needsSeed && seedRetryDue) ||
     Date.now() - Number(rootData.lastAuditAtMs || 0) >= MAINTENANCE_INTERVAL_MS;
 
   if (!shouldAudit) {
@@ -1036,6 +1203,7 @@ async function runImageRegistryAndAudit(db, registry, health, { forceAudit = fal
     }
 
     if (needsSeed) {
+      await rootRef.set({ lastSeedAttemptMs: Date.now() }, { merge: true }).catch(() => {});
       const seedRes = await registry.seedFromArticles(docs);
       console.log(`Image registry seeded: ${seedRes.seeded} new identities (${seedRes.alreadyKnown} already known).`);
     }
@@ -1277,7 +1445,16 @@ async function collectIndependentConsensusOpinions(item, allPool) {
     hasBroadConsensus: independentSources.length >= 3,
     independentSources: independentSources.slice(0, 6),
     snippets: independentSources.length >= 3 ? snippets.slice(0, 5) : [],
+    relatedSnippets: snippets.slice(0, 4),
   };
+}
+
+function targetWordsForItem(item) {
+  const material = String(item.articleText || item.rawContentText || "").length;
+  if (material >= 6000) return "650-1000 מילים (כתבה חשובה: עד 1100)";
+  if (material >= 3000) return "500-800 מילים";
+  if (material >= 1400) return "400-650 מילים";
+  return "250-450 מילים בלבד, ורק עובדות שיש בחומר; אם אין חומר, מבזק קצר ומדויק עדיף על מילוי מומצא";
 }
 
 function buildEditorialPrompt(items) {
@@ -1286,35 +1463,51 @@ function buildEditorialPrompt(items) {
     sourceName: item.sourceName,
     defaultCategory: item.defaultCategory,
     title: item.rawTitle,
-    snippet: item.rawSnippet.slice(0, 700),
+    snippet: String(item.rawSnippet || "").slice(0, 900),
+    // Full publisher text extracted from the article page / RSS body. This is
+    // the material for a rich article; the snippet alone was the old bottleneck.
+    sourceText: String(item.articleText || item.rawContentText || "").slice(0, 12000),
+    targetLength: targetWordsForItem(item),
     url: item.sourceUrl,
     consensusSourceCount: item.consensus?.independentSources?.length || 1,
     consensusSources: item.consensus?.hasBroadConsensus ? item.consensus.independentSources : [],
     consensusSnippets: item.consensus?.hasBroadConsensus ? item.consensus.snippets : [],
+    relatedSnippets: item.consensus?.relatedSnippets || [],
   }));
 
-  return `אתה עורך החדשות הטכנולוגי של "AI Pulse" המיועד לקהל הקוראים הרחב בישראל ולקוראים מתחילים שרוצים להבין טכנולוגיה ובינה מלאכותית מאפס.
-קבל רשימת כתבות אמיתיות מ-RSS. עבור כל כתבה החזר אובייקט ב-JSON בלבד (מערך JSON תקין, ללא טקסט מסביב).
+  return `אתה כתב חדשות טכנולוגיה ותיק בעיתון ישראלי. אתה כותב כתבות חדשות בעברית לקהל רחב, גם לקוראים שמתחילים בתחום. הכתבה חייבת להיקרא כמו כתבה של כתב אנושי, לא כמו סיכום של מודל שפה.
+קבל רשימת כתבות אמיתיות עם טקסט המקור (sourceText). עבור כל כתבה החזר אובייקט במערך JSON תקין בלבד, בלי טקסט מסביב.
 
-כללים קריטיים:
-1. אל תמציא עובדות! התבסס אך ורק על הכותרת והתקציר שסופקו.
-2. תרגם/כתוב בעברית טבעית, ברורה ופשוטה הפונה לקהל הקוראים הכללי. אסור בהחלט לפנות לאדם מסוים או לשם פרטי (כגון "דודי", "למה זה שווה לדודי" או "בשבילך, דודי"). השתמש תמיד בניסוח ניטרלי לכל הקוראים כגון "למה זה חשוב" או "מה זה אומר למשתמשים".
-3. קטגוריה (category) חייבת להיות אחת מתוך: "ai", "models", "tools", "hardware", "security", "wonder".
-   - השתמש ב-"wonder" (דברים יפים) לסיפורים מעוררי השראה, מדע, חלל, רובוטיקה מדהימה או פריצות דרך מפתיעות.
-4. חשיבות (importance): מספר שלם בין 1 ל-10. תן 8-10 רק לחדשות באמת גדולות וחשובות (השקת מודל משמעותי, כלי מפתח מרכזי, פריצת דרך אמיתית).
-5. סיווג מדויק (בוליאני):
-   - "isNewModel": true רק אם הכתבה מכריזה על מודל AI חדש או גרסה חדשה של מודל.
-   - "isNewTool": true רק אם הכתבה מציגה כלי/סוכן/פלטפורמה חדשה למפתחים או למשתמשים.
-   - "isResearch": true רק אם זה מחקר מדעי, מאמר אקדמי, arXiv או בנצ'מרק טכני.
-   - "isBeautiful": true רק אם זה סיפור מעורר השראה/מדע/חלל/רובוטיקה מופלאה.
-6. סיכום קצר (summary): 1-2 משפטים תמציתיים (עד 190 תווים).
-7. גוף הכתבה (bodyMarkdown): 3-4 פסקאות קצרות בפורמט Markdown עם כותרות משנה (### למה זה חשוב / ### מה זה אומר למשתמשים) שמסבירות מה קרה ולמה זה חשוב לכל קורא. הפרידו בין עובדות לפרשנות.
-8. מושגים טכניים (terms): רשימה של 2-4 מושגים טכניים שמופיעים בכתבה עם הסבר פשוט מאפס בעברית (כל אובייקט: {"term": "...", "simple": "..."}).
-9. קונצנזוס של מקורות מרובים ("מה אומרים על זה"):
-   - רק אם consensusSourceCount >= 3 ו-consensusSnippets אינו ריק:
-     סכם בקצרה בעברית (עד 240 תווים ב-opinionSummary) מה ההתרשמות/התגובה הכללית של התעשייה והקהילה על בסיס consensusSnippets בלבד, קבע opinionSentiment ("positive" | "negative" | "mixed"), ורשום את שמות המקורות ב-opinionSources.
-   - אם consensusSourceCount < 3 או consensusSnippets ריק: חובה להשאיר opinionSummary="", opinionSentiment="", opinionSources=[]. אסור להמציא דעות!
-10. זמן קריאה (readTimeMinutes): 1 עד 4.
+עובדות וייחוס:
+1. אל תמציא עובדות, מספרים, תאריכים, ציטוטים או שמות. כל פרט חייב לבוא מהכותרת, מהתקציר, מ-sourceText או מ-relatedSnippets.
+2. יחס מידע למקורו בתוך הכתבה: "לפי החברה", "החוקרים כתבו", "כך עולה מההכרזה", "לפי הדיווח". הפרד עובדה מפרשנות: פרשנות תיכתב כהערכה ("המשמעות היא...", "זה עשוי..."), לא כעובדה.
+3. אם פרט חשוב חסר בחומר, כתוב במפורש שהוא עדיין לא ידוע או לא פורסם. אל תמלא חללים בניחושים.
+4. אל תפנה לקורא בשם פרטי, אל תסביר שהטקסט נוצר או סוכם, ואל תטען שהיית במקום.
+
+כותרת ותקציר:
+5. title: כותרת חדשות מדויקת וחדה כמו באתר חדשות ישראלי, עד כ-90 תווים. בלי קליקבייט ריק ("לא תאמינו", "זה משנה הכול") ובלי הבטחה שהכתבה לא מקיימת.
+6. summary: שני משפטים שמושכים לקרוא ונותנים את העיקר, עד 260 תווים. לא לחזור על הכותרת במילים אחרות.
+
+גוף הכתבה (bodyMarkdown):
+7. אורך לפי targetLength של כל כתבה. כתבה רגילה עם חומר: בערך 450-800 מילים. כתבה חשובה: 700-1100. מבזק קצר רק כשבאמת אין חומר.
+8. פתיחה (ליד) של 2-3 משפטים בלי כותרת משנה: מה החידוש, מי הכריז או מה קרה, ומה הפרט הכי מעניין. הפתיחה שונה בכל כתבה לפי הסיפור; אל תתחיל שתי כתבות באותה תבנית.
+9. אחרי הפתיחה, 3-5 כותרות משנה קצרות (###) שבחרת לפי הסיפור, למשל: מה בדיוק הוכרז / הפרטים החשובים / איך זה עובד / למה זה חשוב / למי זה משנה / מה עדיין לא ידוע / מה הצעד הבא. לא חובה להשתמש בכולן, ולא באותו סדר בכל כתבה.
+10. בתוך הסעיפים: פרטים ומספרים מהמקור, רקע קצר שמסביר מאיפה זה בא, דוגמה מעשית אחת כשאפשר מהחומר, מגבלות ומה שעדיין לא ידוע, ומה צפוי בהמשך אם המקור אומר.
+11. פסקאות קצרות וקריאות (2-4 משפטים), משפטים מגוונים באורך, פעלים חזקים ומדויקים. רשימת תבליטים רק כשיש באמת רשימה (מחירים, תכונות, תאריכים), לא כתחליף לכתיבה.
+12. מונח טכני שמופיע בפעם הראשונה מוסבר במשפט קצר בתוך הכתבה, בלי לעצור את הזרימה.
+
+סגנון כתב חדשות, לא AI:
+13. אסורות קלישאות ותבניות של מודל שפה: "בעולם המתפתח", "בעידן הדיגיטלי", "חשוב לציין", "לסיכום", "בנוסף לכך" בתחילת כל פסקה, "יתרה מכך", "אין ספק ש", "בסופו של דבר", "מהפכני" או "פורץ דרך" בלי הוכחה מהמקור, ומבנה זהה בכל כתבה.
+14. עברית עיתונאית טבעית: מילים פשוטות, בלי תרגום מילולי מאנגלית, בלי סופרלטיבים ריקים. שם של מוצר/מודל/חברה נשאר באנגלית כפי שהוא.
+15. אל תסיים בפסקת סיכום גנרית. הסיום הוא הפרט האחרון החשוב: מגבלה, שאלה פתוחה, או הצעד הבא.
+
+סיווג:
+16. category אחת מתוך: "ai", "models", "tools", "hardware", "security", "wonder". "wonder" לסיפורי מדע, חלל, רובוטיקה ודברים יפים מעוררי השראה.
+17. importance: 1-10. 8-10 רק לחדשות גדולות באמת (מודל משמעותי, כלי מרכזי, פריצת דרך מוכחת).
+18. isNewModel / isNewTool / isResearch / isBeautiful: בוליאני מדויק לפי הכתבה בלבד.
+19. terms: 2-4 מושגים טכניים מהכתבה עם הסבר פשוט מאפס בעברית: {"term": "...", "simple": "..."}.
+20. readTimeMinutes: לפי אורך הגוף שכתבת, 2-6.
+21. "מה אומרים על זה": רק אם consensusSourceCount >= 3 ו-consensusSnippets לא ריק, סכם עד 240 תווים ב-opinionSummary את התגובה הכללית מהמקורות בלבד, קבע opinionSentiment ("positive"|"negative"|"mixed") ורשום opinionSources. אחרת opinionSummary="", opinionSentiment="", opinionSources=[]. relatedSnippets הם הקשר בלבד, לא בסיס לדעה.
 
 סכמת הפלט לכל איבר במערך:
 {
@@ -1339,6 +1532,36 @@ function buildEditorialPrompt(items) {
 ${JSON.stringify(inputPayload, null, 2)}`;
 }
 
+function buildRewritePrompt(entries) {
+  const payload = entries.map((entry, idx) => ({
+    index: idx,
+    sourceName: entry.item.sourceName,
+    title: entry.item.rawTitle,
+    snippet: String(entry.item.rawSnippet || "").slice(0, 900),
+    sourceText: String(entry.item.articleText || entry.item.rawContentText || "").slice(0, 12000),
+    targetLength: targetWordsForItem(entry.item),
+    url: entry.item.sourceUrl,
+    currentDraft: {
+      title: entry.ai.title || "",
+      summary: entry.ai.summary || "",
+      bodyMarkdown: String(entry.ai.bodyMarkdown || "").slice(0, 6000),
+    },
+    problems: entry.quality.tooShort
+      ? "הטיוטה קצרה מדי ביחס לחומר המקור"
+      : entry.quality.genericHits >= 3
+        ? "הטיוטה מלאה בקלישאות של מודל שפה ונשמעת גנרית"
+        : "לטיוטה חסרות כותרות משנה ומבנה של כתבת חדשות",
+  }));
+  return `אתה כתב חדשות טכנולוגיה ותיק. הטיוטות הבאות נדחו בעריכה כי הן קצרות או נשמעות כמו טקסט של מודל שפה. כתוב כל אחת מחדש ככתבת חדשות עברית מלאה, רק מהעובדות ב-sourceText ובתקציר, בלי להמציא מספרים או ציטוטים.
+אורך לפי targetLength. פתיחה חדה בלי כותרת משנה, אחריה 3-5 כותרות משנה (###) לפי הסיפור: מה הוכרז, הפרטים, למה זה חשוב, למי זה משנה, מה עדיין לא ידוע, מה הלאה.
+יחס למקור ("לפי החברה", "החוקרים כתבו"), הפרד עובדה מפרשנות, פסקאות קצרות, פעלים חזקים.
+אסור: "בעולם המתפתח", "חשוב לציין", "לסיכום", "בנוסף לכך", "מהפכני/פורץ דרך" בלי הוכחה, פנייה לקורא בשם, הסבר שהטקסט נוצר או סוכם, סיום גנרי.
+החזר מערך JSON בלבד באותה סכמה: index, title, summary (עד 260 תווים), bodyMarkdown, category, importance, readTimeMinutes, isNewModel, isNewTool, isResearch, isBeautiful, opinionSummary, opinionSentiment, opinionSources, terms. שמור category/importance/דגלים מהטיוטה אם הם נכונים, ו-opinion ריק אם לא היה קונצנזוס.
+
+הטיוטות והחומר:
+${JSON.stringify(payload, null, 2)}`;
+}
+
 async function callGroqBatch(items, prompt) {
   if (!GROQ_API_KEY) {
     throw new Error("GROQ_API_KEY is not configured.");
@@ -1357,7 +1580,8 @@ async function callGroqBatch(items, prompt) {
         },
         body: JSON.stringify({
           model: GROQ_MODEL,
-          temperature: 0.2,
+          temperature: 0.35,
+          max_tokens: 8192,
           response_format: { type: "json_object" },
           messages: [
             {
@@ -1408,8 +1632,7 @@ async function callGroqBatch(items, prompt) {
   throw new Error("Groq fallback failed.");
 }
 
-async function callGeminiBatch(items) {
-  const prompt = buildEditorialPrompt(items);
+async function callAiBatchOnce(items, prompt) {
   let lastGeminiError = null;
 
   for (const model of GEMINI_MODELS) {
@@ -1427,7 +1650,8 @@ async function callGeminiBatch(items) {
             body: JSON.stringify({
               contents: [{ role: "user", parts: [{ text: prompt }] }],
               generationConfig: {
-                temperature: 0.2,
+                temperature: 0.35,
+                maxOutputTokens: 8192,
                 responseMimeType: "application/json",
               },
             }),
@@ -1474,6 +1698,79 @@ async function callGeminiBatch(items) {
   }
 
   throw lastGeminiError || new Error("All Gemini models failed for batch processing.");
+}
+
+/**
+ * Long-form articles do not fit 8-at-a-time: split into chunks of 2 (max 2 in
+ * flight) so 450-1100-word bodies are not truncated, then remap indexes.
+ */
+async function callGeminiBatch(items) {
+  const chunks = [];
+  for (let i = 0; i < items.length; i += 2) {
+    chunks.push({ offset: i, items: items.slice(i, i + 2) });
+  }
+  const results = [];
+  let modelUsed = "";
+  let providerUsed = "gemini";
+  let cursor = 0;
+  async function worker() {
+    while (cursor < chunks.length) {
+      const chunk = chunks[cursor++];
+      const out = await callAiBatchOnce(chunk.items, buildEditorialPrompt(chunk.items));
+      modelUsed = out.modelUsed || modelUsed;
+      providerUsed = out.providerUsed || providerUsed;
+      for (const entry of out.results || []) {
+        if (typeof entry?.index === "number") {
+          results.push({ ...entry, index: entry.index + chunk.offset });
+        }
+      }
+    }
+  }
+  await Promise.all([worker(), worker()]);
+  return { results, modelUsed, providerUsed };
+}
+
+/** One rewrite pass for drafts that are too short for their material or generic. */
+async function improveArticleQuality(items, aiResults) {
+  const byIndex = new Map();
+  for (const entry of aiResults || []) {
+    if (typeof entry?.index === "number") byIndex.set(entry.index, entry);
+  }
+  const weak = [];
+  items.forEach((item, idx) => {
+    const ai = byIndex.get(idx);
+    if (!ai) return;
+    const quality = assessArticleQuality(ai, item);
+    quality.tooShort = quality.materialChars >= 2500 && quality.words < 380;
+    if (quality.needsRewrite) weak.push({ item, ai, quality, originalIndex: idx });
+  });
+  if (weak.length === 0) return aiResults;
+  console.log(`Quality gate: rewriting ${weak.length} short/generic draft(s) once in newsroom style.`);
+  try {
+    const rewritten = await callAiBatchOnce(
+      weak.map((w) => w.item),
+      buildRewritePrompt(weak),
+    );
+    for (const entry of rewritten.results || []) {
+      if (typeof entry?.index !== "number") continue;
+      const target = weak[entry.index];
+      if (!target) continue;
+      const before = assessArticleQuality(target.ai, target.item);
+      const after = assessArticleQuality(entry, target.item);
+      const better =
+        after.words > before.words + 60 ||
+        (after.genericHits < before.genericHits && after.words >= before.words - 40);
+      if (better) {
+        byIndex.set(target.originalIndex, { ...entry, index: target.originalIndex });
+        console.log(
+          `✓ Rewrite accepted: ${before.words} -> ${after.words} words, generic ${before.genericHits} -> ${after.genericHits}.`,
+        );
+      }
+    }
+  } catch (err) {
+    console.warn(`Quality rewrite failed, keeping original drafts: ${sanitizeErrorMessage(err)}`);
+  }
+  return [...byIndex.values()];
 }
 
 // ---------------------------------------------------------------------------
@@ -1533,7 +1830,17 @@ async function main() {
   };
 
   try {
-    const cleanup = await cleanupDuplicatesAndImages(db);
+    let cleanup;
+    try {
+      cleanup = await cleanupDuplicatesAndImages(db);
+    } catch (err) {
+      // Firestore quota/permission failure here used to fail every cycle in
+      // the hour loop. Degrade clearly and let the next cycle retry.
+      health.status = "degraded";
+      pushError(`cleanup: ${sanitizeErrorMessage(err)}`);
+      console.warn(`⚠ Cleanup failed, skipping this cycle: ${sanitizeErrorMessage(err)}`);
+      return;
+    }
     health.duplicatesDeleted += cleanup.deleted;
     health.imagesBackfilled += cleanup.backfilled;
 
@@ -1573,7 +1880,10 @@ async function main() {
 
           const rawSnippet = stripHtml(
             item.contentSnippet || item.summary || item.content || ""
-          );
+          ).slice(0, 1200);
+          const rawContentText = stripHtml(
+            item["content:encoded"] || item.contentEncoded || item.content || ""
+          ).slice(0, 14000);
           if (!isRelevantCandidate({ title: rawTitle, snippet: rawSnippet })) continue;
 
           // Never backdate missing/unparseable dates to `nowMs` (prevents evergreen quota padding)
@@ -1600,6 +1910,7 @@ async function main() {
             rawTitle,
             sourceTitle: rawTitle,
             rawSnippet,
+            rawContentText,
             rssImageUrl,
             rssImageCandidates,
             rssYouTubeVideoId: rssYt.videoId,
@@ -1694,7 +2005,11 @@ async function main() {
     );
 
     // Read current daily push counter for health reporting
-    const statsSnapInitial = await statsRef.get();
+    const statsSnapInitial = await statsRef.get().catch((err) => {
+      health.status = "degraded";
+      pushError(`stats: ${sanitizeErrorMessage(err)}`);
+      return { exists: false, data: () => ({}) };
+    });
     let sentToday = statsSnapInitial.exists ? Number(statsSnapInitial.data()?.sentCount || 0) : 0;
     if (!Number.isFinite(sentToday) || sentToday < 0) sentToday = 0;
     let lastPushAtMs = statsSnapInitial.exists ? Number(statsSnapInitial.data()?.lastPushAtMs || 0) : 0;
@@ -1729,6 +2044,7 @@ async function main() {
         item.imageKey = normalizeImageKey(item.imageUrl);
         item.imageCredit = item.imageUrl ? `תמונה: ${item.sourceName}` : "";
         item.consensus = consensus;
+        item.articleText = pageMeta.articleText || item.rawContentText || "";
 
         // Safe & free official YouTube video resolution (embedded in source OR official company YouTube channel feed)
         const directVideoId = item.rssYouTubeVideoId || pageMeta.youtubeVideoId || "";
@@ -1771,7 +2087,20 @@ async function main() {
     }
 
     // ONE batched AI request (Gemini primary -> optional Groq backup if GROQ_API_KEY is set)
-    const { results: aiResults, modelUsed, providerUsed } = await callGeminiBatch(filteredForAi);
+    let aiBatch;
+    try {
+      aiBatch = await callGeminiBatch(filteredForAi);
+    } catch (err) {
+      // All AI providers down/quota: skip this cycle degraded instead of
+      // failing the whole hour-long workflow run. Articles are not marked
+      // seen, so the next 5-minute cycle retries them.
+      health.status = "degraded";
+      pushError(`ai: ${sanitizeErrorMessage(err)}`);
+      console.warn(`⚠ AI batch failed, skipping this cycle: ${sanitizeErrorMessage(err)}`);
+      return;
+    }
+    const aiResults = await improveArticleQuality(filteredForAi, aiBatch.results);
+    const { modelUsed, providerUsed } = aiBatch;
     health.geminiModelUsed = modelUsed;
     health.aiProviderUsed = providerUsed || "gemini";
     const byIndex = new Map();
@@ -1799,7 +2128,11 @@ async function main() {
         ? ai.category
         : src.defaultCategory;
       const importance = Math.max(1, Math.min(10, Math.round(Number(ai.importance) || 5)));
-      const readTimeMinutes = Math.max(1, Math.min(10, Math.round(Number(ai.readTimeMinutes) || 2)));
+      const bodyWordCount = countWords(String(ai.bodyMarkdown || "").replace(/[#>*_-]/g, " "));
+      const readTimeMinutes = Math.max(
+        1,
+        Math.min(8, Math.ceil(bodyWordCount / 180) || Math.round(Number(ai.readTimeMinutes) || 2)),
+      );
       const terms = Array.isArray(ai.terms)
         ? ai.terms
             .filter((t) => t?.term && t?.simple)
@@ -1861,7 +2194,9 @@ async function main() {
 
       // Allocate a GLOBALLY UNIQUE primary image (source -> same-site -> Wikimedia/Openverse)
       // AND a DISTINCT registered fallbackImageUrl via the permanent sharded Firestore registry.
-      const allocatedImgs = await allocateArticleImages({
+      let allocatedImgs;
+      try {
+        allocatedImgs = await allocateArticleImages({
         articleId: src.id,
         title: src.rawTitle || aiTitle,
         summary: src.rawSnippet || aiSummary,
@@ -1879,10 +2214,31 @@ async function main() {
           }
           return extra;
         },
-        timeoutMs: IMAGE_CHECK_TIMEOUT_MS,
-      });
+          timeoutMs: IMAGE_CHECK_TIMEOUT_MS,
+        });
+      } catch (err) {
+        health.status = "degraded";
+        pushError(`image_allocate: ${sanitizeErrorMessage(err)}`);
+        console.warn(`⚠ Image allocation failed, skipping article: ${aiTitle} (${sanitizeErrorMessage(err)})`);
+        continue;
+      }
 
       const finalImageUrl = allocatedImgs.imageUrl;
+      if (
+        !finalImageUrl?.startsWith("https://") ||
+        !allocatedImgs.fallbackImageUrl?.startsWith("https://") ||
+        allocatedImgs.fallbackImageUrl === finalImageUrl ||
+        !allocatedImgs.imageIdentity ||
+        !allocatedImgs.fallbackImageIdentity ||
+        allocatedImgs.fallbackImageIdentity === allocatedImgs.imageIdentity
+      ) {
+        // Delivery condition: never publish an article that can show a blank
+        // image rectangle. Skip it this run; a later run can retry allocation.
+        health.status = "degraded";
+        pushError(`image_gate: no unique primary+fallback for ${src.sourceName}`);
+        console.warn(`⚠ Skipped article without unique primary+fallback image: ${aiTitle}`);
+        continue;
+      }
       const postAiFp = {
         ...preImgFp,
         imageKey: normalizeImageUrlKey(finalImageUrl),
@@ -1911,15 +2267,20 @@ async function main() {
         storyKey: postAiFp.storyKey.slice(0, 120),
         sourceUrl: src.sourceUrl,
         imageUrl: finalImageUrl,
+        imageThumbnailUrl: allocatedImgs.imageThumbnailUrl || finalImageUrl,
         imageIdentity: allocatedImgs.imageIdentity,
         imageOrigin: allocatedImgs.imageOrigin,
         imageCredit: allocatedImgs.imageCredit,
         imageLicense: allocatedImgs.imageLicense,
         fallbackImageUrl: allocatedImgs.fallbackImageUrl,
+        fallbackImageThumbnailUrl:
+          allocatedImgs.fallbackImageThumbnailUrl || allocatedImgs.fallbackImageUrl,
         fallbackImageIdentity: allocatedImgs.fallbackImageIdentity,
         fallbackImageCredit: allocatedImgs.fallbackImageCredit,
         fallbackImageLicense: allocatedImgs.fallbackImageLicense,
         readTimeMinutes,
+        bodyVersion: 2,
+        bodyWordCount,
         publishedAtMs: src.publishedAtMs,
         publishedDateLabel: dateLabel,
         publishedTimeLabel: timeLabel,
@@ -1949,7 +2310,10 @@ async function main() {
           console.log(`↷ Article ${src.id} already exists, skipping duplicate write/push.`);
           continue;
         }
-        throw err;
+        health.status = "degraded";
+        pushError(`save(${src.id}): ${sanitizeErrorMessage(err)}`);
+        console.warn(`⚠ Saving article failed, skipping: ${docData.title} (${sanitizeErrorMessage(err)})`);
+        continue;
       }
     }
 
@@ -2061,8 +2425,9 @@ async function main() {
           title: notifTitle,
           body: article.summary,
         };
-        if (article.imageUrl && article.imageUrl.startsWith("https://")) {
-          notificationPayload.imageUrl = article.imageUrl;
+        const notifImage = article.imageThumbnailUrl || article.imageUrl;
+        if (notifImage && notifImage.startsWith("https://")) {
+          notificationPayload.imageUrl = notifImage;
         }
 
         await messaging.send({
@@ -2075,6 +2440,10 @@ async function main() {
             title: notificationPayload.title,
             body: article.summary,
             imageUrl: article.imageUrl || "",
+            imageThumbnailUrl: article.imageThumbnailUrl || "",
+            imageIdentity: article.imageIdentity || "",
+            fallbackImageUrl: article.fallbackImageUrl || "",
+            fallbackImageThumbnailUrl: article.fallbackImageThumbnailUrl || "",
             sourceUrl: article.sourceUrl,
             importance: String(article.importance || 5),
             isNewModel: String(Boolean(article.isNewModel)),

@@ -1,6 +1,11 @@
 import crypto from "node:crypto";
 import { initializeApp, cert } from "firebase-admin/app";
 import { getFirestore, FieldValue } from "firebase-admin/firestore";
+import {
+  appendAdminMemory,
+  formatAdminHistory,
+  ADMIN_MEMORY_MAX_CHARS,
+} from "./admin-ai-memory.mjs";
 
 const ADMIN_EMAIL = "d0527102665@gmail.com";
 const DATABASE_ID =
@@ -8,6 +13,13 @@ const DATABASE_ID =
   "ai-studio-android-aipulse-270afc62-1d29-4fbc-8d37-08b336efbfcc";
 const FIREBASE_SERVICE_ACCOUNT = process.env.FIREBASE_SERVICE_ACCOUNT || "";
 const GEMINI_API_KEY = (process.env.GEMINI_API_KEY || "").trim();
+const GEMINI_ADMIN_API_KEY = (process.env.GEMINI_ADMIN_API_KEY || "").trim();
+// Dedicated admin-chat key when Dudi adds it as a GitHub Secret. Selection is
+// by presence only: if GEMINI_ADMIN_API_KEY exists, the main news key is not
+// used by this processor at all (no key rotation to bypass quota). If it does
+// not exist, admin chat uses GEMINI_API_KEY, then Groq as provider fallback.
+const ADMIN_GEMINI_KEY = GEMINI_ADMIN_API_KEY || GEMINI_API_KEY;
+const ADMIN_GEMINI_KEY_LABEL = GEMINI_ADMIN_API_KEY ? "Gemini admin" : "Gemini";
 const GROQ_API_KEY = (process.env.GROQ_API_KEY || "").trim();
 const GROQ_MODEL = (process.env.GROQ_MODEL || "llama-3.3-70b-versatile").trim();
 const GEMINI_MODELS = [
@@ -15,8 +27,8 @@ const GEMINI_MODELS = [
   "gemini-3.8-flash",
   "gemini-2.5-flash",
 ];
-const MAX_REQUESTS_PER_RUN = 8;
-const REQUEST_TIMEOUT_MS = Number(process.env.ADMIN_AI_TIMEOUT_MS || "45000");
+const MAX_REQUESTS_PER_RUN = 20; // sequential queue so requests never mix; no artificial rate limit
+const REQUEST_TIMEOUT_MS = Number(process.env.ADMIN_AI_TIMEOUT_MS || "120000");
 const STALE_PROCESSING_MS = 10 * 60 * 1000;
 const VALID_ID_RE = /^[a-zA-Z0-9_-]{1,128}$/;
 const RUN_ID = process.env.GITHUB_RUN_ID || crypto.randomBytes(6).toString("hex");
@@ -24,6 +36,7 @@ const RUN_ID = process.env.GITHUB_RUN_ID || crypto.randomBytes(6).toString("hex"
 function sanitizeErrorMessage(err) {
   let msg = err instanceof Error ? err.message : String(err || "Unknown error");
   if (GEMINI_API_KEY) msg = msg.replaceAll(GEMINI_API_KEY, "[REDACTED]");
+  if (GEMINI_ADMIN_API_KEY) msg = msg.replaceAll(GEMINI_ADMIN_API_KEY, "[REDACTED]");
   if (GROQ_API_KEY) msg = msg.replaceAll(GROQ_API_KEY, "[REDACTED]");
   const ghTok = (process.env.GH_TOKEN || process.env.GITHUB_TOKEN || "").trim();
   if (ghTok) msg = msg.replaceAll(ghTok, "[REDACTED]");
@@ -71,9 +84,9 @@ const db = getFirestore(app, DATABASE_ID);
 async function gatherServerContext(articleId) {
   const [healthSnap, recentArticlesSnap, usersSnap, reportsSnap, pushControlSnap] = await Promise.all([
     db.collection("meta").doc("health").get().catch(() => null),
-    db.collection("articles").orderBy("publishedAtMs", "desc").limit(12).get().catch(() => null),
-    db.collection("users").limit(500).get().catch(() => null),
-    db.collection("article_reports").limit(30).get().catch(() => null),
+    db.collection("articles").orderBy("publishedAtMs", "desc").limit(8).get().catch(() => null),
+    db.collection("users").limit(200).get().catch(() => null),
+    db.collection("article_reports").limit(10).get().catch(() => null),
     db.collection("meta").doc("pushControl").get().catch(() => null),
   ]);
 
@@ -92,7 +105,7 @@ async function gatherServerContext(articleId) {
         publishedDateLabel: String(a.publishedDateLabel || ""),
         publishedTimeLabel: String(a.publishedTimeLabel || ""),
         summary: String(a.summary || ""),
-        bodySnippet: String(a.bodyMarkdown || "").slice(0, 1500),
+        bodySnippet: String(a.bodyMarkdown || "").slice(0, 1000),
         opinionSummary: String(a.opinionSummary || ""),
       };
     }
@@ -205,7 +218,7 @@ function formatContextForPrompt(reqData, ctx) {
 
   if (ctx.recentArticles.length > 0) {
     const lines = ctx.recentArticles
-      .slice(0, 10)
+      .slice(0, 6)
       .map(
         (a, idx) =>
           `${idx + 1}. [${a.importance}/10${a.isNewModel ? " · מודל חדש" : ""}${a.isNewTool ? " · כלי חדש" : ""}] ` +
@@ -247,73 +260,168 @@ function detectSuggestedAdminAction(question, articleId) {
   return {};
 }
 
-async function callAdminAiModel(systemPrompt, userPrompt) {
-  if (GEMINI_API_KEY) {
-    for (const model of GEMINI_MODELS) {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
-      try {
-        const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(GEMINI_API_KEY)}`;
-        const res = await fetch(endpoint, {
-          method: "POST",
-          signal: controller.signal,
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            systemInstruction: { parts: [{ text: systemPrompt }] },
-            contents: [{ role: "user", parts: [{ text: userPrompt }] }],
-            generationConfig: { temperature: 0.3 },
-          }),
-        });
-        if (!res.ok) {
-          console.warn(`Gemini ${model} HTTP ${res.status}`);
-          continue;
-        }
-        const data = await res.json();
-        const text = data?.candidates?.[0]?.content?.parts?.map((p) => p.text || "").join("").trim();
-        if (text) return { reply: text, provider: `Gemini (${model})` };
-      } catch (err) {
-        console.warn(`Gemini ${model} failed: ${sanitizeErrorMessage(err)}`);
-      } finally {
-        clearTimeout(timer);
-      }
-    }
-  }
+// Admin chat: GEMINI_ADMIN_API_KEY if present, otherwise GEMINI_API_KEY,
+// then Groq. Keys stay in GitHub Secrets only, never in the APK/Firestore.
+// No artificial rate limit or small answer cap; only a technical timeout and
+// sequential queue processing. No key rotation to bypass provider quota.
+let lastQuotaRetryAfterSec = 0;
 
-  if (GROQ_API_KEY) {
+async function callGroqChat(systemPrompt, userPrompt) {
+  if (!GROQ_API_KEY) return null;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+  try {
+    const res = await fetch("https://api.groq.com/openai/v1/chat/completions", {
+      method: "POST",
+      signal: controller.signal,
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${GROQ_API_KEY}`,
+      },
+      body: JSON.stringify({
+        model: GROQ_MODEL,
+        temperature: 0.3,
+        max_tokens: 8192,
+        messages: [
+          { role: "system", content: systemPrompt },
+          { role: "user", content: userPrompt },
+        ],
+      }),
+    });
+    if (res.status === 429) {
+      lastQuotaRetryAfterSec = Number(res.headers.get("retry-after") || 0) || 0;
+      console.warn("Groq HTTP 429 (quota/rate limit)");
+      return null;
+    }
+    if (!res.ok) {
+      console.warn(`Groq HTTP ${res.status}`);
+      return null;
+    }
+    const data = await res.json();
+    const text = data?.choices?.[0]?.message?.content?.trim();
+    return text ? { reply: text, provider: `Groq (${GROQ_MODEL})` } : null;
+  } catch (err) {
+    console.warn(`Groq failed: ${sanitizeErrorMessage(err)}`);
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function callGeminiChat(systemPrompt, userPrompt) {
+  if (!ADMIN_GEMINI_KEY) return null;
+  for (const model of GEMINI_MODELS) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
     try {
-      const res = await fetch("https://api.groq.com/openai/v1/chat/completions", {
+      const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(ADMIN_GEMINI_KEY)}`;
+      const res = await fetch(endpoint, {
         method: "POST",
         signal: controller.signal,
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${GROQ_API_KEY}`,
-        },
+        headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          model: GROQ_MODEL,
-          temperature: 0.3,
-          messages: [
-            { role: "system", content: systemPrompt },
-            { role: "user", content: userPrompt },
-          ],
+          systemInstruction: { parts: [{ text: systemPrompt }] },
+          contents: [{ role: "user", parts: [{ text: userPrompt }] }],
+          generationConfig: { temperature: 0.3, maxOutputTokens: 8192 },
         }),
       });
-      if (res.ok) {
-        const data = await res.json();
-        const text = data?.choices?.[0]?.message?.content?.trim();
-        if (text) return { reply: text, provider: `Groq (${GROQ_MODEL})` };
-      } else {
-        console.warn(`Groq HTTP ${res.status}`);
+      if (res.status === 429) {
+        lastQuotaRetryAfterSec = Number(res.headers.get("retry-after") || 0) || lastQuotaRetryAfterSec;
+        console.warn(`Gemini ${model} HTTP 429 (quota/rate limit)`);
+        continue;
       }
+      if (!res.ok) {
+        console.warn(`Gemini ${model} HTTP ${res.status}`);
+        continue;
+      }
+      const data = await res.json();
+      const text = data?.candidates?.[0]?.content?.parts?.map((p) => p.text || "").join("").trim();
+      if (text) return { reply: text, provider: `${ADMIN_GEMINI_KEY_LABEL} (${model})` };
     } catch (err) {
-      console.warn(`Groq failed: ${sanitizeErrorMessage(err)}`);
+      console.warn(`Gemini ${model} failed: ${sanitizeErrorMessage(err)}`);
     } finally {
       clearTimeout(timer);
     }
   }
+  return null;
+}
 
-  throw new Error("לא הצלחנו לקבל תשובה מספקי ה-AI (בדוק GEMINI_API_KEY או GROQ_API_KEY בסודות GitHub).");
+async function callAdminAiModel(systemPrompt, userPrompt) {
+  lastQuotaRetryAfterSec = 0;
+  const gemini = await callGeminiChat(systemPrompt, userPrompt);
+  if (gemini) return gemini;
+  const groq = await callGroqChat(systemPrompt, userPrompt);
+  if (groq) return groq;
+  if (lastQuotaRetryAfterSec > 0) {
+    const mins = Math.max(1, Math.ceil(lastQuotaRetryAfterSec / 60));
+    throw new Error(
+      `מכסת ה-AI החינמית נוצלה כרגע (429). נסו שוב בעוד כ-${mins} דקות. שרת החדשות לא הושפע.`,
+    );
+  }
+  throw new Error(
+    "לא הצלחנו לקבל תשובה מספקי ה-AI כרגע (מכסה, זמן תגובה או תקלה זמנית). נסו שוב בעוד כמה דקות. שרת החדשות לא הושפע.",
+  );
+}
+
+async function loadAdminChatHistoryAndMemory(data) {
+  let historyText = "";
+  let memorySummary = "";
+  const chatId = String(data.chatId || "");
+  const adminUid = String(data.adminUid || "");
+  try {
+    if (VALID_ID_RE.test(chatId)) {
+      const snap = await db
+        .collection("adminAiChats")
+        .doc(chatId)
+        .collection("messages")
+        .orderBy("createdAt", "desc")
+        .limit(81)
+        .get();
+      const msgs = snap.docs
+        .map((d) => ({ id: d.id, ...(d.data() || {}) }))
+        .filter((m) => m.id !== String(data.messageId || ""))
+        .reverse();
+      historyText = formatAdminHistory(msgs);
+    }
+  } catch (err) {
+    console.warn(`Admin history load failed: ${sanitizeErrorMessage(err)}`);
+  }
+  try {
+    if (VALID_ID_RE.test(adminUid)) {
+      const memSnap = await db.collection("adminAiMemory").doc(adminUid).get();
+      if (memSnap.exists) {
+        memorySummary = String(memSnap.data()?.summary || "").slice(0, ADMIN_MEMORY_MAX_CHARS);
+      }
+    }
+  } catch (err) {
+    console.warn(`Admin memory load failed: ${sanitizeErrorMessage(err)}`);
+  }
+  return { historyText, memorySummary };
+}
+
+async function updateAdminMemory(data, question, answer) {
+  const adminUid = String(data.adminUid || "");
+  if (!VALID_ID_RE.test(adminUid)) return;
+  try {
+    const ref = db.collection("adminAiMemory").doc(adminUid);
+    const snap = await ref.get();
+    const existing = snap.exists ? String(snap.data()?.summary || "") : "";
+    const { dateLabel } = getIsraelDateParts(new Date());
+    const summary = appendAdminMemory(existing, question, answer, dateLabel);
+    if (summary && summary !== existing) {
+      await ref.set(
+        {
+          adminUid,
+          summary,
+          updatedAt: FieldValue.serverTimestamp(),
+          updatedAtMs: Date.now(),
+        },
+        { merge: true },
+      );
+    }
+  } catch (err) {
+    console.warn(`Admin memory update failed: ${sanitizeErrorMessage(err)}`);
+  }
 }
 
 async function executeConfirmedAction(reqData) {
@@ -427,7 +535,7 @@ async function executeConfirmedAction(reqData) {
     }
     return {
       answer:
-        "לא ניתן להפעיל workflow_dispatch מיידי עם ההרשאות הנוכחיות, ולכן הבקשה סומנה — סריקת החדשות האוטומטית תופעל ממילא בריצה המתוזמנת הבאה (רצה כל 5 דקות).",
+        "לא ניתן להפעיל workflow_dispatch מיידי עם ההרשאות הנוכחיות, ולכן הבקשה סומנה — סריקת החדשות האוטומטית תופעל ממילא במחזור הבא (הלולאה בודקת כל 5 דקות).",
       provider: "GitHub Actions Schedule",
     };
   }
@@ -536,8 +644,8 @@ async function processSingleRequest(docSnap) {
       const batch = db.batch();
       batch.update(docRef, {
         status: "done",
-        answer: String(result.answer || "").slice(0, 12000),
-        response: String(result.answer || "").slice(0, 12000),
+        answer: String(result.answer || "").slice(0, 60000),
+        response: String(result.answer || "").slice(0, 60000),
         provider: String(result.provider || "GitHub Actions").slice(0, 120),
         errorMessage: "",
         completedAt: FieldValue.serverTimestamp(),
@@ -553,20 +661,26 @@ async function processSingleRequest(docSnap) {
 
     const ctx = await gatherServerContext(String(lockedData.articleId || "").trim());
     const contextText = formatContextForPrompt(lockedData, ctx);
+    const { historyText, memorySummary } = await loadAdminChatHistoryAndMemory(lockedData);
 
-    const systemPrompt = `אתה עוזר הניהול הפרטי של דודי (מנהל האפליקציה AI Pulse).
-ענה תמיד בעברית ברורה, עניינית ומדויקת.
-התבסס על הנתונים מהשרת, מהכתבות ומ-meta/health שסופקו להלן. אל תמציא נתונים שאינם בהקשר.
-לעולם אל תבצע או תטען שביצעת פעולות מחיקה או שינוי בעצמך — אם נדרשת פעולה (כגון מחיקת כתבה או עצירת התראות), ציין שהמנהל יכול לאשר אותה מפורשות בכפתור האישור באפליקציה.`;
+    const systemPrompt = `אתה עוזר ה-AI הפרטי של דודי, מנהל האפליקציה AI Pulse. אפשר לשאול אותך כל שאלה כללית, וגם שאלות על כתבות, שרת וניהול.
+ענה תמיד בעברית ברורה, עניינית ומדויקת, באורך שמתאים לשאלה ולמה שהמנהל ביקש.
+בשאלות על המערכת התבסס על הנתונים שסופקו ואל תמציא נתונים. בשאלות כלליות ענה מהידע שלך וציין אי-ודאות כשצריך.
+השתמש בזיכרון ובהיסטוריית השיחה שסופקו כדי להמשיך שיחה טבעית, אבל אל תחשוף אותם כרשימה אלא אם ביקשו.
+לעולם אל תבצע או תטען שביצעת פעולות מחיקה או שינוי בעצמך — אם נדרשת פעולה, ציין שהמנהל יכול לאשר אותה מפורשות בכפתור האישור באפליקציה.
+אל תבקש ואל תשמור סיסמאות, מפתחות API או סודות.`;
 
-    const userPrompt = contextText
-      ? `נתוני מערכת עדכניים מ-Firestore:\n${contextText}\n\nשאלת המנהל: ${question}`
-      : `שאלת המנהל: ${question}`;
+    const promptParts = [];
+    if (memorySummary) promptParts.push(`זיכרון מתמשך על המנהל והשיחות הקודמות:\n${memorySummary}`);
+    if (historyText) promptParts.push(`היסטוריית השיחה האחרונה:\n${historyText}`);
+    if (contextText) promptParts.push(`נתוני מערכת עדכניים מ-Firestore:\n${contextText}`);
+    promptParts.push(`שאלת המנהל: ${question.slice(0, 30000)}`);
+    const userPrompt = promptParts.join("\n\n").slice(0, 240000);
 
     const { reply, provider } = await callAdminAiModel(systemPrompt, userPrompt);
     const suggestion = detectSuggestedAdminAction(question, String(lockedData.articleId || "").trim());
 
-    const answer = String(reply).slice(0, 12000);
+    const answer = String(reply).slice(0, 60000);
     const batch = db.batch();
     batch.update(docRef, {
       status: "done",
@@ -603,6 +717,7 @@ async function processSingleRequest(docSnap) {
       }
     }
     await batch.commit();
+    await updateAdminMemory(lockedData, question, answer);
     console.log(`✓ Answered admin AI question ${docSnap.id} via ${provider}`);
   } catch (err) {
     const safeErr = sanitizeErrorMessage(err);
@@ -635,7 +750,7 @@ async function main() {
   const pendingSnap = await db
     .collection("adminAiRequests")
     .where("status", "==", "pending")
-    .limit(20)
+    .limit(50)
     .get();
 
   if (pendingSnap.empty) {

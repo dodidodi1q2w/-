@@ -15,6 +15,7 @@
     <string name="sources_title">כדי להעמיק</string>
     <string name="nav_news">קריאה</string>
     <string name="nav_saved">שמורים</string>
+    <string name="nav_ai">AI</string>
     <string name="nav_settings">הגדרות</string>
     <string name="copy_code">העתקת קוד</string>
     <string name="copied">הועתק</string>

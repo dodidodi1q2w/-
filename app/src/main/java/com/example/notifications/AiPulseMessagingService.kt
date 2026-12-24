@@ -3,6 +3,8 @@ package com.example.notifications
 import android.util.Log
 import com.example.data.PreferencesManager
 import com.example.data.ReaderTextSanitizer
+import com.example.ui.components.ImagePrefetchManager
+import com.example.ui.components.optimizedImageUrl
 import com.google.firebase.messaging.FirebaseMessagingService
 import com.google.firebase.messaging.RemoteMessage
 import kotlinx.coroutines.runBlocking
@@ -37,6 +39,24 @@ class AiPulseMessagingService : FirebaseMessagingService() {
         val topic = data["topic"] ?: FcmTopics.NEWS
         val imageUrl = data["imageUrl"]
             ?: remoteMessage.notification?.imageUrl?.toString().orEmpty()
+        val imageThumbnailUrl = data["imageThumbnailUrl"].orEmpty()
+        val imageIdentity = data["imageIdentity"].orEmpty()
+
+        // The article just arrived: download its home+reader images to the Coil
+        // disk cache right now via WorkManager, even if the notification itself
+        // is paused/filtered and even if the user never opens the article yet.
+        if (imageUrl.isNotBlank() || imageThumbnailUrl.isNotBlank()) {
+            ImagePrefetchManager.enqueueSingle(
+                context = applicationContext,
+                articleId = articleId.orEmpty(),
+                imageIdentity = imageIdentity,
+                imageUrl = imageUrl,
+                thumbnailUrl = imageThumbnailUrl,
+                fallbackImageUrl = data["fallbackImageUrl"].orEmpty(),
+                fallbackThumbnailUrl = data["fallbackImageThumbnailUrl"].orEmpty(),
+                sourceUrl = data["sourceUrl"].orEmpty(),
+            )
+        }
 
         val cleanTitle = ReaderTextSanitizer.clean(title)
         val cleanBody = ReaderTextSanitizer.clean(body)
@@ -73,7 +93,13 @@ class AiPulseMessagingService : FirebaseMessagingService() {
 
         if (!decision.shouldDeliver) return
 
-        val bitmap = if (imageUrl.isNotBlank()) downloadNotificationBitmap(imageUrl) else null
+        val bitmap = if (imageUrl.isNotBlank() || imageThumbnailUrl.isNotBlank()) {
+            downloadNotificationBitmap(
+                imageThumbnailUrl.ifBlank { optimizedImageUrl(imageUrl, 720, 405) }
+            )
+        } else {
+            null
+        }
         val channelId = if (topic == FcmTopics.WONDER) {
             NotificationChannels.WONDER
         } else {

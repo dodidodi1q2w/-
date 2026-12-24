@@ -23,7 +23,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.BookmarkBorder
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Bookmark
 import androidx.compose.material.icons.rounded.MenuBook
 import androidx.compose.material3.AlertDialog
@@ -81,20 +83,21 @@ import com.example.notifications.EXTRA_TARGET_ARTICLE_ID
 import com.example.notifications.sendTestNotification
 import com.example.notifications.syncFcmTopics
 import com.example.ui.components.HairlineRule
+import com.example.ui.screens.AdminAiChatScreen
 import com.example.ui.screens.AdminUsersScreen
 import com.example.ui.screens.ArticleReaderScreen
 import com.example.ui.screens.AuthScreen
 import com.example.ui.screens.FavoritesScreen
 import com.example.ui.screens.NewsFeedScreen
 import com.example.ui.screens.NotificationSettingsScreen
+import com.example.ui.components.AiPulseImageLoader
+import com.example.ui.components.ImagePrefetchManager
+import com.example.ui.theme.AiPulseIconViolet
+import com.example.ui.theme.AiPulseMastheadViolet
 import com.example.ui.theme.AiPulseTheme
 import com.example.ui.theme.EditorialDialogCorner
 import com.example.ui.theme.EditorialPillCorner
 import com.example.viewmodel.AiPulseViewModel
-import coil.Coil
-import coil.ImageLoader
-import coil.disk.DiskCache
-import coil.memory.MemoryCache
 import com.google.firebase.Firebase
 import com.google.firebase.auth.auth
 import kotlinx.coroutines.launch
@@ -108,6 +111,9 @@ enum class AppTab(
 ) {
     READ("read", R.string.nav_news, Icons.Rounded.MenuBook, Icons.Rounded.MenuBook),
     SAVED("saved", R.string.nav_saved, Icons.Rounded.Bookmark, Icons.Outlined.BookmarkBorder),
+    // Visible only to the admin (d0527102665@gmail.com); filtered out below
+    // for every other user, and Firestore rules block the data regardless.
+    AI("ai", R.string.nav_ai, Icons.Rounded.AutoAwesome, Icons.Outlined.AutoAwesome),
 }
 
 enum class OverlayScreen {
@@ -163,24 +169,8 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun configureImageLoader() {
-        val appCtx = applicationContext
-        Coil.setImageLoader(
-            ImageLoader.Builder(appCtx)
-                .memoryCache {
-                    MemoryCache.Builder(appCtx)
-                        .maxSizePercent(0.20)
-                        .strongReferencesEnabled(true)
-                        .build()
-                }
-                .diskCache {
-                    DiskCache.Builder()
-                        .directory(appCtx.cacheDir.resolve("image_cache"))
-                        .maxSizeBytes(50L * 1024L * 1024L)
-                        .build()
-                }
-                .crossfade(false)
-                .build()
-        )
+        AiPulseImageLoader.ensure(applicationContext)
+        ImagePrefetchManager.schedulePeriodic(applicationContext)
     }
 }
 
@@ -237,6 +227,7 @@ private fun AiPulseRoot(
     val selectedAdminAiChatId by viewModel.selectedAdminAiChatId.collectAsStateWithLifecycle()
     val adminAiSubmissionError by viewModel.adminAiSubmissionError.collectAsStateWithLifecycle()
     val isSubmittingAdminAi by viewModel.isSubmittingAdminAi.collectAsStateWithLifecycle()
+    val adminAiMemory by viewModel.adminAiMemory.collectAsStateWithLifecycle()
     val commentsState by viewModel.commentsState.collectAsStateWithLifecycle()
     val commentsCount by viewModel.commentsCount.collectAsStateWithLifecycle()
     val commentsHasMore by viewModel.commentsHasMore.collectAsStateWithLifecycle()
@@ -268,6 +259,10 @@ private fun AiPulseRoot(
 
     val currentUser = Firebase.auth.currentUser
     val isAdminUser = currentUser?.email?.equals(ADMIN_EMAIL, ignoreCase = true) == true
+    val visibleTabs = AppTab.entries.filter { it != AppTab.AI || isAdminUser }
+    LaunchedEffect(isAdminUser, activeTab) {
+        if (activeTab == AppTab.AI && !isAdminUser) activeTab = AppTab.READ
+    }
 
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -506,7 +501,7 @@ private fun AiPulseRoot(
                                     containerColor = MaterialTheme.colorScheme.surface,
                                     tonalElevation = 0.dp,
                                 ) {
-                                    AppTab.entries.forEach { tab ->
+                                    visibleTabs.forEach { tab ->
                                         val selected = tab == activeTab
                                         NavigationBarItem(
                                             selected = selected,
@@ -524,11 +519,11 @@ private fun AiPulseRoot(
                                                 )
                                             },
                                             colors = NavigationBarItemDefaults.colors(
-                                                selectedIconColor = MaterialTheme.colorScheme.onBackground,
-                                                selectedTextColor = MaterialTheme.colorScheme.onBackground,
-                                                indicatorColor = Color.Transparent,
-                                                unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                selectedIconColor = if (tab == AppTab.AI) AiPulseMastheadViolet else MaterialTheme.colorScheme.onBackground,
+                                                selectedTextColor = if (tab == AppTab.AI) AiPulseMastheadViolet else MaterialTheme.colorScheme.onBackground,
+                                                indicatorColor = if (tab == AppTab.AI) AiPulseIconViolet.copy(alpha = 0.18f) else Color.Transparent,
+                                                unselectedIconColor = if (tab == AppTab.AI) AiPulseIconViolet else MaterialTheme.colorScheme.onSurfaceVariant,
+                                                unselectedTextColor = if (tab == AppTab.AI) AiPulseMastheadViolet else MaterialTheme.colorScheme.onSurfaceVariant,
                                             ),
                                             modifier = Modifier.testTag("nav_tab_${tab.route}"),
                                         )
@@ -550,7 +545,7 @@ private fun AiPulseRoot(
                                 modifier = Modifier.fillMaxHeight(),
                             ) {
                                 Spacer(Modifier.width(12.dp))
-                                AppTab.entries.forEach { tab ->
+                                visibleTabs.forEach { tab ->
                                     val selected = tab == activeTab
                                     NavigationRailItem(
                                         selected = selected,
@@ -568,11 +563,11 @@ private fun AiPulseRoot(
                                             )
                                         },
                                         colors = NavigationRailItemDefaults.colors(
-                                            selectedIconColor = MaterialTheme.colorScheme.onBackground,
-                                            selectedTextColor = MaterialTheme.colorScheme.onBackground,
-                                            indicatorColor = Color.Transparent,
-                                            unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            selectedIconColor = if (tab == AppTab.AI) AiPulseMastheadViolet else MaterialTheme.colorScheme.onBackground,
+                                            selectedTextColor = if (tab == AppTab.AI) AiPulseMastheadViolet else MaterialTheme.colorScheme.onBackground,
+                                            indicatorColor = if (tab == AppTab.AI) AiPulseIconViolet.copy(alpha = 0.18f) else Color.Transparent,
+                                            unselectedIconColor = if (tab == AppTab.AI) AiPulseIconViolet else MaterialTheme.colorScheme.onSurfaceVariant,
+                                            unselectedTextColor = if (tab == AppTab.AI) AiPulseMastheadViolet else MaterialTheme.colorScheme.onSurfaceVariant,
                                         ),
                                         modifier = Modifier.testTag("rail_tab_${tab.route}"),
                                     )
@@ -638,6 +633,30 @@ private fun AiPulseRoot(
                                     onDeleteFavorite = viewModel::deleteFavorite,
                                     onBack = { activeTab = AppTab.READ },
                                 )
+                                AppTab.AI -> if (isAdminUser) {
+                                    AdminAiChatScreen(
+                                        adminAiRequests = adminAiRequests,
+                                        adminAiChats = adminAiChats,
+                                        adminAiChatMessages = adminAiChatMessages,
+                                        selectedAdminAiChatId = selectedAdminAiChatId,
+                                        adminAiMemory = adminAiMemory,
+                                        isSubmittingAdminAi = isSubmittingAdminAi,
+                                        adminAiSubmissionError = adminAiSubmissionError,
+                                        onAskAdminAi = { question, onSubmitted ->
+                                            viewModel.askAdminAi(question, null, onSubmitted)
+                                        },
+                                        onSelectAdminAiChat = viewModel::selectAdminAiChat,
+                                        onNewAdminAiChat = { viewModel.selectAdminAiChat(null) },
+                                        onDeleteAdminAiChat = viewModel::deleteAdminAiChat,
+                                        onRetryAdminAiMessage = viewModel::retryAdminAiMessage,
+                                        onConfirmAdminAction = viewModel::executeConfirmedAdminAction,
+                                        onDeleteAdminAiMemory = viewModel::deleteAdminAiMemory,
+                                    )
+                                } else {
+                                    // Regular users never see the AI tab; this is
+                                    // only a safety net if state outlives sign-out.
+                                    Box(modifier = Modifier.fillMaxSize())
+                                }
                             }
                         }
                     }

@@ -14,6 +14,7 @@ import com.example.data.ARTICLES_PAGE_SIZE
 import com.example.data.AdminAiRequest
 import com.example.data.AdminAiChat
 import com.example.data.AdminAiChatMessage
+import com.example.data.AdminAiMemory
 import com.example.data.AiPulseRepository
 import com.example.data.ArticleComment
 import com.example.data.ArticleDeduplicator
@@ -38,10 +39,13 @@ import com.example.data.ThemeMode
 import com.example.data.UserProfile
 import com.example.notifications.ensureNotificationChannels
 import com.example.notifications.syncFcmTopics
+import com.example.ui.components.ImagePrefetchManager
 import com.example.ui.components.computeDisplayImageDedupe
 import com.google.firebase.Firebase
 import com.google.firebase.auth.auth
 import com.google.firebase.firestore.DocumentSnapshot
+import com.google.firebase.firestore.FirebaseFirestoreException
+import java.util.UUID
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.Job
@@ -98,11 +102,15 @@ class AiPulseViewModel(application: Application) : AndroidViewModel(application)
     private var adminAiListenerJob: Job? = null
     private var adminAiChatsListenerJob: Job? = null
     private var adminAiMessagesListenerJob: Job? = null
+    private var adminAiMemoryListenerJob: Job? = null
     private var firstPageFetchJob: Job? = null
     private var cacheLoadJob: Job? = null
     private var activeUserId: String? = null
     private var cacheLoadCompleted = false
     private var userRequestedNewAdminAiChat = false
+    // Same draft + same chat retry reuses one submission id (no duplicate requests).
+    private var pendingAdminAiSubmissionKey: String? = null
+    private var pendingAdminAiSubmissionId: String? = null
 
     private var rawArticles: List<NewsArticle> = emptyList()
     private var hiddenIds: Set<String> = emptySet()
@@ -233,6 +241,9 @@ class AiPulseViewModel(application: Application) : AndroidViewModel(application)
 
     private val _isSubmittingAdminAi = MutableStateFlow(false)
     val isSubmittingAdminAi: StateFlow<Boolean> = _isSubmittingAdminAi.asStateFlow()
+
+    private val _adminAiMemory = MutableStateFlow<AdminAiMemory?>(null)
+    val adminAiMemory: StateFlow<AdminAiMemory?> = _adminAiMemory.asStateFlow()
 
     val availableSources: StateFlow<List<String>> = _articlesState.map { state ->
         val list = (state as? DataState.Success)?.data.orEmpty()
@@ -475,6 +486,12 @@ class AiPulseViewModel(application: Application) : AndroidViewModel(application)
                         _adminAiRequests.value = requests
                     }
             }
+            adminAiMemoryListenerJob?.cancel()
+            adminAiMemoryListenerJob = viewModelScope.launch {
+                repository.observeAdminAiMemory()
+                    .catch { e -> Log.w("AiPulseVM", "observeAdminAiMemory error", e) }
+                    .collect { memory -> _adminAiMemory.value = memory }
+            }
             adminAiChatsListenerJob?.cancel()
             adminAiChatsListenerJob = viewModelScope.launch {
                 repository.observeAdminAiChats()
@@ -494,6 +511,9 @@ class AiPulseViewModel(application: Application) : AndroidViewModel(application)
             adminAiChatsListenerJob = null
             adminAiMessagesListenerJob?.cancel()
             adminAiMessagesListenerJob = null
+            adminAiMemoryListenerJob?.cancel()
+            adminAiMemoryListenerJob = null
+            _adminAiMemory.value = null
             _adminAiRequests.value = emptyList()
             _adminAiChats.value = emptyList()
             _adminAiChatMessages.value = emptyList()
@@ -533,6 +553,28 @@ class AiPulseViewModel(application: Application) : AndroidViewModel(application)
     private fun friendlyHebrewError(err: Throwable?, fallback: String): String {
         val raw = err?.localizedMessage?.trim().orEmpty()
         return if (raw.any { it in '\u0590'..'\u05FF' }) raw else fallback
+    }
+
+    /** Precise Hebrew admin-AI error; never swallow the Firebase code. */
+    private fun adminAiSubmitError(err: Throwable): String {
+        val code = (err as? FirebaseFirestoreException)?.code
+        return when (code) {
+            FirebaseFirestoreException.Code.PERMISSION_DENIED ->
+                "Firestore דחה את השליחה בגלל הרשאות (PERMISSION_DENIED). " +
+                    "כנראה כללי האבטחה במסד AI Pulse עדיין לא פורסמו בגרסה החדשה, " +
+                    "או שהחשבון המחובר אינו המנהל המאומת. הטיוטה נשמרה."
+            FirebaseFirestoreException.Code.UNAUTHENTICATED ->
+                "החיבור לחשבון פג (UNAUTHENTICATED). התחברו מחדש כמנהל ונסו שוב. הטיוטה נשמרה."
+            FirebaseFirestoreException.Code.UNAVAILABLE,
+            FirebaseFirestoreException.Code.DEADLINE_EXCEEDED ->
+                "השרת לא זמין כרגע (${code.name}). בדקו חיבור ונסו שוב. הטיוטה נשמרה."
+            FirebaseFirestoreException.Code.RESOURCE_EXHAUSTED ->
+                "מכסת Firestore החינמית נוצלה כרגע (RESOURCE_EXHAUSTED). נסו שוב מאוחר יותר. הטיוטה נשמרה."
+            FirebaseFirestoreException.Code.INVALID_ARGUMENT ->
+                "הבקשה נדחתה בגלל שדה לא תקין (INVALID_ARGUMENT). קצרו את השאלה ונסו שוב. הטיוטה נשמרה."
+            null -> friendlyHebrewError(err, "לא הצלחנו לשלוח את השאלה לשרת. הטיוטה נשמרה.")
+            else -> "השליחה נכשלה (${code.name}). הטיוטה נשמרה, אפשר לנסות שוב."
+        }
     }
 
     private suspend fun publishVisibleArticles(
@@ -603,6 +645,9 @@ class AiPulseViewModel(application: Application) : AndroidViewModel(application)
             val visibleCached = rawArticles.filter { it.id !in hiddenIds }
             if (visibleCached.isNotEmpty()) {
                 publishVisibleArticles(rawArticles, hiddenIds, lastSyncedAtMs)
+                // Cache-first UI is already visible; download home+reader images
+                // for the latest 30 in the background so opening is instant.
+                ImagePrefetchManager.enqueueArticles(context, visibleCached.take(30))
             }
         }
     }
@@ -698,6 +743,11 @@ class AiPulseViewModel(application: Application) : AndroidViewModel(application)
                 _hasMoreArticles.value = page.hasMore
                 withContext(Dispatchers.IO) { prefs.markFeedFetched(lastSyncedAtMs) }
                 publishVisibleArticles(rawArticles, hiddenIds, lastSyncedAtMs)
+                // Articles just arrived: prefetch their images now, not on open.
+                ImagePrefetchManager.enqueueArticles(
+                    context,
+                    (page.articles + rawArticles).distinctBy { it.id }.take(30),
+                )
             }.onFailure {
                 val networkNow = isNetworkAvailable()
                 _isOffline.value = !networkNow
@@ -750,6 +800,9 @@ class AiPulseViewModel(application: Application) : AndroidViewModel(application)
                 lastCursorMs = nextCursor
                 _hasMoreArticles.value = page.hasMore && trulyNew.isNotEmpty() && !stuckCursor
                 publishVisibleArticles(rawArticles, hiddenIds, lastSyncedAtMs)
+                if (trulyNew.isNotEmpty()) {
+                    ImagePrefetchManager.enqueueArticles(context, trulyNew.take(30))
+                }
             }.onFailure {
                 _statusBanner.value = "לא הצלחנו לטעון כתבות נוספות. נסו שוב בעוד רגע."
             }
@@ -936,6 +989,9 @@ class AiPulseViewModel(application: Application) : AndroidViewModel(application)
         adminAiChatsListenerJob = null
         adminAiMessagesListenerJob?.cancel()
         adminAiMessagesListenerJob = null
+        adminAiMemoryListenerJob?.cancel()
+        adminAiMemoryListenerJob = null
+        _adminAiMemory.value = null
         commentsFetchJob?.cancel()
         commentsFetchJob = null
         activeUserId = null
@@ -1016,6 +1072,13 @@ class AiPulseViewModel(application: Application) : AndroidViewModel(application)
             return
         }
 
+        val submissionKey =
+            "${_selectedAdminAiChatId.value.orEmpty()}|${article?.id.orEmpty()}|$clean"
+        if (pendingAdminAiSubmissionKey != submissionKey) {
+            pendingAdminAiSubmissionKey = submissionKey
+            pendingAdminAiSubmissionId = UUID.randomUUID().toString()
+        }
+        val submissionId = pendingAdminAiSubmissionId ?: UUID.randomUUID().toString()
         viewModelScope.launch {
             _isSubmittingAdminAi.value = true
             _adminAiSubmissionError.value = null
@@ -1023,15 +1086,24 @@ class AiPulseViewModel(application: Application) : AndroidViewModel(application)
                 question = clean,
                 chatId = _selectedAdminAiChatId.value,
                 article = article,
+                submissionId = submissionId,
             )
             res.onSuccess { submission ->
-                userRequestedNewAdminAiChat = false
-                _selectedAdminAiChatId.value = submission.chatId
-                observeSelectedAdminAiChat(submission.chatId)
+                pendingAdminAiSubmissionKey = null
+                pendingAdminAiSubmissionId = null
+                if (submission.chatId.isNotBlank()) {
+                    userRequestedNewAdminAiChat = false
+                    _selectedAdminAiChatId.value = submission.chatId
+                    observeSelectedAdminAiChat(submission.chatId)
+                }
                 onSubmitted?.invoke()
-                _statusBanner.value = "הבקשה נשלחה לשרת. ה-AI חושב ויעדכן את התשובה אוטומטית (עד כ-5 דקות)."
+                _statusBanner.value = if (submission.usedRequestOnlyFallback) {
+                    "הבקשה נשלחה לשרת וה-AI חושב. שימו לב: היסטוריית הצ'אט תישמר רק אחרי פרסום כללי Firestore החדשים במסד AI Pulse."
+                } else {
+                    "הבקשה נשלחה לשרת ונכנסה לתור. ה-AI חושב ויעדכן את התשובה אוטומטית, בדרך כלל בתוך כ-2 דקות."
+                }
             }.onFailure { err ->
-                val message = friendlyHebrewError(err, "לא הצלחנו לשלוח את השאלה לשרת.")
+                val message = adminAiSubmitError(err)
                 _adminAiSubmissionError.value = message
                 _statusBanner.value = message
             }
@@ -1081,6 +1153,22 @@ class AiPulseViewModel(application: Application) : AndroidViewModel(application)
                 _statusBanner.value = "השיחה נמחקה."
             }.onFailure { error ->
                 _statusBanner.value = friendlyHebrewError(error, "לא הצלחנו למחוק את השיחה.")
+            }
+        }
+    }
+
+    fun deleteAdminAiMemory() {
+        val email = auth.currentUser?.email
+        if (!email.equals(ADMIN_EMAIL, ignoreCase = true)) {
+            _statusBanner.value = "זיכרון ה-AI זמין למנהל בלבד."
+            return
+        }
+        viewModelScope.launch {
+            repository.deleteAdminAiMemory().onSuccess {
+                _adminAiMemory.value = null
+                _statusBanner.value = "זיכרון ה-AI נמחק. השיחות עצמן נשארו בהיסטוריה."
+            }.onFailure { error ->
+                _statusBanner.value = friendlyHebrewError(error, "לא הצלחנו למחוק את זיכרון ה-AI.")
             }
         }
     }

@@ -921,3 +921,117 @@ test("admin AI chat history is private to the verified administrator", async () 
 });
 
 
+
+
+test("admin AI exact short question batch (הי) and legacy fallback payload are allowed for verified admin only", async () => {
+  const past = new Date(Date.now() - 2000);
+  const ADMIN_UID = "admin_uid_001";
+  const ADMIN_EMAIL = "d0527102665@gmail.com";
+  const adminDb = testEnv.authenticatedContext(ADMIN_UID, {
+    email: ADMIN_EMAIL,
+    email_verified: true,
+  }).firestore();
+  const unverifiedDb = testEnv.authenticatedContext(ADMIN_UID, {
+    email: ADMIN_EMAIL,
+    email_verified: false,
+  }).firestore();
+
+  // Field-for-field the payload the app sends for a new chat with question "הי"
+  // (serverTimestamp resolves to request.time, modelled here as a past Date).
+  const chat = adminDb.collection("adminAiChats").doc("chat_exact");
+  const batch = adminDb.batch();
+  batch.set(chat, {
+    adminUid: ADMIN_UID,
+    title: "הי",
+    lastMessagePreview: "הי",
+    createdAt: past,
+    updatedAt: past,
+  });
+  batch.set(chat.collection("messages").doc("msg_exact"), {
+    role: "user",
+    content: "הי",
+    status: "pending",
+    errorMessage: "",
+    requestId: "req_exact",
+    createdAt: past,
+    updatedAt: past,
+  });
+  batch.set(adminDb.collection("adminAiRequests").doc("req_exact"), {
+    type: "question",
+    question: "הי",
+    adminEmail: ADMIN_EMAIL,
+    adminUid: ADMIN_UID,
+    status: "pending",
+    chatId: "chat_exact",
+    messageId: "msg_exact",
+    createdAt: past,
+  });
+  await assertSucceeds(batch.commit());
+
+  // Request-only fallback (no chat/message fields) and legacy prompt fallback.
+  await assertSucceeds(
+    adminDb.collection("adminAiRequests").doc("req_only").set({
+      type: "question",
+      question: "הי",
+      adminEmail: ADMIN_EMAIL,
+      adminUid: ADMIN_UID,
+      status: "pending",
+      createdAt: past,
+    })
+  );
+  await assertSucceeds(
+    adminDb.collection("adminAiRequests").doc("req_legacy_exact").set({
+      prompt: "הי",
+      status: "pending",
+      requestedBy: ADMIN_UID,
+      createdAt: past,
+    })
+  );
+
+  // Same payloads must fail when the admin email is not verified.
+  await assertFails(
+    unverifiedDb.collection("adminAiRequests").doc("req_unverified").set({
+      type: "question",
+      question: "הי",
+      adminEmail: ADMIN_EMAIL,
+      adminUid: ADMIN_UID,
+      status: "pending",
+      createdAt: past,
+    })
+  );
+});
+
+
+test("admin AI memory is readable/writable only by the verified admin owner", async () => {
+  const past = new Date(Date.now() - 2000);
+  const ADMIN_UID = "admin_uid_001";
+  const ADMIN_EMAIL = "d0527102665@gmail.com";
+  const adminDb = testEnv.authenticatedContext(ADMIN_UID, {
+    email: ADMIN_EMAIL,
+    email_verified: true,
+  }).firestore();
+  const readerDb = testEnv.authenticatedContext(OTHER_UID, {
+    email: "reader@example.com",
+    email_verified: true,
+  }).firestore();
+  const unverifiedDb = testEnv.authenticatedContext(ADMIN_UID, {
+    email: ADMIN_EMAIL,
+    email_verified: false,
+  }).firestore();
+  const payload = {
+    adminUid: ADMIN_UID,
+    summary: "• המנהל אוהב תשובות קצרות בעברית",
+    updatedAt: past,
+    updatedAtMs: Date.now() - 2000,
+  };
+  await assertSucceeds(adminDb.collection("adminAiMemory").doc(ADMIN_UID).set(payload));
+  await assertSucceeds(adminDb.collection("adminAiMemory").doc(ADMIN_UID).get());
+  await assertFails(readerDb.collection("adminAiMemory").doc(ADMIN_UID).get());
+  await assertFails(readerDb.collection("adminAiMemory").doc(OTHER_UID).set({ ...payload, adminUid: OTHER_UID }));
+  await assertFails(unverifiedDb.collection("adminAiMemory").doc(ADMIN_UID).get());
+  await assertFails(adminDb.collection("adminAiMemory").get());
+  await assertFails(
+    adminDb.collection("adminAiMemory").doc(ADMIN_UID).set({ ...payload, summary: "x".repeat(60001) })
+  );
+  await assertSucceeds(adminDb.collection("adminAiMemory").doc(ADMIN_UID).delete());
+});

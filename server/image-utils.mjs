@@ -289,6 +289,152 @@ export function imageIdentityForUrl(rawUrl, baseUrl = "") {
   return key ? imageIdentityForKey(key) : "";
 }
 
+const SIGNED_IMAGE_QUERY_KEYS = new Set([
+  "sig", "signature", "token", "access_token", "auth", "expires", "expiry",
+  "x-amz-signature", "x-amz-credential", "x-amz-date", "x-amz-expires",
+  "x-goog-signature", "x-goog-credential", "x-goog-date", "x-goog-expires",
+  "key-pair-id", "policy", "se", "sp", "sv", "sr", "spr", "st",
+]);
+
+/**
+ * Derives the exact 720x405 home-card variant stored as imageThumbnailUrl.
+ * Only known CDNs or URLs that already carry resize params are rewritten;
+ * signed/arbitrary publisher URLs are returned unchanged. The app falls back
+ * to imageUrl if a derived variant does not exist, and older articles without
+ * this field keep working through the same logic on-device.
+ */
+export function deriveThumbnailUrl(rawUrl, targetWidth = 720, targetHeight = 405) {
+  const clean = sanitizeHttpsUrl(rawUrl);
+  if (!clean) return "";
+  const width = Math.max(160, Math.min(1440, Math.round(targetWidth) || 720));
+  const height = Math.max(90, Math.min(1080, Math.round(targetHeight) || 405));
+  let u;
+  try {
+    u = new URL(clean);
+  } catch {
+    return clean;
+  }
+  const host = u.hostname.toLowerCase();
+  for (const key of u.searchParams.keys()) {
+    if (SIGNED_IMAGE_QUERY_KEYS.has(key.toLowerCase())) return clean;
+  }
+
+  if (host === "i.ytimg.com" || host.endsWith(".ytimg.com")) {
+    u.pathname = u.pathname.replace(
+      /\/(?:maxresdefault|sddefault|hqdefault|mqdefault)\.jpg$/i,
+      width >= 560 ? "/hqdefault.jpg" : "/mqdefault.jpg",
+    );
+    u.search = "";
+    return u.toString();
+  }
+
+  if (host === "upload.wikimedia.org" || host === "thumb.wikimedia.org") {
+    // Wikimedia only serves standard thumbnail widths; 720px returns HTTP 400.
+    const wikiWidth = [250, 330, 500, 960, 1280, 1920].find((w) => w >= width) || 1920;
+    if (u.pathname.includes("/thumb/") && /\/\d+px-/.test(u.pathname)) {
+      u.pathname = u.pathname.replace(/\/\d+px-/, `/${wikiWidth}px-`);
+    } else {
+      const parts = u.pathname.split("/").filter(Boolean);
+      if (parts.length === 5 && /\.(?:jpe?g|png|webp)$/i.test(parts[4])) {
+        u.pathname = `/${parts[0]}/${parts[1]}/thumb/${parts[2]}/${parts[3]}/${parts[4]}/${wikiWidth}px-${parts[4]}`;
+      }
+    }
+    // Tracking params from the Commons API are not needed and can trigger limits.
+    for (const key of [...u.searchParams.keys()]) {
+      if (key.startsWith("utm_")) u.searchParams.delete(key);
+    }
+    return u.toString();
+  }
+
+  if (host.endsWith(".googleusercontent.com") || host === "googleusercontent.com") {
+    const sized = u.pathname.replace(
+      /=(?:w\d+|h\d+|s\d+)(?:-h\d+|-w\d+)?(?:-[a-z0-9-]+)?$/i,
+      `=w${width}-h${height}-c`,
+    );
+    u.pathname = sized !== u.pathname ? sized : `${u.pathname}=w${width}-h${height}-c`;
+    return u.toString();
+  }
+
+  if (host === "res.cloudinary.com" && u.pathname.includes("/image/upload/")) {
+    const after = u.pathname.split("/image/upload/")[1] || "";
+    const first = after.split("/")[0] || "";
+    const transformed = first.includes(",") || /^(?:w|h|c|q|f|ar|dpr|e|g|x|y|z|r|b|o|l|u|t)_/.test(first);
+    u.pathname = transformed
+      ? u.pathname.replace(/w_\d+/, `w_${width}`).replace(/h_\d+/, `h_${height}`)
+      : u.pathname.replace("/image/upload/", `/image/upload/w_${width},h_${height},c_fill,q_auto,f_auto/`);
+    return u.toString();
+  }
+
+  const isImgix = host === "images.unsplash.com" || host.endsWith(".imgix.net") || u.searchParams.has("ixlib");
+  const isPhoton = /^i[0-2]\.wp\.com$/.test(host);
+  if (u.pathname.includes("/wp-content/uploads/")) {
+    const sized = u.pathname.replace(
+      /-(\d{2,4})x(\d{2,4})(?=\.(?:jpe?g|png|webp|avif)$)/i,
+      `-${width}x${height}`,
+    );
+    if (sized !== u.pathname) {
+      u.pathname = sized;
+      return u.toString();
+    }
+  }
+  if (isImgix) {
+    u.searchParams.set("w", String(width));
+    u.searchParams.set("h", String(height));
+    u.searchParams.set("fit", "crop");
+    u.searchParams.set("auto", "format,compress");
+    u.searchParams.set("q", "75");
+    u.searchParams.delete("dpr");
+    return u.toString();
+  }
+  if (isPhoton) {
+    u.searchParams.set("w", String(width));
+    u.searchParams.set("h", String(height));
+    u.searchParams.set("crop", "1");
+    u.searchParams.set("quality", "75");
+    u.searchParams.delete("resize");
+    u.searchParams.delete("fit");
+    return u.toString();
+  }
+
+  let changed = false;
+  const setIfPresent = (keys, value) => {
+    const key = keys.find((k) => u.searchParams.has(k));
+    if (key && u.searchParams.get(key) !== value) {
+      u.searchParams.set(key, value);
+      changed = true;
+    }
+  };
+  setIfPresent(["w", "width", "imwidth", "maxwidth", "max_width"], String(width));
+  setIfPresent(["h", "height", "imheight", "maxheight", "max_height"], String(height));
+  const resize = u.searchParams.get("resize");
+  if (resize) {
+    const updated = resize.includes("x")
+      ? `${width}x${height}`
+      : resize.includes(",")
+        ? `${width},${height}`
+        : /^\d+$/.test(resize)
+          ? String(width)
+          : resize;
+    if (updated !== resize) {
+      u.searchParams.set("resize", updated);
+      changed = true;
+    }
+  }
+  const qKey = ["q", "quality"].find((k) => u.searchParams.has(k));
+  if (qKey) {
+    const q = Number(u.searchParams.get(qKey));
+    if (!Number.isFinite(q) || q > 78) {
+      u.searchParams.set(qKey, "75");
+      changed = true;
+    }
+  }
+  if (u.searchParams.has("dpr") && u.searchParams.get("dpr") !== "1") {
+    u.searchParams.set("dpr", "1");
+    changed = true;
+  }
+  return changed ? u.toString() : clean;
+}
+
 function parseDimensionFromUrl(rawUrl) {
   try {
     const u = new URL(rawUrl);
@@ -770,7 +916,13 @@ export async function probeImageMetadata(url, { timeoutMs = 5000, fetchFn = fetc
     }
     if (!res.ok) return { ok: false, reason: `http_${res.status}` };
     const ct = String(res.headers?.get?.("content-type") || "").toLowerCase();
-    if (ct && (!ct.startsWith("image/") || ct.includes("svg") || ct.includes("icon") || ct.includes("gif"))) {
+    // Android 11 (the target tablet) cannot decode AVIF/HEIC/JXL; accepting them
+    // here is exactly how an article ends up with a blank image rectangle.
+    if (
+      ct &&
+      (!ct.startsWith("image/") ||
+        /svg|icon|gif|avif|heic|heif|jxl|tiff|bmp/.test(ct))
+    ) {
       return { ok: false, reason: `bad_content_type_${ct}` };
     }
     const clRaw = res.headers?.get?.("content-length") || "";
@@ -782,6 +934,9 @@ export async function probeImageMetadata(url, { timeoutMs = 5000, fetchFn = fetc
     }
     if (contentLength > 0 && contentLength < 5000) {
       return { ok: false, reason: "too_small" };
+    }
+    if (contentLength > 6 * 1024 * 1024) {
+      return { ok: false, reason: "too_large" };
     }
     const etag = String(res.headers?.get?.("etag") || "").replace(/["'W\/]/g, "").trim();
     const lastModified = String(res.headers?.get?.("last-modified") || "").trim();
@@ -883,7 +1038,15 @@ export function createImageRegistry(db, { inMemoryStore = null } = {}) {
         checkedMissing.delete(identity);
         return false;
       }
-      throw err;
+      // Quota/permission/transient Firestore errors must not kill the whole
+      // news cycle (run #241: all 11 cycles failed after the registry landed).
+      // Report "not reserved" so allocation degrades to the next candidate /
+      // skips that article, and the cycle completes with health=degraded.
+      console.warn(
+        `Image registry reserve failed (${err?.code || err?.name || "error"}): ` +
+          String(err?.message || err).slice(0, 160),
+      );
+      return false;
     }
   }
 
@@ -969,10 +1132,16 @@ export function createImageRegistry(db, { inMemoryStore = null } = {}) {
       });
     }
 
+    let reserveFailures = 0;
     for (const [identity, payload] of toRegister.entries()) {
+      const before = localKnown.has(identity);
       const ok = await reserve(identity, payload);
       if (ok) seeded++;
-      else alreadyKnown++;
+      else if (before || localKnown.has(identity)) alreadyKnown++;
+      else if (++reserveFailures >= 5) {
+        console.warn("Image registry seeding paused after 5 reserve failures (quota/permission?); will retry on a later maintenance cycle.");
+        break;
+      }
     }
 
     if (registryRootRef) {
@@ -1225,6 +1394,7 @@ export async function fetchLicensedFallbackImage({
   fetchFn = fetch,
   timeoutMs = 6000,
   preferProvider = "wikimedia",
+  probeFn = probeImageMetadata,
 } = {}) {
   const queries = extractTopicSearchQueries({ title, summary, category });
   const providerOrder =
@@ -1241,6 +1411,14 @@ export async function fetchLicensedFallbackImage({
         if (cand.urlKey && usedKeysInRun.has(cand.urlKey)) continue;
         const urlIdentity = cand.urlKey ? imageIdentityForKey(cand.urlKey) : "";
         if (urlIdentity && usedIdentitiesInRun.has(urlIdentity)) continue;
+
+        // A fallback that has never been probed can be a 403/404/AVIF/huge
+        // original — exactly the blank-rectangle failure. Probe the exact
+        // reader variant we will store, with a browser-like UA in the app.
+        const readerVariant = deriveThumbnailUrl(cand.url, 1080, 608);
+        const probe = await probeFn(readerVariant, { timeoutMs, fetchFn });
+        if (!probe?.ok) continue;
+        cand.url = probe.finalUrl || readerVariant;
 
         if (registry) {
           if (await registry.isReserved(cand.identity)) continue;
@@ -1412,6 +1590,7 @@ export async function allocateArticleImages({
       fetchFn,
       timeoutMs,
       preferProvider: "wikimedia",
+      probeFn,
     });
   }
 
@@ -1427,7 +1606,25 @@ export async function allocateArticleImages({
     fetchFn,
     timeoutMs,
     preferProvider: primary?.provider === "wikimedia" ? "openverse" : "wikimedia",
+    probeFn,
   });
+  if (!fallback) {
+    // Delivery condition: no article without a distinct fallback. Try the
+    // other provider / broader category queries once more before giving up.
+    fallback = await fetchFallbackFn({
+      title: "",
+      summary: "",
+      category,
+      articleId,
+      registry,
+      usedIdentitiesInRun,
+      usedKeysInRun,
+      fetchFn,
+      timeoutMs,
+      preferProvider: primary?.provider === "openverse" ? "wikimedia" : "openverse",
+      probeFn,
+    });
+  }
 
   // If primary failed completely (e.g. provider temporarily unreachable), promote fallback
   if (!primary && fallback) {
@@ -1437,11 +1634,13 @@ export async function allocateArticleImages({
 
   return {
     imageUrl: primary?.url || "",
+    imageThumbnailUrl: primary?.url ? deriveThumbnailUrl(primary.url, 720, 405) : "",
     imageIdentity: primary?.identity || "",
     imageOrigin: primary?.origin || "",
     imageCredit: primary?.credit || "",
     imageLicense: primary?.license || "",
     fallbackImageUrl: fallback?.url || "",
+    fallbackImageThumbnailUrl: fallback?.url ? deriveThumbnailUrl(fallback.url, 720, 405) : "",
     fallbackImageIdentity: fallback?.identity || "",
     fallbackImageCredit: fallback?.credit || "",
     fallbackImageLicense: fallback?.license || "",
@@ -1536,6 +1735,16 @@ export async function remediateExistingArticlesImages({
       }
 
       const patch = {};
+      const wantedThumb = curUrl ? deriveThumbnailUrl(curUrl, 720, 405) : "";
+      if (wantedThumb && data.imageThumbnailUrl !== wantedThumb) {
+        patch.imageThumbnailUrl = wantedThumb;
+      }
+      const wantedFallbackThumb = curFallbackUrl
+        ? deriveThumbnailUrl(curFallbackUrl, 720, 405)
+        : "";
+      if (wantedFallbackThumb && data.fallbackImageThumbnailUrl !== wantedFallbackThumb) {
+        patch.fallbackImageThumbnailUrl = wantedFallbackThumb;
+      }
       if (!data.imageIdentity && curIdentity) {
         patch.imageIdentity = curIdentity;
         patch.imageOrigin = data.imageOrigin || "source";
@@ -1554,6 +1763,7 @@ export async function remediateExistingArticlesImages({
         });
         if (fb?.url) {
           patch.fallbackImageUrl = fb.url;
+          patch.fallbackImageThumbnailUrl = deriveThumbnailUrl(fb.url, 720, 405);
           patch.fallbackImageIdentity = fb.identity;
           patch.fallbackImageCredit = fb.credit;
           patch.fallbackImageLicense = fb.license;
@@ -1606,11 +1816,15 @@ export async function remediateExistingArticlesImages({
       // STRICT: only touch image metadata fields; NEVER touch title/summary/bodyMarkdown/comments
       const patch = {
         imageUrl: allocated.imageUrl,
+        imageThumbnailUrl: allocated.imageThumbnailUrl || deriveThumbnailUrl(allocated.imageUrl, 720, 405),
         imageIdentity: allocated.imageIdentity,
         imageOrigin: allocated.imageOrigin,
         imageCredit: allocated.imageCredit,
         imageLicense: allocated.imageLicense,
         fallbackImageUrl: allocated.fallbackImageUrl,
+        fallbackImageThumbnailUrl:
+          allocated.fallbackImageThumbnailUrl ||
+          deriveThumbnailUrl(allocated.fallbackImageUrl, 720, 405),
         fallbackImageIdentity: allocated.fallbackImageIdentity,
         fallbackImageCredit: allocated.fallbackImageCredit,
         fallbackImageLicense: allocated.fallbackImageLicense,

@@ -35,6 +35,7 @@ import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -59,16 +60,22 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.focus.onFocusEvent
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.R
 import com.example.data.AdminAiRequest
 import com.example.data.AdminAiChat
 import com.example.data.AdminAiChatMessage
+import com.example.data.AdminAiMemory
 import com.example.data.AdminSuggestedAction
 import com.example.data.ArticleReport
 import com.example.data.ServerHealth
@@ -82,6 +89,14 @@ import com.example.ui.theme.EditorialCorner
 import com.example.ui.theme.EditorialDialogCorner
 import com.example.ui.theme.EditorialPanelCorner
 import com.example.ui.theme.EditorialPillCorner
+import com.example.ui.theme.AiPulseIconCoral
+import com.example.ui.theme.AiPulseIconCyan
+import com.example.ui.theme.AiPulseIconPink
+import com.example.ui.theme.AiPulseIconViolet
+import com.example.ui.theme.AiPulseMastheadCoral
+import com.example.ui.theme.AiPulseMastheadCyan
+import com.example.ui.theme.AiPulseMastheadPink
+import com.example.ui.theme.AiPulseMastheadViolet
 import com.example.ui.theme.EditorialRankStyle
 import com.example.viewmodel.DataState
 import java.text.SimpleDateFormat
@@ -154,8 +169,12 @@ fun AdminUsersScreen(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .background(MaterialTheme.colorScheme.surface)
-                .padding(horizontal = 8.dp, vertical = 4.dp),
+                .background(
+                    Brush.horizontalGradient(
+                        listOf(AiPulseMastheadCyan, AiPulseMastheadViolet, AiPulseMastheadPink),
+                    ),
+                )
+                .padding(horizontal = 8.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             IconButton(
@@ -165,15 +184,34 @@ fun AdminUsersScreen(
                 Icon(
                     imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
                     contentDescription = "חזרה",
-                    tint = MaterialTheme.colorScheme.onBackground,
+                    tint = Color.White,
                 )
             }
-            Text(
-                text = "ניהול משתמשים",
-                style = MaterialTheme.typography.titleSmall,
-                color = MaterialTheme.colorScheme.onBackground,
-                modifier = Modifier.weight(1f),
-            )
+            Surface(
+                color = Color.White,
+                shape = EditorialCorner,
+                modifier = Modifier.size(40.dp),
+            ) {
+                androidx.compose.foundation.Image(
+                    painter = painterResource(R.drawable.ic_launcher_foreground),
+                    contentDescription = "אייקון AI Pulse",
+                    modifier = Modifier.padding(3.dp),
+                )
+            }
+            Spacer(Modifier.width(10.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "AI Pulse · ניהול",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = Color.White,
+                )
+                Text(
+                    text = "משתמשים, שרת ועוזר AI למנהל",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Color.White.copy(alpha = 0.85f),
+                )
+            }
             IconButton(
                 onClick = onRefresh,
                 modifier = Modifier.testTag("admin_refresh_button"),
@@ -181,11 +219,20 @@ fun AdminUsersScreen(
                 Icon(
                     imageVector = Icons.Rounded.Refresh,
                     contentDescription = "רענון",
-                    tint = MaterialTheme.colorScheme.onBackground,
+                    tint = Color.White,
                 )
             }
         }
-        HairlineRule()
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .height(4.dp)
+                .background(
+                    Brush.horizontalGradient(
+                        listOf(AiPulseIconCyan, AiPulseIconViolet, AiPulseIconPink),
+                    ),
+                ),
+        )
 
         Box(
             modifier = Modifier.fillMaxSize(),
@@ -473,7 +520,7 @@ private fun AdminAiAssistantCard(
     Surface(
         color = MaterialTheme.colorScheme.surface,
         shape = EditorialPanelCorner,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+        border = BorderStroke(1.5.dp, AiPulseIconViolet.copy(alpha = 0.55f)),
         tonalElevation = 0.dp,
         modifier = Modifier
             .fillMaxWidth()
@@ -503,6 +550,11 @@ private fun AdminAiAssistantCard(
                 OutlinedButton(
                     onClick = onNewChat,
                     shape = EditorialPillCorner,
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        containerColor = AiPulseIconViolet.copy(alpha = 0.12f),
+                        contentColor = AiPulseMastheadViolet,
+                    ),
+                    border = BorderStroke(1.dp, AiPulseIconViolet.copy(alpha = 0.6f)),
                     modifier = Modifier.heightIn(min = 48.dp),
                 ) {
                     Icon(Icons.Rounded.Add, contentDescription = null)
@@ -571,32 +623,35 @@ private fun AdminAiAssistantCard(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 OutlinedButton(
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        containerColor = AiPulseIconViolet.copy(alpha = 0.10f),
+                        contentColor = AiPulseMastheadViolet,
+                    ),
+                    border = BorderStroke(1.dp, AiPulseIconViolet.copy(alpha = 0.55f)),
                     onClick = { onRequestAction(AdminSuggestedAction("check_server", "בדיקת שרת")) },
                     shape = EditorialPillCorner,
-                    modifier = Modifier
-                        .weight(1f)
-                        .heightIn(min = 48.dp),
-                ) {
-                    Text("בדיקת שרת", style = MaterialTheme.typography.labelMedium)
-                }
+                    modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                ) { Text("בדיקת שרת", style = MaterialTheme.typography.labelMedium) }
                 OutlinedButton(
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        containerColor = AiPulseIconViolet.copy(alpha = 0.10f),
+                        contentColor = AiPulseMastheadViolet,
+                    ),
+                    border = BorderStroke(1.dp, AiPulseIconViolet.copy(alpha = 0.55f)),
                     onClick = { onRequestAction(AdminSuggestedAction("trigger_scan", "הפעלת סריקת כתבות")) },
                     shape = EditorialPillCorner,
-                    modifier = Modifier
-                        .weight(1f)
-                        .heightIn(min = 48.dp),
-                ) {
-                    Text("הפעל סריקה", style = MaterialTheme.typography.labelMedium)
-                }
+                    modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                ) { Text("הפעל סריקה", style = MaterialTheme.typography.labelMedium) }
                 OutlinedButton(
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        containerColor = AiPulseIconViolet.copy(alpha = 0.10f),
+                        contentColor = AiPulseMastheadViolet,
+                    ),
+                    border = BorderStroke(1.dp, AiPulseIconViolet.copy(alpha = 0.55f)),
                     onClick = { onRequestAction(AdminSuggestedAction("pause_notifications", "עצירת התראות לשעה")) },
                     shape = EditorialPillCorner,
-                    modifier = Modifier
-                        .weight(1f)
-                        .heightIn(min = 48.dp),
-                ) {
-                    Text("עצור התראות", style = MaterialTheme.typography.labelMedium)
-                }
+                    modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                ) { Text("עצור התראות", style = MaterialTheme.typography.labelMedium) }
             }
 
             if (requests.any { it.type == "action" || it.chatId.isBlank() }) {
@@ -709,10 +764,10 @@ private fun AdminAiAssistantCard(
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Text(
-                        text = "השליחה נכשלה: $submissionError\nהטיוטה נשמרה. לחצו על ״נסה שוב״ כדי לשלוח מחדש.",
-                        style = MaterialTheme.typography.bodySmall,
+                        text = submissionError,
+                        style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onErrorContainer,
-                        modifier = Modifier.padding(12.dp),
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
                     )
                 }
             }
@@ -753,8 +808,10 @@ private fun AdminAiAssistantCard(
                     enabled = prompt.isNotBlank() && !isSubmitting,
                     shape = EditorialPillCorner,
                     colors = ButtonDefaults.buttonColors(
-                        containerColor = MaterialTheme.colorScheme.onBackground,
-                        contentColor = MaterialTheme.colorScheme.background,
+                        containerColor = AiPulseMastheadViolet,
+                        contentColor = Color.White,
+                        disabledContainerColor = AiPulseIconViolet.copy(alpha = 0.35f),
+                        disabledContentColor = Color.White,
                     ),
                     modifier = Modifier.heightIn(min = 56.dp).testTag("admin_ai_send_button"),
                 ) {
@@ -762,7 +819,7 @@ private fun AdminAiAssistantCard(
                         CircularProgressIndicator(
                             modifier = Modifier.size(20.dp),
                             strokeWidth = 2.dp,
-                            color = MaterialTheme.colorScheme.background,
+                            color = Color.White,
                         )
                     } else {
                         Icon(Icons.AutoMirrored.Rounded.Send, contentDescription = null)
@@ -777,21 +834,27 @@ private fun AdminAiAssistantCard(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 OutlinedButton(
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        containerColor = AiPulseIconCyan.copy(alpha = 0.12f),
+                        contentColor = AiPulseMastheadCyan,
+                    ),
+                    border = BorderStroke(1.dp, AiPulseIconCyan.copy(alpha = 0.65f)),
                     onClick = { onQuickPrompt("סכם את מצב השרת והשגיאות האחרונות") },
                     enabled = !isSubmitting,
                     shape = EditorialPillCorner,
                     modifier = Modifier.weight(1f).heightIn(min = 48.dp),
-                ) {
-                    Text("סיכום שרת", style = MaterialTheme.typography.labelSmall)
-                }
+                ) { Text("סיכום שרת", style = MaterialTheme.typography.labelSmall) }
                 OutlinedButton(
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        containerColor = AiPulseIconPink.copy(alpha = 0.10f),
+                        contentColor = AiPulseMastheadPink,
+                    ),
+                    border = BorderStroke(1.dp, AiPulseIconPink.copy(alpha = 0.55f)),
                     onClick = { onQuickPrompt("בדוק אם יש עומס או בעיות בקריאת המקורות") },
                     enabled = !isSubmitting,
                     shape = EditorialPillCorner,
                     modifier = Modifier.weight(1f).heightIn(min = 48.dp),
-                ) {
-                    Text("אבחון מקורות", style = MaterialTheme.typography.labelSmall)
-                }
+                ) { Text("אבחון מקורות", style = MaterialTheme.typography.labelSmall) }
             }
 
             val deleteTarget = pendingDeleteChat
@@ -905,7 +968,7 @@ private fun ChatTranscript(
         modifier = modifier
             .heightIn(min = 110.dp, max = 420.dp)
             .verticalScroll(scrollState)
-            .background(MaterialTheme.colorScheme.surface, EditorialCorner)
+            .background(AiPulseIconViolet.copy(alpha = 0.05f), EditorialCorner)
             .padding(10.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
@@ -919,7 +982,7 @@ private fun ChatTranscript(
             messages.forEach { message ->
                 val isUser = message.role == "user"
                 Surface(
-                    color = if (isUser) MaterialTheme.colorScheme.surfaceVariant else MaterialTheme.colorScheme.surface,
+                    color = if (isUser) AiPulseIconViolet.copy(alpha = 0.13f) else MaterialTheme.colorScheme.surface,
                     shape = EditorialCorner,
                     border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
                     modifier = Modifier.fillMaxWidth(),
@@ -1009,9 +1072,9 @@ private fun AdminKpiBox(
     modifier: Modifier = Modifier,
 ) {
     Surface(
-        color = MaterialTheme.colorScheme.surface,
+        color = AiPulseIconViolet.copy(alpha = 0.07f),
         shape = EditorialPanelCorner,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+        border = BorderStroke(1.dp, AiPulseIconViolet.copy(alpha = 0.35f)),
         tonalElevation = 0.dp,
         modifier = modifier,
     ) {
@@ -1022,7 +1085,7 @@ private fun AdminKpiBox(
             Text(
                 text = value,
                 style = EditorialRankStyle,
-                color = MaterialTheme.colorScheme.onBackground,
+                color = AiPulseMastheadViolet,
             )
             Text(
                 text = label,
@@ -1428,3 +1491,240 @@ private fun AdminArticleReportsCard(
     }
 }
 
+
+/**
+ * General free-form AI chat for the admin only, opened from the AI tab next to
+ * "קריאה" and "שמורים". Same queue/history/memory as the admin screen; not
+ * limited to articles or management actions. Callers must only show this to
+ * the verified admin, and Firestore rules block everyone else regardless.
+ */
+@Composable
+fun AdminAiChatScreen(
+    adminAiRequests: List<AdminAiRequest>,
+    adminAiChats: List<AdminAiChat>,
+    adminAiChatMessages: List<AdminAiChatMessage>,
+    selectedAdminAiChatId: String?,
+    adminAiMemory: AdminAiMemory?,
+    isSubmittingAdminAi: Boolean,
+    adminAiSubmissionError: String?,
+    onAskAdminAi: (String, () -> Unit) -> Unit,
+    onSelectAdminAiChat: (String?) -> Unit,
+    onNewAdminAiChat: () -> Unit,
+    onDeleteAdminAiChat: (String) -> Unit,
+    onRetryAdminAiMessage: (String) -> Unit,
+    onConfirmAdminAction: (String, String?, String?, String?) -> Unit,
+    onDeleteAdminAiMemory: () -> Unit,
+) {
+    var aiPrompt by remember { mutableStateOf("") }
+    var pendingAdminAiPrompt by remember { mutableStateOf<String?>(null) }
+    var pendingAction by remember { mutableStateOf<AdminSuggestedAction?>(null) }
+    var confirmDeleteMemory by remember { mutableStateOf(false) }
+    val dateFmt = remember {
+        SimpleDateFormat("dd/MM/yyyy HH:mm", Locale("he", "IL")).apply {
+            timeZone = TimeZone.getTimeZone("Asia/Jerusalem")
+        }
+    }
+    LaunchedEffect(adminAiSubmissionError) {
+        if (adminAiSubmissionError != null) pendingAdminAiPrompt = null
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(MaterialTheme.colorScheme.background)
+            .imePadding()
+            .navigationBarsPadding(),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(
+                    Brush.horizontalGradient(
+                        listOf(
+                            AiPulseMastheadCyan,
+                            AiPulseMastheadViolet,
+                            AiPulseMastheadPink,
+                            AiPulseMastheadCoral,
+                        )
+                    )
+                )
+                .padding(horizontal = 20.dp, vertical = 16.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            Surface(
+                color = Color.White,
+                shape = EditorialCorner,
+                modifier = Modifier.size(52.dp),
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = Icons.Rounded.AutoAwesome,
+                        contentDescription = "אייקון AI",
+                        tint = AiPulseIconViolet,
+                        modifier = Modifier.size(30.dp),
+                    )
+                }
+            }
+            Column {
+                Text(
+                    text = "AI למנהל",
+                    style = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Bold),
+                    color = Color.White,
+                )
+                Text(
+                    text = "אפשר לשאול כל דבר. השיחות והזיכרון נשמרים רק עבורך.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = Color.White.copy(alpha = 0.88f),
+                )
+            }
+        }
+
+        LazyColumn(
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f)
+                .widthIn(max = 1120.dp)
+                .align(Alignment.CenterHorizontally),
+            contentPadding = PaddingValues(horizontal = 20.dp, vertical = 18.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp),
+        ) {
+            item(key = "admin_ai_memory") {
+                Surface(
+                    color = AiPulseIconViolet.copy(alpha = 0.07f),
+                    shape = EditorialPanelCorner,
+                    border = BorderStroke(1.dp, AiPulseIconViolet.copy(alpha = 0.35f)),
+                    modifier = Modifier.fillMaxWidth().testTag("admin_ai_memory_card"),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Text(
+                                text = "מה ה-AI זוכר",
+                                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                                color = AiPulseMastheadViolet,
+                            )
+                            if (!adminAiMemory?.summary.isNullOrBlank()) {
+                                TextButton(onClick = { confirmDeleteMemory = true }) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.DeleteOutline,
+                                        contentDescription = null,
+                                        tint = AiPulseMastheadPink,
+                                    )
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("מחק זיכרון", color = AiPulseMastheadPink)
+                                }
+                            }
+                        }
+                        val summary = adminAiMemory?.summary?.trim().orEmpty()
+                        Text(
+                            text = if (summary.isBlank()) {
+                                "עדיין אין זיכרון שמור. אחרי שיחות, ה-AI ישמור כאן תקציר קצר כדי להמשיך איתך טבעי. סיסמאות ומפתחות לא נשמרים."
+                            } else {
+                                summary
+                            },
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                        val updated = adminAiMemory?.updatedAt?.toDate()
+                        if (updated != null && summary.isNotBlank()) {
+                            Text(
+                                text = "עודכן: ${dateFmt.format(updated)}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                }
+            }
+            item(key = "admin_ai_general_chat") {
+                AdminAiAssistantCard(
+                    requests = adminAiRequests,
+                    chats = adminAiChats,
+                    messages = adminAiChatMessages,
+                    selectedChatId = selectedAdminAiChatId,
+                    isSubmitting = isSubmittingAdminAi,
+                    submissionError = adminAiSubmissionError,
+                    dateFmt = dateFmt,
+                    prompt = aiPrompt,
+                    optimisticPrompt = pendingAdminAiPrompt,
+                    onPromptChange = { aiPrompt = it },
+                    onSendPrompt = {
+                        val clean = aiPrompt.trim()
+                        if (clean.isNotEmpty()) {
+                            pendingAdminAiPrompt = clean
+                            onAskAdminAi(clean) {
+                                aiPrompt = ""
+                                pendingAdminAiPrompt = null
+                            }
+                        }
+                    },
+                    onQuickPrompt = { quick ->
+                        pendingAdminAiPrompt = quick
+                        onAskAdminAi(quick) { pendingAdminAiPrompt = null }
+                    },
+                    onRequestAction = { action -> pendingAction = action },
+                    onSelectChat = onSelectAdminAiChat,
+                    onNewChat = onNewAdminAiChat,
+                    onDeleteChat = onDeleteAdminAiChat,
+                    onRetryMessage = onRetryAdminAiMessage,
+                )
+            }
+        }
+    }
+
+    val confirmTarget = pendingAction
+    if (confirmTarget != null) {
+        AlertDialog(
+            onDismissRequest = { pendingAction = null },
+            shape = EditorialDialogCorner,
+            title = { Text("אישור פעולת מנהל") },
+            text = { Text("לאשר ביצוע פעולה: \"${confirmTarget.label}\"?") },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        pendingAction = null
+                        onConfirmAdminAction(
+                            confirmTarget.type,
+                            confirmTarget.articleId,
+                            confirmTarget.commentId,
+                            confirmTarget.label,
+                        )
+                    },
+                    shape = EditorialPillCorner,
+                ) { Text("אישור וביצוע") }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingAction = null }) { Text("ביטול") }
+            },
+        )
+    }
+
+    if (confirmDeleteMemory) {
+        AlertDialog(
+            onDismissRequest = { confirmDeleteMemory = false },
+            shape = EditorialDialogCorner,
+            title = { Text("למחוק את זיכרון ה-AI?") },
+            text = { Text("התקציר שה-AI זוכר יימחק. היסטוריית השיחות עצמה לא תימחק.") },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        confirmDeleteMemory = false
+                        onDeleteAdminAiMemory()
+                    },
+                    shape = EditorialPillCorner,
+                    colors = ButtonDefaults.buttonColors(containerColor = AiPulseMastheadPink),
+                ) { Text("מחק זיכרון") }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmDeleteMemory = false }) { Text("ביטול") }
+            },
+        )
+    }
+}

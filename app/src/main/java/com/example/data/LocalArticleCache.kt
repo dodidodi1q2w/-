@@ -91,11 +91,13 @@ class LocalArticleCache(context: Context) {
                     storyKey = obj.optString("storyKey"),
                     sourceUrl = obj.optString("sourceUrl"),
                     imageUrl = obj.optString("imageUrl"),
+                    imageThumbnailUrl = obj.optString("imageThumbnailUrl"),
                     imageIdentity = obj.optString("imageIdentity"),
                     imageOrigin = obj.optString("imageOrigin"),
                     imageCredit = obj.optString("imageCredit"),
                     imageLicense = obj.optString("imageLicense"),
                     fallbackImageUrl = obj.optString("fallbackImageUrl"),
+                    fallbackImageThumbnailUrl = obj.optString("fallbackImageThumbnailUrl"),
                     fallbackImageIdentity = obj.optString("fallbackImageIdentity"),
                     fallbackImageCredit = obj.optString("fallbackImageCredit"),
                     fallbackImageLicense = obj.optString("fallbackImageLicense"),
@@ -200,11 +202,13 @@ class LocalArticleCache(context: Context) {
                     put("storyKey", a.storyKey)
                     put("sourceUrl", a.sourceUrl)
                     put("imageUrl", a.imageUrl)
+                    put("imageThumbnailUrl", a.imageThumbnailUrl)
                     put("imageIdentity", a.imageIdentity)
                     put("imageOrigin", a.imageOrigin)
                     put("imageCredit", a.imageCredit)
                     put("imageLicense", a.imageLicense)
                     put("fallbackImageUrl", a.fallbackImageUrl)
+                    put("fallbackImageThumbnailUrl", a.fallbackImageThumbnailUrl)
                     put("fallbackImageIdentity", a.fallbackImageIdentity)
                     put("fallbackImageCredit", a.fallbackImageCredit)
                     put("fallbackImageLicense", a.fallbackImageLicense)

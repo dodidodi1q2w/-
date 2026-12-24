@@ -96,6 +96,7 @@ import com.example.data.ArticleReportReason
 import com.example.data.NewsArticle
 import com.example.data.REPORT_DETAILS_MAX_LENGTH
 import com.example.ui.components.ArticleImage
+import com.example.ui.components.articleImageCacheKey
 import com.example.ui.components.CommentsSection
 import com.example.ui.components.HairlineRule
 import com.example.ui.components.KickerLabel
@@ -413,6 +414,10 @@ fun ArticleReaderScreen(
                     fallbackImageCredit = displayArticle.fallbackImageCredit,
                     fallbackImageLicense = displayArticle.fallbackImageLicense,
                     aspectRatio = 16f / 9f,
+                    maxWidthPx = 1080,
+                    maxHeightPx = 608,
+                    cacheKey = articleImageCacheKey(displayArticle, reader = true),
+                    sourceUrl = displayArticle.sourceUrl,
                 )
 
                 // Section 1: מה קרה (factual summary)
@@ -1072,16 +1077,20 @@ private fun RelatedArticlesSection(
                     credit = rel.imageCredit,
                     license = rel.imageLicense,
                     origin = rel.imageOrigin,
+                    thumbnailUrl = rel.imageThumbnailUrl,
                     fallbackImageUrl = rel.fallbackImageUrl,
+                    fallbackThumbnailUrl = rel.fallbackImageThumbnailUrl,
                     fallbackImageCredit = rel.fallbackImageCredit,
                     fallbackImageLicense = rel.fallbackImageLicense,
                     aspectRatio = 4f / 3f,
                     showCredit = false,
                     forceFallback = rel.id in imageDedupe.forceFallbackIds,
                     suppressImage = rel.id in imageDedupe.suppressImageIds,
-                    maxWidthPx = 320,
-                    maxHeightPx = 240,
-                    modifier = Modifier.width(86.dp),
+                    maxWidthPx = 720,
+                    maxHeightPx = 540,
+                    cacheKey = articleImageCacheKey(rel, reader = false),
+                    sourceUrl = rel.sourceUrl,
+                    modifier = Modifier.width(128.dp),
                 )
             }
         }

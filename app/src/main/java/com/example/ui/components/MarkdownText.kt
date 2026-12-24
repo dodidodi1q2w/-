@@ -98,7 +98,22 @@ private fun parseMarkdownBlocks(raw: String): List<MdBlock> {
                 val dotIdx = trimmed.indexOf('.')
                 blocks.add(MdBlock.Bullet(trimmed.substring(dotIdx + 1).trim(), trimmed.substring(0, dotIdx + 1)))
             }
-            else -> blocks.add(MdBlock.Paragraph(trimmed))
+            else -> {
+                // Long-form bodies may wrap one paragraph over several lines:
+                // merge consecutive plain lines until a blank line / heading / list.
+                val parts = mutableListOf(trimmed)
+                while (i + 1 < lines.size) {
+                    val next = lines[i + 1].trim()
+                    if (
+                        next.isEmpty() || next.startsWith("#") || next.startsWith("> ") ||
+                        next.startsWith("- ") || next.startsWith("* ") || next.startsWith("• ") ||
+                        next.startsWith("```") || Regex("^\\d+\\.\\s+.*").matches(next)
+                    ) break
+                    parts.add(next)
+                    i++
+                }
+                blocks.add(MdBlock.Paragraph(parts.joinToString(" ")))
+            }
         }
         i++
     }
@@ -177,7 +192,7 @@ fun MarkdownText(
 
     Column(
         modifier = modifier,
-        verticalArrangement = Arrangement.spacedBy(16.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
         blocks.forEach { block ->
             when (block) {
@@ -187,10 +202,23 @@ fun MarkdownText(
                         2 -> MaterialTheme.typography.titleLarge
                         else -> MaterialTheme.typography.titleMedium
                     }
-                    Column(modifier = Modifier.padding(top = 10.dp)) {
+                    Row(
+                        modifier = Modifier.padding(top = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .width(4.dp)
+                                .height(24.dp)
+                                .background(
+                                    com.example.ui.theme.AiPulseIconViolet,
+                                    RoundedCornerShape(2.dp),
+                                ),
+                        )
+                        Spacer(Modifier.width(10.dp))
                         Text(
                             text = buildInlineAnnotated(block.text, codeBg, accentColor),
-                            style = style,
+                            style = style.copy(fontWeight = FontWeight.Bold),
                             color = MaterialTheme.colorScheme.onBackground,
                         )
                     }

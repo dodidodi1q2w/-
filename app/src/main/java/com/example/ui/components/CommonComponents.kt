@@ -3,11 +3,13 @@ package com.example.ui.components
 import android.icu.util.HebrewCalendar
 import android.os.Build
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -36,10 +38,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.painter.ColorPainter
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -50,8 +53,12 @@ import coil.request.CachePolicy
 import coil.request.ImageRequest
 import coil.size.Precision
 import coil.size.Scale
+import com.example.R
 import com.example.data.NewsArticle
 import com.example.data.NewsCategory
+import com.example.ui.theme.AiPulseIconCyan
+import com.example.ui.theme.AiPulseIconPink
+import com.example.ui.theme.AiPulseIconViolet
 import com.example.ui.theme.EditorialImageCorner
 import com.example.ui.theme.EditorialPanelCorner
 import com.example.ui.theme.EditorialPillCorner
@@ -278,7 +285,9 @@ fun ArticleImage(
     credit: String = "",
     license: String = "",
     origin: String = "",
+    thumbnailUrl: String = "",
     fallbackImageUrl: String = "",
+    fallbackThumbnailUrl: String = "",
     fallbackImageCredit: String = "",
     fallbackImageLicense: String = "",
     aspectRatio: Float = 16f / 9f,
@@ -287,10 +296,10 @@ fun ArticleImage(
     suppressImage: Boolean = false,
     maxWidthPx: Int = 960,
     maxHeightPx: Int = 540,
+    cacheKey: String = "",
+    sourceUrl: String = "",
     modifier: Modifier = Modifier,
 ) {
-    if (suppressImage) return
-
     val context = LocalContext.current
     val resolved = remember(
         imageUrl,
@@ -314,90 +323,155 @@ fun ArticleImage(
         )
     }
 
-    var primaryFailed by remember(resolved.primaryUrl, resolved.useFallbackImmediately) {
-        mutableStateOf(resolved.useFallbackImmediately || resolved.primaryUrl == null)
-    }
-    var fallbackFailed by remember(resolved.fallbackUrl) {
-        mutableStateOf(false)
-    }
+    BoxWithConstraints(modifier = modifier.fillMaxWidth()) {
+        // Decode close to the real on-screen size. The network variant below is
+        // also shrunk when the source CDN supports it, so home cards do not
+        // download a full-size article/OG image just to show a thumbnail.
+        val rawTargetWidthPx = if (constraints.hasBoundedWidth) {
+            constraints.maxWidth.coerceIn(240, maxWidthPx)
+        } else {
+            maxWidthPx
+        }
+        // Bucket widths so background prefetch (720 home / 1080 reader) and
+        // on-screen display share the same CDN variant and Coil cache entry.
+        val targetWidthPx = listOf(320, 480, 640, 720, 900, 1080, 1280)
+            .firstOrNull { it >= rawTargetWidthPx }
+            ?.coerceAtMost(maxWidthPx)
+            ?: maxWidthPx
+        val targetHeightPx = (targetWidthPx / aspectRatio).toInt().coerceIn(135, maxHeightPx)
 
-    val activeUrl = when {
-        !primaryFailed && resolved.primaryUrl != null -> resolved.primaryUrl
-        !fallbackFailed && resolved.fallbackUrl != null -> resolved.fallbackUrl
-        else -> null
-    }
-
-    val activeCredit = when {
-        !primaryFailed && resolved.primaryUrl != null -> resolved.primaryCreditLabel
-        !fallbackFailed && resolved.fallbackUrl != null -> resolved.fallbackCreditLabel
-        else -> ""
-    }
-
-    if (activeUrl == null) {
-        // Absolute last resort when both primary and unique registered fallback fail:
-        // clean white frame with zero repeating illustration or stock photo.
-        Box(
-            modifier = modifier
-                .fillMaxWidth()
-                .aspectRatio(aspectRatio)
-                .clip(EditorialImageCorner)
-                .background(MaterialTheme.colorScheme.surface)
-                .border(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.5f), EditorialImageCorner)
-                .testTag("article_image_empty_clean"),
-        )
-        return
-    }
-
-    val placeholderColor = MaterialTheme.colorScheme.surfaceVariant
-    val placeholderPainter = remember(placeholderColor) { ColorPainter(placeholderColor) }
-    val request = remember(activeUrl, maxWidthPx, maxHeightPx, context) {
-        ImageRequest.Builder(context)
-            .data(activeUrl)
-            .size(maxWidthPx, maxHeightPx)
-            .scale(Scale.FILL)
-            .precision(Precision.INEXACT)
-            .memoryCachePolicy(CachePolicy.ENABLED)
-            .diskCachePolicy(CachePolicy.ENABLED)
-            .crossfade(false)
-            .build()
-    }
-
-    Column(modifier = modifier.fillMaxWidth()) {
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .aspectRatio(aspectRatio)
-                .clip(EditorialImageCorner)
-                .background(placeholderColor),
+        val candidates = remember(
+            resolved,
+            suppressImage,
+            thumbnailUrl,
+            fallbackThumbnailUrl,
+            targetWidthPx,
+            targetHeightPx,
         ) {
-            AsyncImage(
-                model = request,
-                contentDescription = contentDescription,
-                contentScale = ContentScale.Crop,
-                placeholder = placeholderPainter,
-                onError = {
-                    if (!primaryFailed && activeUrl == resolved.primaryUrl) {
-                        primaryFailed = true
+            buildList<Triple<String, String, Boolean>> {
+                fun addCandidate(
+                    raw: String?,
+                    creditLabel: String,
+                    optimize: Boolean,
+                    isFallback: Boolean,
+                ) {
+                    val clean = raw?.trim().orEmpty()
+                    if (clean.isBlank() || !isUsableArticleImageUrl(clean)) return
+                    // Server thumbnailUrl is already the exact 720px home variant
+                    // prefetched in the background; do not rewrite it to another size.
+                    val first = if (optimize) {
+                        optimizedImageUrl(clean, targetWidthPx, targetHeightPx)
                     } else {
-                        fallbackFailed = true
+                        clean
                     }
-                },
-                modifier = Modifier.fillMaxSize(),
+                    if (none { it.first == first }) add(Triple(first, creditLabel, isFallback))
+                    if (first != clean && none { it.first == clean }) {
+                        add(Triple(clean, creditLabel, isFallback))
+                    }
+                }
+                if (!suppressImage && !resolved.useFallbackImmediately) {
+                    addCandidate(thumbnailUrl, resolved.primaryCreditLabel, optimize = false, isFallback = false)
+                    addCandidate(resolved.primaryUrl, resolved.primaryCreditLabel, optimize = true, isFallback = false)
+                }
+                if (!suppressImage) {
+                    addCandidate(fallbackThumbnailUrl, resolved.fallbackCreditLabel, optimize = false, isFallback = true)
+                    addCandidate(resolved.fallbackUrl, resolved.fallbackCreditLabel, optimize = true, isFallback = true)
+                }
+            }
+        }
+
+        var candidateIndex by remember(candidates) { mutableStateOf(0) }
+        val active = candidates.getOrNull(candidateIndex)
+        val placeholderBrush = remember {
+            Brush.linearGradient(
+                colors = listOf(
+                    AiPulseIconCyan.copy(alpha = 0.20f),
+                    AiPulseIconViolet.copy(alpha = 0.20f),
+                    AiPulseIconPink.copy(alpha = 0.18f),
+                ),
             )
         }
 
-        if (showCredit && activeCredit.isNotBlank()) {
-            Spacer(Modifier.height(6.dp))
-            Text(
-                text = activeCredit,
-                style = MaterialTheme.typography.labelSmall.copy(
-                    fontWeight = FontWeight.Normal,
-                    fontSize = 11.5.sp,
-                ),
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .aspectRatio(aspectRatio)
+                    .clip(EditorialImageCorner)
+                    .background(placeholderBrush)
+                    .then(
+                        if (active == null) {
+                            Modifier.border(
+                                1.dp,
+                                MaterialTheme.colorScheme.outline.copy(alpha = 0.5f),
+                                EditorialImageCorner,
+                            )
+                        } else {
+                            Modifier
+                        },
+                    )
+                    .testTag(if (active == null) "article_image_placeholder" else "article_image"),
+                contentAlignment = Alignment.Center,
+            ) {
+                // Colorful branded placeholder: visible while loading and if every
+                // candidate fails — never a blank white rectangle.
+                Image(
+                    painter = painterResource(R.drawable.ic_launcher_foreground),
+                    contentDescription = null,
+                    alpha = 0.55f,
+                    modifier = Modifier.size(56.dp),
+                )
+                if (active != null) {
+                    val request = remember(active.first, active.third, cacheKey, targetWidthPx, targetHeightPx, context) {
+                        ImageRequest.Builder(context)
+                            .data(active.first)
+                            .apply {
+                                if (cacheKey.isNotBlank()) {
+                                    val diskKey = if (active.third) "$cacheKey:fallback" else cacheKey
+                                    diskCacheKey(diskKey)
+                                    memoryCacheKey("$diskKey:${targetWidthPx}x$targetHeightPx")
+                                }
+                            }
+                            .size(targetWidthPx, targetHeightPx)
+                            .scale(Scale.FILL)
+                            .precision(Precision.INEXACT)
+                            .memoryCachePolicy(CachePolicy.ENABLED)
+                            .diskCachePolicy(CachePolicy.ENABLED)
+                            .networkCachePolicy(CachePolicy.ENABLED)
+                            .crossfade(120)
+                            .apply {
+                                if (sourceUrl.startsWith("https://")) {
+                                    setHeader("Referer", sourceUrl)
+                                }
+                            }
+                            .build()
+                    }
+                    AsyncImage(
+                        model = request,
+                        contentDescription = contentDescription,
+                        contentScale = ContentScale.Crop,
+                        onError = {
+                            if (candidateIndex < candidates.lastIndex) candidateIndex++
+                        },
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                }
+            }
+
+            val activeCredit = active?.second.orEmpty()
+            if (showCredit && activeCredit.isNotBlank()) {
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    text = activeCredit,
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        fontWeight = FontWeight.Normal,
+                        fontSize = 11.5.sp,
+                    ),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
         }
     }
 }

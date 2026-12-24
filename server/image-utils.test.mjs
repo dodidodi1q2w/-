@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 import {
   allocateArticleImages,
   createImageRegistry,
+  deriveThumbnailUrl,
+  probeImageMetadata,
   extractRankedImageCandidatesFromHtml,
   extractRssImageCandidates,
   fetchLicensedFallbackImage,
@@ -201,7 +203,14 @@ test("(ג) Second run with persistent registry never reuses previous identities 
         { status: 200, headers: { "content-type": "application/json" } }
       );
     }
-    return new Response(JSON.stringify({ results: [] }), { status: 200 });
+    if (s.includes("api.openverse.org")) {
+      return new Response(JSON.stringify({ results: [] }), { status: 200 });
+    }
+    // Image probe of the exact fallback variant
+    return new Response(null, {
+      status: 200,
+      headers: { "content-type": "image/jpeg", "content-length": "85000" },
+    });
   };
 
   // Run 1: seed legacy fallback + reserve wm:501
@@ -372,4 +381,91 @@ test("(ו) Remediation over 300 articles replaces duplicates & legacy fallbacks,
       assert.notEqual(patch.fallbackImageIdentity, patch.imageIdentity);
     }
   }
+});
+
+
+test("(ו) deriveThumbnailUrl snaps Wikimedia to standard widths and never breaks signed URLs", () => {
+  const thumb = deriveThumbnailUrl(
+    "https://thumb.wikimedia.org/wikipedia/commons/thumb/3/35/Deepseek_login_error.png/1280px-Deepseek_login_error.png?utm_source=commons",
+    720,
+    405,
+  );
+  assert.ok(thumb.includes("/960px-Deepseek_login_error.png"), thumb);
+  assert.ok(!thumb.includes("utm_"), thumb);
+
+  const signed = "https://cdn.example.com/img.jpg?w=2000&signature=abc&expires=999";
+  assert.equal(deriveThumbnailUrl(signed, 720, 405), signed);
+
+  assert.ok(
+    deriveThumbnailUrl("https://images.unsplash.com/photo-1?auto=format&w=2400&q=90", 720, 405).includes("w=720"),
+  );
+  assert.equal(
+    deriveThumbnailUrl("https://publisher.example.com/images/hero.jpg", 720, 405),
+    "https://publisher.example.com/images/hero.jpg",
+  );
+});
+
+test("(ז) probe rejects AVIF/HEIC and huge files that Android 11 cannot show", async () => {
+  const mk = (ct, len) => async () =>
+    new Response(null, { status: 200, headers: { "content-type": ct, "content-length": String(len) } });
+  assert.equal((await probeImageMetadata("https://x.example.com/a.avif", { fetchFn: mk("image/avif", 50000) })).ok, false);
+  assert.equal((await probeImageMetadata("https://x.example.com/a.heic", { fetchFn: mk("image/heic", 50000) })).ok, false);
+  assert.equal((await probeImageMetadata("https://x.example.com/a.jpg", { fetchFn: mk("image/jpeg", 9000000) })).ok, false);
+  assert.equal((await probeImageMetadata("https://x.example.com/a.jpg", { fetchFn: mk("image/jpeg", 85000) })).ok, true);
+});
+
+test("(ח) allocation always returns primary+fallback thumbnails with distinct identities", async () => {
+  const registry = createImageRegistry(null, { inMemoryStore: new Map() });
+  const alloc = await allocateArticleImages({
+    articleId: "art_thumb",
+    title: "New AI accelerator announced",
+    category: "hardware",
+    sourceName: "ExampleTech",
+    sourceCandidates: [{ url: "https://publisher.example.com/images/hero-2400.jpg" }],
+    registry,
+    usedIdentitiesInRun: new Set(),
+    usedKeysInRun: new Set(),
+    fetchFn: makeMockFetch(),
+  });
+  assert.ok(alloc.imageUrl.startsWith("https://"));
+  assert.ok(alloc.imageThumbnailUrl.startsWith("https://"));
+  assert.ok(alloc.fallbackImageUrl.startsWith("https://"));
+  assert.ok(alloc.fallbackImageThumbnailUrl.startsWith("https://"));
+  assert.notEqual(alloc.fallbackImageUrl, alloc.imageUrl);
+  assert.notEqual(alloc.fallbackImageIdentity, alloc.imageIdentity);
+});
+
+test("(ט) registry quota failure degrades allocation instead of throwing (run #241 regression)", async () => {
+  const quotaDb = {
+    collection: () => ({
+      doc: () => ({
+        collection: () => ({
+          doc: () => ({
+            get: async () => ({ exists: false, data: () => ({}) }),
+            create: async () => {
+              const err = new Error("RESOURCE_EXHAUSTED: Quota exceeded.");
+              err.code = 8;
+              throw err;
+            },
+          }),
+        }),
+      }),
+    }),
+  };
+  const registry = createImageRegistry(quotaDb);
+  assert.equal(await registry.reserve("a".repeat(32), { url: "https://x.example.com/a.jpg" }), false);
+  const alloc = await allocateArticleImages({
+    articleId: "art_quota",
+    title: "Quota failure article",
+    category: "ai",
+    sourceName: "ExampleTech",
+    sourceCandidates: [{ url: "https://publisher.example.com/images/hero.jpg" }],
+    registry,
+    usedIdentitiesInRun: new Set(),
+    usedKeysInRun: new Set(),
+    fetchFn: makeMockFetch(),
+  });
+  // No throw: caller skips this article via the image gate and the cycle completes.
+  assert.equal(alloc.imageUrl, "");
+  assert.equal(alloc.fallbackImageUrl, "");
 });
