@@ -91,7 +91,14 @@ class LocalArticleCache(context: Context) {
                     storyKey = obj.optString("storyKey"),
                     sourceUrl = obj.optString("sourceUrl"),
                     imageUrl = obj.optString("imageUrl"),
+                    imageIdentity = obj.optString("imageIdentity"),
+                    imageOrigin = obj.optString("imageOrigin"),
                     imageCredit = obj.optString("imageCredit"),
+                    imageLicense = obj.optString("imageLicense"),
+                    fallbackImageUrl = obj.optString("fallbackImageUrl"),
+                    fallbackImageIdentity = obj.optString("fallbackImageIdentity"),
+                    fallbackImageCredit = obj.optString("fallbackImageCredit"),
+                    fallbackImageLicense = obj.optString("fallbackImageLicense"),
                     readTimeMinutes = obj.optInt("readTimeMinutes", 2),
                     publishedAtMs = obj.optLong("publishedAtMs", 0L),
                     publishedDateLabel = obj.optString("publishedDateLabel"),
@@ -193,7 +200,14 @@ class LocalArticleCache(context: Context) {
                     put("storyKey", a.storyKey)
                     put("sourceUrl", a.sourceUrl)
                     put("imageUrl", a.imageUrl)
+                    put("imageIdentity", a.imageIdentity)
+                    put("imageOrigin", a.imageOrigin)
                     put("imageCredit", a.imageCredit)
+                    put("imageLicense", a.imageLicense)
+                    put("fallbackImageUrl", a.fallbackImageUrl)
+                    put("fallbackImageIdentity", a.fallbackImageIdentity)
+                    put("fallbackImageCredit", a.fallbackImageCredit)
+                    put("fallbackImageLicense", a.fallbackImageLicense)
                     put("readTimeMinutes", a.readTimeMinutes)
                     put("publishedAtMs", a.publishedAtMs)
                     put("publishedDateLabel", a.publishedDateLabel)

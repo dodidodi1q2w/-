@@ -407,8 +407,11 @@ fun ArticleReaderScreen(
                     imageUrl = displayArticle.imageUrl,
                     contentDescription = displayArticle.title,
                     credit = displayArticle.imageCredit,
-                    category = displayArticle.categoryEnum,
-                    summary = displayArticle.summary,
+                    license = displayArticle.imageLicense,
+                    origin = displayArticle.imageOrigin,
+                    fallbackImageUrl = displayArticle.fallbackImageUrl,
+                    fallbackImageCredit = displayArticle.fallbackImageCredit,
+                    fallbackImageLicense = displayArticle.fallbackImageLicense,
                     aspectRatio = 16f / 9f,
                 )
 
@@ -739,6 +742,7 @@ fun ArticleReaderScreen(
                     Spacer(Modifier.height(6.dp))
                     RelatedArticlesSection(
                         articles = relatedArticles,
+                        heroArticle = displayArticle,
                         readArticleIds = readArticleIds,
                         darkMode = darkMode,
                         onArticleClick = onOpenRelatedArticle,
@@ -969,10 +973,16 @@ fun ArticleReaderScreen(
 @Composable
 private fun RelatedArticlesSection(
     articles: List<NewsArticle>,
+    heroArticle: NewsArticle,
     readArticleIds: Set<String>,
     darkMode: Boolean,
     onArticleClick: (NewsArticle) -> Unit,
 ) {
+    val imageDedupe = remember(heroArticle, articles) {
+        val heroIdentity = com.example.data.ArticleDeduplicator.effectiveImageIdentity(heroArticle)
+        val reserved = if (heroIdentity.isNotEmpty()) setOf(heroIdentity) else emptySet()
+        com.example.ui.components.computeDisplayImageDedupe(articles, reservedIdentities = reserved)
+    }
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -1059,10 +1069,18 @@ private fun RelatedArticlesSection(
                 ArticleImage(
                     imageUrl = rel.imageUrl,
                     contentDescription = rel.title,
-                    category = rel.categoryEnum,
-                    summary = rel.summary,
+                    credit = rel.imageCredit,
+                    license = rel.imageLicense,
+                    origin = rel.imageOrigin,
+                    fallbackImageUrl = rel.fallbackImageUrl,
+                    fallbackImageCredit = rel.fallbackImageCredit,
+                    fallbackImageLicense = rel.fallbackImageLicense,
                     aspectRatio = 4f / 3f,
                     showCredit = false,
+                    forceFallback = rel.id in imageDedupe.forceFallbackIds,
+                    suppressImage = rel.id in imageDedupe.suppressImageIds,
+                    maxWidthPx = 320,
+                    maxHeightPx = 240,
                     modifier = Modifier.width(86.dp),
                 )
             }

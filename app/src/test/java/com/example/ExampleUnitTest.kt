@@ -14,6 +14,8 @@ import com.example.notifications.CLIENT_STANDARD_PUSH_SPACING_MS
 import com.example.notifications.FcmTopics
 import com.example.notifications.evaluateNotificationDispatch
 import com.example.notifications.normalizeNotificationTitleKey
+import com.example.ui.components.computeDisplayImageDedupe
+import com.example.ui.components.resolveArticleImage
 import org.junit.Assert.*
 import org.junit.Test
 import java.util.Base64
@@ -454,6 +456,74 @@ class ExampleUnitTest {
     )
     assertEquals("quiet-5", quietSelection.lead?.id)
     assertEquals(listOf("quiet-9"), quietSelection.rest.map { it.id })
+  }
+
+  @Test
+  fun articleImageResolver_andDisplayDedupe_preventDuplicatesAndNeverUsePicsumOrLegacyStock() {
+    // Normalization parity: proxy, query, WP size suffix, and _thumb collapse to same key
+    val baseUrl = "https://cdn.example.com/2026/hero-photo.jpg"
+    val wpSize = "https://cdn.example.com/2026/hero-photo-300x200.jpg"
+    val thumb = "https://cdn.example.com/2026/hero-photo_thumb.jpg"
+    val nextProxy = "https://site.example.org/_next/image?url=https%3A%2F%2Fcdn.example.com%2F2026%2Fhero-photo.jpg&w=640&q=75"
+    val distinct = "https://cdn.example.com/2026/hero-photo-2.jpg"
+
+    val kBase = ArticleDeduplicator.normalizeImageKey(baseUrl)
+    assertEquals(kBase, ArticleDeduplicator.normalizeImageKey(wpSize))
+    assertEquals(kBase, ArticleDeduplicator.normalizeImageKey(thumb))
+    assertEquals(kBase, ArticleDeduplicator.normalizeImageKey(nextProxy))
+    assertNotEquals(kBase, ArticleDeduplicator.normalizeImageKey(distinct))
+
+    // Legacy Unsplash and Picsum are never usable as article images
+    val blockedPicsum = resolveArticleImage(
+      rawUrl = "https://picsum.photos/seed/abc/1200/800",
+      rawFallbackUrl = "https://upload.wikimedia.org/wikipedia/commons/thumb/1/11/Unique_Fallback.jpg/1200px-Unique_Fallback.jpg",
+      rawFallbackCredit = "Wikimedia Commons",
+      rawFallbackLicense = "CC BY 4.0",
+    )
+    assertNull(blockedPicsum.primaryUrl)
+    assertTrue(blockedPicsum.useFallbackImmediately)
+    assertTrue(blockedPicsum.fallbackUrl!!.contains("Unique_Fallback.jpg"))
+    assertTrue(blockedPicsum.fallbackCreditLabel.contains("CC BY 4.0"))
+
+    // forceFallback (duplicate primary) switches straight to unique server-registered fallbackImageUrl
+    val switched = resolveArticleImage(
+      rawUrl = "https://cdn.example.com/2026/shared-hero.jpg",
+      rawFallbackUrl = "https://live.staticflickr.com/65535/unique_backup_1.jpg",
+      forceFallback = true,
+    )
+    assertNull(switched.primaryUrl)
+    assertTrue(switched.useFallbackImmediately)
+    assertEquals("https://live.staticflickr.com/65535/unique_backup_1.jpg", switched.fallbackUrl)
+
+    // Display dedupe across feed + Reader hero vs related ensures no identity appears twice
+    val hero = NewsArticle(
+      id = "hero_1",
+      imageUrl = "https://cdn.example.com/2026/shared-hero.jpg",
+      imageIdentity = "id_shared",
+      fallbackImageUrl = "https://live.staticflickr.com/65535/backup_hero.jpg",
+      fallbackImageIdentity = "id_backup_hero",
+    )
+    val dupWithUniqueFallback = NewsArticle(
+      id = "art_2",
+      imageUrl = "https://cdn.example.com/2026/shared-hero.jpg?w=640",
+      imageIdentity = "id_shared",
+      fallbackImageUrl = "https://live.staticflickr.com/65535/backup_art_2.jpg",
+      fallbackImageIdentity = "id_backup_2",
+    )
+    val dupWithCollidingFallback = NewsArticle(
+      id = "art_3",
+      imageUrl = "https://cdn.example.com/2026/shared-hero.jpg",
+      imageIdentity = "id_shared",
+      fallbackImageUrl = "https://live.staticflickr.com/65535/backup_art_2.jpg",
+      fallbackImageIdentity = "id_backup_2",
+    )
+
+    val dedupe = computeDisplayImageDedupe(listOf(hero, dupWithUniqueFallback, dupWithCollidingFallback))
+    assertFalse("hero_1" in dedupe.forceFallbackIds)
+    assertTrue("art_2" in dedupe.forceFallbackIds)
+    assertFalse("art_2" in dedupe.suppressImageIds)
+    assertTrue("art_3" in dedupe.forceFallbackIds)
+    assertTrue("art_3" in dedupe.suppressImageIds)
   }
 }
 

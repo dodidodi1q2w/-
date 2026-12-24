@@ -3,8 +3,8 @@ package com.example.ui.components
 import android.icu.util.HebrewCalendar
 import android.os.Build
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -41,7 +41,6 @@ import androidx.compose.ui.graphics.painter.ColorPainter
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -266,40 +265,102 @@ fun LatestHeadlineRow(
 
 /**
  * High-performance editorial image using Coil AsyncImage:
- * - Downscales thumbnails to explicit bounded pixel dimensions (Precision.INEXACT + Scale.FILL).
- * - Uses disk + memory cache with crossfade disabled to prevent jank during fast scrolling.
- * - Uses a fixed light ColorPainter placeholder at the final aspectRatio to prevent layout jumps.
+ * - Zero Picsum, zero repeating 6 local drawable illustrations.
+ * - Loads primary source/registered image; if duplicate (`forceFallback`) or load fails,
+ *   seamlessly switches to the article's own unique server-registered `fallbackImageUrl`.
+ * - Only if both fail or collide with an already-shown identity (`suppressImage`), shows
+ *   a clean neutral white frame with subtle hairline border (never a repeating image).
  */
 @Composable
 fun ArticleImage(
     imageUrl: String,
     contentDescription: String,
     credit: String = "",
-    category: NewsCategory = NewsCategory.AI,
-    summary: String = "",
+    license: String = "",
+    origin: String = "",
+    fallbackImageUrl: String = "",
+    fallbackImageCredit: String = "",
+    fallbackImageLicense: String = "",
     aspectRatio: Float = 16f / 9f,
     showCredit: Boolean = true,
     forceFallback: Boolean = false,
-    seed: Int = 0,
+    suppressImage: Boolean = false,
     maxWidthPx: Int = 960,
     maxHeightPx: Int = 540,
     modifier: Modifier = Modifier,
 ) {
+    if (suppressImage) return
+
     val context = LocalContext.current
-    val resolved = remember(imageUrl, credit, category, contentDescription, summary, forceFallback, seed) {
+    val resolved = remember(
+        imageUrl,
+        credit,
+        license,
+        origin,
+        fallbackImageUrl,
+        fallbackImageCredit,
+        fallbackImageLicense,
+        forceFallback,
+    ) {
         resolveArticleImage(
             rawUrl = imageUrl,
             rawCredit = credit,
-            category = category,
-            title = contentDescription,
-            summary = summary,
+            rawLicense = license,
+            rawOrigin = origin,
+            rawFallbackUrl = fallbackImageUrl,
+            rawFallbackCredit = fallbackImageCredit,
+            rawFallbackLicense = fallbackImageLicense,
             forceFallback = forceFallback,
-            seed = seed,
         )
     }
-    var remoteFailed by remember(resolved.remoteUrl) { mutableStateOf(false) }
+
+    var primaryFailed by remember(resolved.primaryUrl, resolved.useFallbackImmediately) {
+        mutableStateOf(resolved.useFallbackImmediately || resolved.primaryUrl == null)
+    }
+    var fallbackFailed by remember(resolved.fallbackUrl) {
+        mutableStateOf(false)
+    }
+
+    val activeUrl = when {
+        !primaryFailed && resolved.primaryUrl != null -> resolved.primaryUrl
+        !fallbackFailed && resolved.fallbackUrl != null -> resolved.fallbackUrl
+        else -> null
+    }
+
+    val activeCredit = when {
+        !primaryFailed && resolved.primaryUrl != null -> resolved.primaryCreditLabel
+        !fallbackFailed && resolved.fallbackUrl != null -> resolved.fallbackCreditLabel
+        else -> ""
+    }
+
+    if (activeUrl == null) {
+        // Absolute last resort when both primary and unique registered fallback fail:
+        // clean white frame with zero repeating illustration or stock photo.
+        Box(
+            modifier = modifier
+                .fillMaxWidth()
+                .aspectRatio(aspectRatio)
+                .clip(EditorialImageCorner)
+                .background(MaterialTheme.colorScheme.surface)
+                .border(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.5f), EditorialImageCorner)
+                .testTag("article_image_empty_clean"),
+        )
+        return
+    }
+
     val placeholderColor = MaterialTheme.colorScheme.surfaceVariant
     val placeholderPainter = remember(placeholderColor) { ColorPainter(placeholderColor) }
+    val request = remember(activeUrl, maxWidthPx, maxHeightPx, context) {
+        ImageRequest.Builder(context)
+            .data(activeUrl)
+            .size(maxWidthPx, maxHeightPx)
+            .scale(Scale.FILL)
+            .precision(Precision.INEXACT)
+            .memoryCachePolicy(CachePolicy.ENABLED)
+            .diskCachePolicy(CachePolicy.ENABLED)
+            .crossfade(false)
+            .build()
+    }
 
     Column(modifier = modifier.fillMaxWidth()) {
         Box(
@@ -309,47 +370,26 @@ fun ArticleImage(
                 .clip(EditorialImageCorner)
                 .background(placeholderColor),
         ) {
-            if (resolved.remoteUrl != null && !remoteFailed) {
-                val request = remember(resolved.remoteUrl, maxWidthPx, maxHeightPx, context) {
-                    ImageRequest.Builder(context)
-                        .data(resolved.remoteUrl)
-                        .size(maxWidthPx, maxHeightPx)
-                        .scale(Scale.FILL)
-                        .precision(Precision.INEXACT)
-                        .memoryCachePolicy(CachePolicy.ENABLED)
-                        .diskCachePolicy(CachePolicy.ENABLED)
-                        .crossfade(false)
-                        .build()
-                }
-                AsyncImage(
-                    model = request,
-                    contentDescription = contentDescription,
-                    contentScale = ContentScale.Crop,
-                    placeholder = placeholderPainter,
-                    error = painterResource(resolved.fallbackResId),
-                    fallback = painterResource(resolved.fallbackResId),
-                    onError = { remoteFailed = true },
-                    modifier = Modifier.fillMaxSize(),
-                )
-            } else {
-                Image(
-                    painter = painterResource(resolved.fallbackResId),
-                    contentDescription = contentDescription,
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier.fillMaxSize(),
-                )
-            }
+            AsyncImage(
+                model = request,
+                contentDescription = contentDescription,
+                contentScale = ContentScale.Crop,
+                placeholder = placeholderPainter,
+                onError = {
+                    if (!primaryFailed && activeUrl == resolved.primaryUrl) {
+                        primaryFailed = true
+                    } else {
+                        fallbackFailed = true
+                    }
+                },
+                modifier = Modifier.fillMaxSize(),
+            )
         }
 
-        val finalCredit = if (remoteFailed || resolved.isUsingLocalFallback) {
-            "איור מערכת: AI Pulse"
-        } else {
-            resolved.creditLabel
-        }
-        if (showCredit && finalCredit.isNotBlank()) {
+        if (showCredit && activeCredit.isNotBlank()) {
             Spacer(Modifier.height(6.dp))
             Text(
-                text = finalCredit,
+                text = activeCredit,
                 style = MaterialTheme.typography.labelSmall.copy(
                     fontWeight = FontWeight.Normal,
                     fontSize = 11.5.sp,

@@ -511,6 +511,53 @@ test("meta/health is readable only by verified admin and closed to all client wr
   await assertFails(adminDb.collection("meta").doc("health").set({ status: "hacked" }));
 });
 
+test("meta/imageRegistry and identities shards are server-write only and closed to non-admin clients", async () => {
+  const ADMIN_UID = "admin_uid_001";
+  const ADMIN_EMAIL = "d0527102665@gmail.com";
+  const sampleHash = "a".repeat(32);
+
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const root = ctx.firestore().collection("meta").doc("imageRegistry");
+    await root.set({ version: 1, seeded: true });
+    await root.collection("identities").doc(sampleHash).set({
+      identity: sampleHash,
+      key: "example.com/photo.jpg",
+      origin: "source",
+    });
+  });
+
+  const unauthDb = testEnv.unauthenticatedContext().firestore();
+  const userDb = testEnv.authenticatedContext(DUDI_UID, {
+    email: "reader@example.com",
+    email_verified: true,
+  }).firestore();
+  const unverifiedAdminDb = testEnv.authenticatedContext(ADMIN_UID, {
+    email: ADMIN_EMAIL,
+    email_verified: false,
+  }).firestore();
+  const adminDb = testEnv.authenticatedContext(ADMIN_UID, {
+    email: ADMIN_EMAIL,
+    email_verified: true,
+  }).firestore();
+
+  await assertFails(unauthDb.collection("meta").doc("imageRegistry").get());
+  await assertFails(userDb.collection("meta").doc("imageRegistry").get());
+  await assertFails(unverifiedAdminDb.collection("meta").doc("imageRegistry").get());
+  await assertSucceeds(adminDb.collection("meta").doc("imageRegistry").get());
+  await assertFails(adminDb.collection("meta").doc("imageRegistry").set({ seeded: false }));
+
+  const adminIdentities = adminDb.collection("meta").doc("imageRegistry").collection("identities");
+  const userIdentities = userDb.collection("meta").doc("imageRegistry").collection("identities");
+  await assertFails(unauthDb.collection("meta").doc("imageRegistry").collection("identities").doc(sampleHash).get());
+  await assertFails(userIdentities.doc(sampleHash).get());
+  await assertFails(adminIdentities.get());
+  await assertSucceeds(adminIdentities.doc(sampleHash).get());
+  await assertFails(userIdentities.doc("b".repeat(32)).set({ identity: "b".repeat(32) }));
+  await assertFails(adminIdentities.doc("b".repeat(32)).set({ identity: "b".repeat(32) }));
+  await assertFails(adminIdentities.doc(sampleHash).update({ origin: "tampered" }));
+  await assertFails(adminIdentities.doc(sampleHash).delete());
+});
+
 test("Article mistake reports allow signed-in creation without PII and restrict read/manage to admin", async () => {
   const past = new Date(Date.now() - 2000);
   const ADMIN_UID = "admin_uid_001";

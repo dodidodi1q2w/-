@@ -1,201 +1,157 @@
 package com.example.ui.components
 
-import androidx.annotation.DrawableRes
-import com.example.R
-import com.example.data.NewsCategory
+import com.example.data.ArticleDeduplicator
+import com.example.data.NewsArticle
 
+/**
+ * Resolution result for an article image slot.
+ *
+ * STRICT POLICY:
+ * - Zero Picsum URLs.
+ * - Zero repeating 6 local drawable illustrations.
+ * - Primary remote URL is preferred; on duplicate or runtime failure, the article's
+ *   own server-registered unique `fallbackImageUrl` is used.
+ * - Only if both primary and unique registered fallback fail/are blocked/collide is
+ *   the clean white neutral surface shown (never a repeating image).
+ */
 data class ResolvedArticleImage(
-    val remoteUrl: String?,
-    @DrawableRes val fallbackResId: Int,
-    val creditLabel: String,
-    val isUsingLocalFallback: Boolean,
+    val primaryUrl: String?,
+    val fallbackUrl: String?,
+    val primaryCreditLabel: String,
+    val fallbackCreditLabel: String,
+    val useFallbackImmediately: Boolean,
 )
 
-// Known generic server Unsplash fallback photo IDs (replaced client-side with bespoke zero-people editorial tech art)
-private val GENERIC_UNSPLASH_IDS = listOf(
-    "photo-1677442136019",
-    "photo-1620712943543",
-    "photo-1551288049",
-    "photo-1518770660439",
-    "photo-1563986768609",
-    "photo-1446776811953",
+private val BLOCKED_IMAGE_EXTENSIONS_RE = Regex("\\.(?:svg|ico|bmp|tiff?|gif)(?:$|[?#])", RegexOption.IGNORE_CASE)
+private val BLOCKED_IMAGE_PATH_RE = Regex(
+    "(?:^|[\\/._-])(?:logo|logos|favicon|apple-touch-icon|touch-icon|avatar|avatars|sprite|spacer|blank|transparent|pixel|tracking|tracker|1x1|2x2|placeholder|no[-_]?image|default[-_]?og|og[-_]?default|site[-_]?logo|wordmark)(?:$|[\\/._-])",
+    RegexOption.IGNORE_CASE,
 )
 
-// Patterns that commonly indicate generic stock portraits or author headshots
-private val GENERIC_PEOPLE_URL_HINTS = listOf(
-    "portrait",
-    "headshot",
-    "selfie",
-    "author",
-    "profile-pic",
-    "avatar",
-    "smiling",
-    "stock-photo",
-    "shutterstock",
-    "istockphoto",
-    "gettyimages",
-    "people-",
-    "person-",
-    "woman-",
-    "man-working",
-    "businesswoman",
-    "businessman",
-)
-
-// When an article IS genuinely about a person/executive/interview, allow its real editorial photo
-private val ARTICLE_ABOUT_PERSON_HINTS = listOf(
-    "מנכ״ל",
-    "מנכ\"ל",
-    "מייסד",
-    "ראיון",
-    "אלטמן",
-    "מאסק",
-    "זאקרברג",
-    "פייצ׳אי",
-    "פייצ'אי",
-    "אמודיי",
-    "הואנג",
-    "גייטס",
-    "נדלה",
-    "ceo",
-    "founder",
-    "interview",
-    "altman",
-    "musk",
-    "zuckerberg",
-    "pichai",
-    "amodei",
-    "jensen huang",
-    "nadella",
-    "gates",
-)
-
-private val AI_FALLBACKS = listOf(
-    R.drawable.img_fallback_ai_1797789303611,
-    R.drawable.img_welcome_hero_1797774404857,
-    R.drawable.img_fallback_tools_1797789303673,
-)
-private val HARDWARE_FALLBACKS = listOf(
-    R.drawable.img_fallback_hardware_1797789302154,
-    R.drawable.img_fallback_ai_1797789303611,
-    R.drawable.img_fallback_tools_1797789303673,
-)
-private val SECURITY_FALLBACKS = listOf(
-    R.drawable.img_fallback_security_1797789303372,
-    R.drawable.img_fallback_tools_1797789303673,
-    R.drawable.img_fallback_hardware_1797789302154,
-)
-private val TOOLS_FALLBACKS = listOf(
-    R.drawable.img_fallback_tools_1797789303673,
-    R.drawable.img_fallback_hardware_1797789302154,
-    R.drawable.img_fallback_ai_1797789303611,
-)
-private val WONDER_FALLBACKS = listOf(
-    R.drawable.img_fallback_wonder_1797789303629,
-    R.drawable.img_welcome_hero_1797774404857,
-    R.drawable.img_fallback_ai_1797789303611,
-)
-
-private fun pickFromPool(pool: List<Int>, seed: Int): Int {
-    val idx = kotlin.math.abs(seed) % pool.size
-    return pool[idx]
+fun isUsableArticleImageUrl(rawUrl: String): Boolean {
+    val clean = rawUrl.trim()
+    if (!clean.startsWith("https://", ignoreCase = true)) return false
+    if (ArticleDeduplicator.isLegacyGenericImage(clean)) return false
+    val lower = clean.lowercase()
+    if (lower.contains("picsum.photos") || lower.contains("source.unsplash.com") || lower.contains("via.placeholder.com")) {
+        return false
+    }
+    if (BLOCKED_IMAGE_EXTENSIONS_RE.containsMatchIn(lower)) return false
+    val pathPart = lower.substringAfter("://").substringAfter('/', "").substringBefore('?')
+    if (pathPart.isNotEmpty() && BLOCKED_IMAGE_PATH_RE.containsMatchIn("/$pathPart")) return false
+    return true
 }
 
-@DrawableRes
-fun selectTechFallbackDrawable(
-    category: NewsCategory,
-    title: String,
-    summary: String = "",
-    seed: Int = 0,
-): Int {
-    val text = "$title $summary".lowercase()
-    val hash = if (seed != 0) seed else text.hashCode()
+fun formatImageCreditLabel(
+    rawCredit: String,
+    rawLicense: String = "",
+    origin: String = "",
+): String {
+    val credit = rawCredit.trim()
+    val license = rawLicense.trim()
     return when {
-        listOf("סייבר", "אבטחה", "פישינג", "פריצה", "דליפת", "פרטיות", "הצפנה", "security", "cyber", "hack", "breach", "vulnerability", "malware", "privacy", "encryption")
-            .any { it in text } -> pickFromPool(SECURITY_FALLBACKS, hash)
+        credit.isNotEmpty() && license.isNotEmpty() -> "$credit · $license"
+        credit.isNotEmpty() -> credit
+        license.isNotEmpty() -> license
+        origin == "fallback" -> "תמונת ארכיון מורשית"
+        else -> ""
+    }
+}
 
-        listOf("שבב", "מעבד", "חומרה", "כרטיס מסך", "מחשב", "אנבידיה", "אינטל", "אפל", "טלפון", "אייפון", "gpu", "cpu", "chip", "nvidia", "intel", "amd", "apple", "hardware", "silicon", "semiconductor", "data center", "iphone", "smartphone")
-            .any { it in text } -> pickFromPool(HARDWARE_FALLBACKS, hash)
+fun resolveArticleImage(
+    rawUrl: String,
+    rawCredit: String = "",
+    rawLicense: String = "",
+    rawOrigin: String = "",
+    rawFallbackUrl: String = "",
+    rawFallbackCredit: String = "",
+    rawFallbackLicense: String = "",
+    forceFallback: Boolean = false,
+): ResolvedArticleImage {
+    val validPrimary = rawUrl.trim().takeIf { isUsableArticleImageUrl(it) }
+    val validFallback = rawFallbackUrl.trim().takeIf { isUsableArticleImageUrl(it) }
 
-        listOf("חלל", "נאס״א", "נאס\"א", "מדע", "גלקסיה", "כוכב", "לוויין", "מחקר", "תגלית", "רפואה", "פיזיקה", "space", "nasa", "planet", "galaxy", "science", "discovery", "astronomy", "satellite", "physics", "biology")
-            .any { it in text } -> pickFromPool(WONDER_FALLBACKS, hash)
+    val primaryKey = validPrimary?.let { ArticleDeduplicator.normalizeImageKey(it) }.orEmpty()
+    val fallbackKey = validFallback?.let { ArticleDeduplicator.normalizeImageKey(it) }.orEmpty()
+    val distinctFallback = if (validFallback != null && (fallbackKey.isEmpty() || fallbackKey != primaryKey)) {
+        validFallback
+    } else {
+        null
+    }
 
-        listOf("קוד", "תכנות", "פיתוח", "כלי", "אפליקציה", "דפדפן", "ענן", "גיטהאב", "api", "tool", "coding", "developer", "github", "software", "app", "browser", "cloud", "workflow", "open source")
-            .any { it in text } -> pickFromPool(TOOLS_FALLBACKS, hash)
+    val primaryCredit = formatImageCreditLabel(rawCredit, rawLicense, rawOrigin)
+    val fallbackCredit = formatImageCreditLabel(rawFallbackCredit, rawFallbackLicense, "fallback")
 
-        else -> when (category) {
-            NewsCategory.SECURITY -> pickFromPool(SECURITY_FALLBACKS, hash)
-            NewsCategory.HARDWARE -> pickFromPool(HARDWARE_FALLBACKS, hash)
-            NewsCategory.WONDER -> pickFromPool(WONDER_FALLBACKS, hash)
-            NewsCategory.TOOLS -> pickFromPool(TOOLS_FALLBACKS, hash)
-            NewsCategory.AI, NewsCategory.MODELS, NewsCategory.ALL -> pickFromPool(AI_FALLBACKS, hash)
-        }
+    return when {
+        forceFallback -> ResolvedArticleImage(
+            primaryUrl = null,
+            fallbackUrl = distinctFallback ?: validFallback,
+            primaryCreditLabel = "",
+            fallbackCreditLabel = fallbackCredit,
+            useFallbackImmediately = true,
+        )
+        validPrimary != null -> ResolvedArticleImage(
+            primaryUrl = validPrimary,
+            fallbackUrl = distinctFallback,
+            primaryCreditLabel = primaryCredit,
+            fallbackCreditLabel = fallbackCredit,
+            useFallbackImmediately = false,
+        )
+        validFallback != null -> ResolvedArticleImage(
+            primaryUrl = null,
+            fallbackUrl = validFallback,
+            primaryCreditLabel = "",
+            fallbackCreditLabel = fallbackCredit,
+            useFallbackImmediately = true,
+        )
+        else -> ResolvedArticleImage(
+            primaryUrl = null,
+            fallbackUrl = null,
+            primaryCreditLabel = "",
+            fallbackCreditLabel = "",
+            useFallbackImmediately = false,
+        )
     }
 }
 
 /**
- * Client-side image resolver (does NOT modify the server image fetcher).
- * - Filters out missing URLs, generic server stock fallbacks, duplicate images, and unrelated people/stock portraits
- *   when the article is not about a person.
- * - Falls back to clean, bespoke, zero-people editorial tech illustrations with proper credit.
+ * Computes which articles must switch to their unique `fallbackImageUrl` (or clean white
+ * if even that collides) so no two visible articles ever share the same image identity.
  */
-fun resolveArticleImage(
-    rawUrl: String,
-    rawCredit: String,
-    category: NewsCategory,
-    title: String,
-    summary: String = "",
-    forceFallback: Boolean = false,
-    seed: Int = 0,
-): ResolvedArticleImage {
-    val fallbackRes = selectTechFallbackDrawable(category, title, summary, seed)
-    if (forceFallback) {
-        return ResolvedArticleImage(
-            remoteUrl = null,
-            fallbackResId = fallbackRes,
-            creditLabel = "איור מערכת: AI Pulse",
-            isUsingLocalFallback = true,
-        )
-    }
+data class DisplayImageDedupeResult(
+    val forceFallbackIds: Set<String> = emptySet(),
+    val suppressImageIds: Set<String> = emptySet(),
+)
 
-    val cleanUrl = rawUrl.trim()
-    if (!cleanUrl.startsWith("https://", ignoreCase = true)) {
-        return ResolvedArticleImage(
-            remoteUrl = null,
-            fallbackResId = fallbackRes,
-            creditLabel = "איור מערכת: AI Pulse",
-            isUsingLocalFallback = true,
-        )
-    }
+fun computeDisplayImageDedupe(
+    articles: List<NewsArticle>,
+    reservedIdentities: Set<String> = emptySet(),
+): DisplayImageDedupeResult {
+    val seen = reservedIdentities.toMutableSet()
+    val forceFallbackIds = mutableSetOf<String>()
+    val suppressImageIds = mutableSetOf<String>()
 
-    val lowerUrl = cleanUrl.lowercase()
-    val isGenericServerUnsplash = GENERIC_UNSPLASH_IDS.any { it in lowerUrl }
-    if (isGenericServerUnsplash) {
-        return ResolvedArticleImage(
-            remoteUrl = null,
-            fallbackResId = fallbackRes,
-            creditLabel = "איור מערכת: AI Pulse",
-            isUsingLocalFallback = true,
-        )
-    }
+    for (article in articles) {
+        val primaryId = ArticleDeduplicator.effectiveImageIdentity(article)
+        val primaryUsable = isUsableArticleImageUrl(article.imageUrl) && primaryId.isNotEmpty()
+        val fallbackId = ArticleDeduplicator.effectiveFallbackIdentity(article)
+        val fallbackUsable = isUsableArticleImageUrl(article.fallbackImageUrl) && fallbackId.isNotEmpty()
 
-    val text = "$title $summary".lowercase()
-    val isAboutPerson = ARTICLE_ABOUT_PERSON_HINTS.any { it in text }
-    val looksLikeGenericPersonPhoto = GENERIC_PEOPLE_URL_HINTS.any { it in lowerUrl }
-    if (looksLikeGenericPersonPhoto && !isAboutPerson) {
-        return ResolvedArticleImage(
-            remoteUrl = null,
-            fallbackResId = fallbackRes,
-            creditLabel = "איור מערכת: AI Pulse",
-            isUsingLocalFallback = true,
-        )
-    }
+        if (primaryUsable && seen.add(primaryId)) {
+            continue
+        }
 
-    return ResolvedArticleImage(
-        remoteUrl = cleanUrl,
-        fallbackResId = fallbackRes,
-        creditLabel = rawCredit.takeIf { it.isNotBlank() && !it.equals("Unsplash", ignoreCase = true) }
-            ?: "צילום: מקור הכתבה",
-        isUsingLocalFallback = false,
+        // Primary is missing/legacy/duplicate -> try this article's own unique registered fallbackImageUrl
+        forceFallbackIds.add(article.id)
+        if (fallbackUsable && seen.add(fallbackId)) {
+            continue
+        }
+
+        // Even fallback is missing or already visible on screen -> suppress to avoid any repeat
+        suppressImageIds.add(article.id)
+    }
+    return DisplayImageDedupeResult(
+        forceFallbackIds = forceFallbackIds,
+        suppressImageIds = suppressImageIds,
     )
 }

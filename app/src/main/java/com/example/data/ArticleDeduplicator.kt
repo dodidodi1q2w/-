@@ -15,13 +15,26 @@ import kotlin.math.min
 object ArticleDeduplicator {
     private const val SAME_STORY_WINDOW_MS = 48L * 60L * 60L * 1000L
 
-    private val fallbackImageSignatures = setOf(
+    private val legacyGenericImageSignatures = setOf(
         "1677442136019-21780ecad995",
         "1620712943543-bcc4688e7485",
         "1551288049-bebda4e38f71",
         "1518770660439-4636190af475",
         "1563986768609-322da13575f3",
         "1446776811953-b23d57bd21aa",
+        "1618005182384-a83a8bd57fbe",
+        "1634017839464-5c339ebe3cb4",
+        "1633493106115-f53856ebfe96",
+        "1555066931-4365d14bab8c",
+        "1526374965328-7f61d4dc18c5",
+        "1542831371-29b0f74f9713",
+        "1591488320449-011701bb6704",
+        "1550751827-4bd374c3f58b",
+        "1525547719571-a2d4ac8945e2",
+        "1614064641938-3bbee52942c7",
+        "1451187580459-43490279c0fa",
+        "1462331940025-496dfbfc7564",
+        "1506703719100-a0f3a48c0f86",
     )
 
     private val trackingParams = setOf(
@@ -31,10 +44,22 @@ object ArticleDeduplicator {
         "output", "outputtype", "amp", "hl", "gl", "ceid", "_hsenc", "_hsmi",
     )
 
-    private val imageResizeParams = setOf(
+    private val imageStripParams = setOf(
         "w", "width", "h", "height", "q", "quality", "auto", "fit",
-        "crop", "dpr", "format", "fm", "s", "resize",
-    )
+        "crop", "dpr", "format", "fm", "s", "resize", "size", "imwidth",
+        "imdensity", "output", "ssl", "strip", "lossy", "sharp", "blur",
+        "bg", "pad", "trim", "fp-x", "fp-y", "rect", "ar", "cs", "ch",
+        "cb", "v", "ver", "version", "t", "ts", "cache", "cachebust", "_",
+    ) + trackingParams
+
+    private val proxyUrlParams = listOf("url", "u", "image", "img", "src", "target", "media", "redirect", "dest")
+    private val photonHostRegex = Regex("^i[0-3]\\.wp\\.com$", RegexOption.IGNORE_CASE)
+    private val transformSegmentRegex = Regex("^(?:[a-z]{1,3}_[^,/]+)(?:,[a-z]{1,3}_[^,/]+)*$", RegexOption.IGNORE_CASE)
+    private val transformMarkerRegex = Regex("(?:^|,)(?:w|h|q|f|c|g|dpr|ar|fl|e|b|bo|r|t)_", RegexOption.IGNORE_CASE)
+    private val wpSizeSuffixRegex = Regex("-(?:\\d{2,4}x\\d{2,4}|scaled)(?=\\.(?:jpe?g|png|webp|avif)$)", RegexOption.IGNORE_CASE)
+    private val wordSizeSuffixRegex = Regex("_(?:thumb|thumbnail|small|medium|large|orig|original|scaled|preview)(?=\\.(?:jpe?g|png|webp|avif)$)", RegexOption.IGNORE_CASE)
+    private val retinaSuffixRegex = Regex("@[234]x(?=\\.(?:jpe?g|png|webp|avif)$)", RegexOption.IGNORE_CASE)
+    private val ratioSegmentRegex = Regex("^(?:16:9|4:3|3:2|1:1|master|pass)$", RegexOption.IGNORE_CASE)
 
     private val entityCanonGroups: List<Pair<String, List<String>>> = listOf(
         "ent_openai" to listOf("openai", "chatgpt", "gpt", "אופן אי איי", "ג'יפיטי", "גיפיטי", "צאט גיפיטי", "צ'אט גיפיטי", "sora", "סורה"),
@@ -194,30 +219,126 @@ object ArticleDeduplicator {
         }
     }
 
+    fun isLegacyGenericImage(rawImageUrl: String): Boolean {
+        val s = rawImageUrl.trim().lowercase()
+        if (s.isEmpty()) return false
+        if (s.contains("picsum.photos") || s.contains("source.unsplash.com") || s.contains("via.placeholder.com")) {
+            return true
+        }
+        return legacyGenericImageSignatures.any { s.contains(it) }
+    }
+
+    fun unwrapProxyImageUrl(rawImageUrl: String): String {
+        var current = rawImageUrl.trim()
+        if (current.isEmpty()) return ""
+        if (current.startsWith("http://", ignoreCase = true)) {
+            current = "https://${current.substring(7)}"
+        }
+        repeat(3) {
+            val uri = try {
+                URI(current)
+            } catch (_: Exception) {
+                return current
+            }
+            val host = (uri.host ?: "").lowercase()
+            var next = ""
+
+            if (photonHostRegex.matches(host)) {
+                val inner = (uri.rawPath ?: "").trimStart('/')
+                if (inner.contains('/')) next = "https://$inner"
+            }
+            if (next.isEmpty() && (uri.rawPath ?: "").contains("/cdn-cgi/image/")) {
+                val match = Regex("/cdn-cgi/image/[^/]+/(https?://.+)$", RegexOption.IGNORE_CASE).find(uri.rawPath ?: "")
+                val extracted = match?.groupValues?.getOrNull(1)?.let {
+                    try { URLDecoder.decode(it, "UTF-8") } catch (_: Exception) { it }
+                }.orEmpty()
+                if (extracted.startsWith("http", ignoreCase = true)) {
+                    next = if (extracted.startsWith("http://", ignoreCase = true)) "https://${extracted.substring(7)}" else extracted
+                }
+            }
+            if (next.isEmpty()) {
+                val path = uri.rawPath.orEmpty()
+                val isProxyPath = path.contains("/_next/image") || path.contains("/image-proxy") ||
+                    path.contains("/img-proxy") || path.contains("/proxy") || path.contains("/resize") ||
+                    host.contains("wsrv.nl") || host.contains("weserv.nl")
+                val query = uri.rawQuery.orEmpty()
+                if (query.isNotEmpty()) {
+                    for (pair in query.split('&')) {
+                        val eq = pair.indexOf('=')
+                        if (eq <= 0) continue
+                        val k = pair.substring(0, eq).lowercase()
+                        if (k !in proxyUrlParams) continue
+                        val decoded = try { URLDecoder.decode(pair.substring(eq + 1), "UTF-8") } catch (_: Exception) { "" }
+                        if (decoded.isBlank()) continue
+                        if (!isProxyPath && !decoded.startsWith("http", ignoreCase = true)) continue
+                        val cand = when {
+                            decoded.startsWith("https://", ignoreCase = true) -> decoded
+                            decoded.startsWith("http://", ignoreCase = true) -> "https://${decoded.substring(7)}"
+                            host.contains("wsrv.nl") || host.contains("weserv.nl") -> "https://$decoded"
+                            else -> ""
+                        }
+                        if (cand.isNotEmpty() && cand != current) {
+                            next = cand
+                            break
+                        }
+                    }
+                }
+            }
+            if (next.isEmpty() || next == current) return current
+            current = next
+        }
+        return current
+    }
+
     fun normalizeImageKey(rawImageUrl: String): String {
         if (rawImageUrl.isBlank()) return ""
-        if (fallbackImageSignatures.any { rawImageUrl.contains(it) }) return ""
+        val unwrapped = unwrapProxyImageUrl(rawImageUrl)
         return try {
-            val uri = URI(rawImageUrl.trim())
+            val uri = URI(unwrapped)
             if (!"https".equals(uri.scheme, ignoreCase = true)) return ""
             val host = (uri.host ?: "").lowercase().removePrefix("www.")
             if (host.isBlank()) return ""
-            val path = (uri.rawPath ?: "").trimEnd('/')
+            val segments = (uri.path ?: "").split('/').filterIndexed { idx, seg ->
+                if (seg.isEmpty()) return@filterIndexed idx == 0
+                val isTransform = transformSegmentRegex.matches(seg) && transformMarkerRegex.containsMatchIn(seg)
+                val isCloudinaryVersion = host.contains("cloudinary.com") && Regex("^v\\d{6,}$").matches(seg)
+                val isRatio = ratioSegmentRegex.matches(seg) && (host.contains("wired.com") || host.contains("condenast"))
+                !isTransform && !isCloudinaryVersion && !isRatio
+            }
+            val cleanedPath = segments.joinToString("/")
+                .replace(Regex("/unsafe/(?:fit-in/)?\\d*x\\d*/(?:filters:[^/]+/)?", RegexOption.IGNORE_CASE), "/")
+                .replace(Regex("/fit-in/\\d+x\\d+/", RegexOption.IGNORE_CASE), "/")
+                .replace(retinaSuffixRegex, "")
+                .replace(wpSizeSuffixRegex, "")
+                .replace(wordSizeSuffixRegex, "")
+                .replace(Regex("/{2,}"), "/")
+                .trimEnd('/')
             val queryPairs = (uri.rawQuery ?: "")
                 .split('&')
                 .mapNotNull { part ->
                     if (part.isBlank()) return@mapNotNull null
                     val eq = part.indexOf('=')
                     val key = if (eq >= 0) part.substring(0, eq) else part
-                    if (key.lowercase() in imageResizeParams) null else part
+                    val kLow = key.lowercase()
+                    if (kLow in imageStripParams || kLow.startsWith("utm_") || kLow.startsWith("fb_") || kLow.startsWith("guce_") || kLow.startsWith("ga_")) {
+                        null
+                    } else {
+                        part
+                    }
                 }
                 .sorted()
             val queryStr = if (queryPairs.isNotEmpty()) "?${queryPairs.joinToString("&")}" else ""
-            "$host$path$queryStr"
+            "$host$cleanedPath$queryStr"
         } catch (_: Exception) {
             ""
         }
     }
+
+    fun effectiveImageIdentity(article: NewsArticle): String =
+        article.imageIdentity.trim().ifEmpty { normalizeImageKey(article.imageUrl) }
+
+    fun effectiveFallbackIdentity(article: NewsArticle): String =
+        article.fallbackImageIdentity.trim().ifEmpty { normalizeImageKey(article.fallbackImageUrl) }
 
     fun normalizeText(text: String): String = text
         .lowercase()
@@ -320,6 +441,7 @@ object ArticleDeduplicator {
         val id: String,
         val urlKey: String,
         val imageKey: String,
+        val isLegacyImage: Boolean,
         val normTitle: String,
         val normSourceTitle: String,
         val titleTokens: Set<String>,
@@ -361,6 +483,7 @@ object ArticleDeduplicator {
             id = article.id.trim(),
             urlKey = normalizeUrlKey(article.sourceUrl),
             imageKey = normalizeImageKey(article.imageUrl),
+            isLegacyImage = isLegacyGenericImage(article.imageUrl),
             normTitle = normalizeText(article.title),
             normSourceTitle = normalizeText(article.sourceTitle),
             titleTokens = tokenizeKeywords(article.title),
@@ -381,7 +504,7 @@ object ArticleDeduplicator {
     fun areSameStory(a: Fingerprint, b: Fingerprint): Boolean {
         if (a.id.isNotEmpty() && b.id.isNotEmpty() && a.id == b.id) return true
         if (a.urlKey.isNotEmpty() && b.urlKey.isNotEmpty() && a.urlKey == b.urlKey) return true
-        if (a.imageKey.isNotEmpty() && b.imageKey.isNotEmpty() && a.imageKey == b.imageKey) return true
+        if (!a.isLegacyImage && !b.isLegacyImage && a.imageKey.isNotEmpty() && b.imageKey.isNotEmpty() && a.imageKey == b.imageKey) return true
         if (a.normTitle.isNotEmpty() && b.normTitle.isNotEmpty() && a.normTitle == b.normTitle) return true
         if (a.normSourceTitle.isNotEmpty() && b.normSourceTitle.isNotEmpty() && a.normSourceTitle == b.normSourceTitle) return true
 
@@ -429,7 +552,7 @@ object ArticleDeduplicator {
     }
 
     fun qualityScore(article: NewsArticle): Int {
-        val realImg = if (normalizeImageKey(article.imageUrl).isNotEmpty()) 20 else if (article.hasValidImageUrl) 5 else 0
+        val realImg = if (article.hasValidImageUrl && !isLegacyGenericImage(article.imageUrl) && article.imageOrigin != "fallback") 20 else if (article.hasValidImageUrl) 5 else 0
         val vid = if (article.hasValidYouTubeVideo) 10 else 0
         val body = when {
             article.bodyMarkdown.length > 350 -> 12

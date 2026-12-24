@@ -134,6 +134,18 @@ service cloud.firestore {
       allow list, create, update, delete: if false;
     }
 
+    // Permanent sharded image registry written ONLY by GitHub Actions (Service Account / Admin SDK).
+    // Clients can never list, create, update, or delete reserved image identities.
+    match /meta/imageRegistry {
+      allow get: if isAdmin();
+      allow list, create, update, delete: if false;
+
+      match /identities/{identityHash} {
+        allow get: if isAdmin();
+        allow list, create, update, delete: if false;
+      }
+    }
+
     // Shared newsroom articles written ONLY by GitHub Actions (Service Account / OIDC).
     // Signed-in users can read articles; clients can never create or edit.
     // Only verified admin can delete an article after explicit confirmation.

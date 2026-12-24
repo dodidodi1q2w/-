@@ -38,6 +38,7 @@ import com.example.data.ThemeMode
 import com.example.data.UserProfile
 import com.example.notifications.ensureNotificationChannels
 import com.example.notifications.syncFcmTopics
+import com.example.ui.components.computeDisplayImageDedupe
 import com.google.firebase.Firebase
 import com.google.firebase.auth.auth
 import com.google.firebase.firestore.DocumentSnapshot
@@ -323,6 +324,9 @@ class AiPulseViewModel(application: Application) : AndroidViewModel(application)
     private val _duplicateImageArticleIds = MutableStateFlow<Set<String>>(emptySet())
     val duplicateImageArticleIds: StateFlow<Set<String>> = _duplicateImageArticleIds.asStateFlow()
 
+    private val _suppressedImageArticleIds = MutableStateFlow<Set<String>>(emptySet())
+    val suppressedImageArticleIds: StateFlow<Set<String>> = _suppressedImageArticleIds.asStateFlow()
+
     val glossaryTerms: StateFlow<List<GlossaryEntry>> = _articlesState.map { state ->
         val list = (state as? DataState.Success)?.data.orEmpty()
         val seen = LinkedHashMap<String, GlossaryEntry>()
@@ -565,21 +569,15 @@ class AiPulseViewModel(application: Application) : AndroidViewModel(application)
         val deep = visible.filter { it.readTimeMinutes >= 3 || it.bodyMarkdown.length >= 600 }
         val longRead = (if (deep.isNotEmpty()) deep else visible).take(4)
 
-        val seenImgKeys = mutableSetOf<String>()
-        val dupImgIds = mutableSetOf<String>()
-        for (article in visible) {
-            val key = ArticleDeduplicator.normalizeImageKey(article.imageUrl)
-            if (key.isNotEmpty()) {
-                if (!seenImgKeys.add(key)) dupImgIds.add(article.id)
-            }
-        }
+        val displayImgDedupe = computeDisplayImageDedupe(visible)
 
         withContext(Dispatchers.Main.immediate) {
             _breakingHeadlines.value = breaking
             _dailyBriefingArticles.value = briefing
             _mostReadArticles.value = mostRead
             _longReadArticles.value = longRead
-            _duplicateImageArticleIds.value = dupImgIds
+            _duplicateImageArticleIds.value = displayImgDedupe.forceFallbackIds
+            _suppressedImageArticleIds.value = displayImgDedupe.suppressImageIds
             _articlesState.value = DataState.Success(visible)
             _lastUpdatedLabel.value = updatedLabel
             _lastSyncedFullLabel.value = syncedFullLabel

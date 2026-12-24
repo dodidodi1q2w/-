@@ -5,11 +5,9 @@ import { getMessaging } from "firebase-admin/messaging";
 import Parser from "rss-parser";
 import {
   FRESH_CANDIDATE_MAX_AGE_MS,
-  FALLBACK_IMAGES,
   articleRichnessScore,
   buildStoryFingerprint,
   docIdForUrl,
-  getDiverseFallbackImage,
   isRelevantCandidate,
   isSameStory,
   normalizeImageKey,
@@ -17,6 +15,20 @@ import {
   normalizeUrl,
   titleSimilarity,
 } from "./dedup-utils.mjs";
+import {
+  allocateArticleImages,
+  createImageRegistry,
+  extractRankedImageCandidatesFromHtml,
+  extractRssImageCandidates,
+  extractSameSiteRelatedLinks,
+  imageIdentityForKey,
+  isBlockedImageCandidate,
+  isLegacyGenericImage,
+  normalizeImageUrlKey,
+  probeImageMetadata,
+  remediateExistingArticlesImages,
+  unwrapProxyOrRedirectUrl,
+} from "./image-utils.mjs";
 
 // ---------------------------------------------------------------------------
 // Configuration (ALL secrets come strictly from GitHub Actions Secrets / env)
@@ -40,6 +52,9 @@ const MAINTENANCE_INTERVAL_MS = 6 * 60 * 60 * 1000; // Every 6 hours (Spark low-
 const MAINTENANCE_BATCH_LIMIT = 60;
 const MAINTENANCE_IMAGE_CHECKS_MAX = 12;
 const MAINTENANCE_VIDEO_BACKFILL_MAX = 8;
+const IMAGE_AUDIT_SCAN_LIMIT = 300;
+const IMAGE_AUDIT_MAX_REPLACEMENTS_PER_RUN = 20;
+const IMAGE_AUDIT_MAX_PROBES_PER_RUN = 16;
 const TITLE_INDEX_MAX_TITLES = 500;
 const TITLE_INDEX_MAX_IDS = 1000;
 const TITLE_INDEX_MAX_FINGERPRINTS = 150;
@@ -252,40 +267,14 @@ function stripHtml(text = "") {
 }
 
 function extractRssImage(item) {
-  const candidates = [];
-  if (item.enclosure?.url) candidates.push(item.enclosure.url);
-  if (Array.isArray(item.mediaContent)) {
-    for (const mc of item.mediaContent) {
-      if (mc?.$?.url) candidates.push(mc.$.url);
-    }
-  }
-  if (Array.isArray(item.mediaThumbnail)) {
-    for (const mt of item.mediaThumbnail) {
-      if (mt?.$?.url) candidates.push(mt.$.url);
-    }
-  }
-  const html = `${item.contentEncoded || ""} ${item.content || ""}`;
-  const imgMatch = html.match(/<img[^>]+src=["'](https:\/\/[^"']+)["']/i);
-  if (imgMatch?.[1]) candidates.push(imgMatch[1]);
-
-  for (const url of candidates) {
-    const clean = normalizeHttpsImage(url);
-    if (clean) return clean;
-  }
-  return "";
+  const candidates = extractRssImageCandidates(item);
+  return candidates[0]?.url || "";
 }
 
 function normalizeHttpsImage(raw) {
-  if (!raw || typeof raw !== "string") return "";
-  try {
-    const u = new URL(raw.trim());
-    if (u.protocol !== "https:") return "";
-    if (/\.(svg|ico)(\?|$)/i.test(u.pathname)) return "";
-    if (/tracking|pixel|1x1|blank\.gif/i.test(u.href)) return "";
-    return u.toString();
-  } catch {
-    return "";
-  }
+  const unwrapped = unwrapProxyOrRedirectUrl(raw);
+  if (!unwrapped || isBlockedImageCandidate(unwrapped)) return "";
+  return unwrapped;
 }
 
 function extractYouTubeVideoIdFromString(raw) {
@@ -316,46 +305,57 @@ function extractRssYouTubeVideo(item) {
   return { videoId, durationSec };
 }
 
+async function fetchImageCandidatesFromPage(pageUrl, timeoutMs = 6000) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(pageUrl, {
+      method: "GET",
+      redirect: "follow",
+      signal: controller.signal,
+      headers: {
+        "User-Agent": "Mozilla/5.0 (compatible; AI-Pulse-Reader/1.4)",
+        Accept: "text/html,application/xhtml+xml",
+      },
+    });
+    if (!res.ok) return [];
+    const ct = res.headers.get("content-type") || "";
+    if (!ct.includes("text/html")) return [];
+    const html = (await res.text()).slice(0, 180000);
+    return extractRankedImageCandidatesFromHtml(html, res.url || pageUrl);
+  } catch {
+    return [];
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function fetchArticlePageMetadata(articleUrl) {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 7000);
+  const timer = setTimeout(() => controller.abort(), 7500);
   try {
     const res = await fetch(articleUrl, {
       method: "GET",
       redirect: "follow",
       signal: controller.signal,
       headers: {
-        "User-Agent": "Mozilla/5.0 (compatible; AI-Pulse-Reader/1.0)",
+        "User-Agent": "Mozilla/5.0 (compatible; AI-Pulse-Reader/1.4)",
         Accept: "text/html,application/xhtml+xml",
       },
     });
     const finalUrl = normalizeUrl(res.url || "") || "";
-    if (!res.ok) return { imageUrl: "", youtubeVideoId: "", finalUrl };
+    if (!res.ok) return { imageUrl: "", imageCandidates: [], sameSiteLinks: [], youtubeVideoId: "", finalUrl };
     const contentType = res.headers.get("content-type") || "";
-    if (!contentType.includes("text/html")) return { imageUrl: "", youtubeVideoId: "", finalUrl };
-
-    // Read only bounded chunk to stay fast & light
-    const html = (await res.text()).slice(0, 90000);
-    const patterns = [
-      /<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']/i,
-      /<meta[^>]+content=["']([^"']+)["'][^>]+property=["']og:image["']/i,
-      /<meta[^>]+name=["']twitter:image["'][^>]+content=["']([^"']+)["']/i,
-      /<meta[^>]+content=["']([^"']+)["'][^>]+name=["']twitter:image["']/i,
-    ];
-    let imageUrl = "";
-    for (const regex of patterns) {
-      const match = html.match(regex);
-      if (match?.[1]) {
-        const resolved = match[1].startsWith("http")
-          ? match[1]
-          : new URL(match[1], finalUrl || articleUrl).toString();
-        const valid = normalizeHttpsImage(resolved);
-        if (valid) {
-          imageUrl = valid;
-          break;
-        }
-      }
+    if (!contentType.includes("text/html")) {
+      return { imageUrl: "", imageCandidates: [], sameSiteLinks: [], youtubeVideoId: "", finalUrl };
     }
+
+    // Read bounded chunk to stay fast & light while capturing JSON-LD and body <img>/srcset
+    const html = (await res.text()).slice(0, 180000);
+    const effectiveBase = finalUrl || articleUrl;
+    const imageCandidates = extractRankedImageCandidatesFromHtml(html, effectiveBase);
+    const sameSiteLinks = extractSameSiteRelatedLinks(html, effectiveBase, 2);
+    const imageUrl = imageCandidates[0]?.url || "";
 
     // Look ONLY for official embedded/linked YouTube video in the publisher's page
     const videoMetaPatterns = [
@@ -374,9 +374,9 @@ async function fetchArticlePageMetadata(articleUrl) {
         }
       }
     }
-    return { imageUrl, youtubeVideoId, finalUrl };
+    return { imageUrl, imageCandidates, sameSiteLinks, youtubeVideoId, finalUrl };
   } catch {
-    return { imageUrl: "", youtubeVideoId: "", finalUrl: "" };
+    return { imageUrl: "", imageCandidates: [], sameSiteLinks: [], youtubeVideoId: "", finalUrl: "" };
   } finally {
     clearTimeout(timer);
   }
@@ -501,9 +501,8 @@ function findMatchingOfficialYouTubeVideo({ rawTitle = "", sourceName = "", publ
   return best;
 }
 
-function fallbackImage(category, seed = 0, usedImageKeys = new Set()) {
-  return getDiverseFallbackImage(category, seed, usedImageKeys);
-}
+// Repeating static fallback pool removed intentionally — all fallbacks go through
+// the global permanent Firestore image registry + Wikimedia Commons / Openverse APIs.
 
 function hasHebrew(text) {
   return /[\u0590-\u05FF]/.test(String(text || ""));
@@ -521,43 +520,8 @@ function sanitizeErrorMessage(err) {
 }
 
 async function verifyImageUrlReachable(rawUrl) {
-  const normalized = normalizeHttpsImage(rawUrl);
-  if (!normalized) return false;
-  const checkRequest = async (method, extraHeaders = {}) => {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), IMAGE_CHECK_TIMEOUT_MS);
-    try {
-      const res = await fetch(normalized, {
-        method,
-        redirect: "follow",
-        signal: controller.signal,
-        headers: {
-          "User-Agent": "Mozilla/5.0 (compatible; AI-Pulse-Image-Check/1.0)",
-          ...extraHeaders,
-        },
-      });
-      const ct = (res.headers.get("content-type") || "").toLowerCase();
-      // Abort body download immediately for GET range requests
-      if (res.body && typeof res.body.cancel === "function") {
-        res.body.cancel().catch(() => {});
-      }
-      return { ok: res.ok, status: res.status, contentType: ct };
-    } finally {
-      clearTimeout(timer);
-    }
-  };
-  try {
-    let info = await checkRequest("HEAD");
-    if (info.status === 405 || info.status === 403 || info.status === 501) {
-      info = await checkRequest("GET", { Range: "bytes=0-0" });
-    }
-    if (!info.ok) return false;
-    if (!info.contentType.startsWith("image/")) return false;
-    if (info.contentType.includes("svg")) return false;
-    return true;
-  } catch {
-    return false;
-  }
+  const probe = await probeImageMetadata(rawUrl, { timeoutMs: IMAGE_CHECK_TIMEOUT_MS });
+  return Boolean(probe?.ok);
 }
 
 function sanitizeReaderAddressing(raw = "") {
@@ -736,11 +700,7 @@ async function cleanupDuplicatesAndImages(db) {
     const k = kept[i];
     const fp = keptFps[i];
     const patch = sanitizeArticleTextFields(k.data);
-    if (!k.data.imageUrl) {
-      patch.imageUrl = fallbackImage(k.data.category);
-      patch.imageCredit = "Unsplash";
-      backfilled++;
-    }
+    // Missing/legacy/duplicate images are remediated by the global permanent registry + CC fallback pass.
     if (!k.data.storyKey && fp.storyKey) {
       patch.storyKey = fp.storyKey;
     }
@@ -909,32 +869,8 @@ async function runPeriodicMaintenance(db, cleanup, statsRef, nowMs, youtubeCatal
         patch.bodyMarkdown = sanitizeReaderAddressing(data.summary.trim());
       }
 
-      const curImg = normalizeHttpsImage(data.imageUrl);
-      const curKey = normalizeImageKey(curImg);
-      const isFallback = Object.values(FALLBACK_IMAGES).includes(curImg);
-      const isDuplicateImage = curKey && seenImageKeysInHeal.has(curKey);
-
-      if (!curImg || isDuplicateImage) {
-        patch.imageUrl = fallbackImage(validCat, pubMs, seenImageKeysInHeal);
-        patch.imageCredit = "Unsplash";
-        imagesBackfilled++;
-        const newKey = normalizeImageKey(patch.imageUrl);
-        if (newKey) seenImageKeysInHeal.add(newKey);
-      } else if (!isFallback && remoteChecks < MAINTENANCE_IMAGE_CHECKS_MAX) {
-        remoteChecks++;
-        const ok = await verifyImageUrlReachable(curImg);
-        if (!ok) {
-          patch.imageUrl = fallbackImage(validCat, pubMs, seenImageKeysInHeal);
-          patch.imageCredit = "Unsplash";
-          imagesBackfilled++;
-          const newKey = normalizeImageKey(patch.imageUrl);
-          if (newKey) seenImageKeysInHeal.add(newKey);
-        } else {
-          if (curKey) seenImageKeysInHeal.add(curKey);
-        }
-      } else {
-        if (curKey) seenImageKeysInHeal.add(curKey);
-      }
+      // Image deduplication, legacy-fallback replacement, and registered backup URLs are
+      // handled exclusively by runImageRegistryAndAudit() (never repeating static stock URLs).
 
       // Safely backfill official YouTube video on recent articles if missing
       const existingVid = String(data.videoId || "");
@@ -1038,6 +974,119 @@ async function runPeriodicMaintenance(db, cleanup, statsRef, nowMs, youtubeCatal
   }
 
   return { imagesBackfilled, fieldsRepaired, duplicatesDeleted, errors };
+}
+
+/**
+ * Seeds the permanent sharded Firestore image registry (`meta/imageRegistry/identities/{hash}`)
+ * and runs bounded image remediation over the latest 300 articles (plus gradual continuation
+ * cursor for older articles) without touching title/summary/bodyMarkdown/comments.
+ */
+async function runImageRegistryAndAudit(db, registry, health, { forceAudit = false } = {}) {
+  const rootRef = db.collection("meta").doc("imageRegistry");
+  let rootData = {};
+  try {
+    const snap = await rootRef.get();
+    if (snap.exists) rootData = snap.data() || {};
+  } catch {
+    // non-fatal
+  }
+
+  const needsSeed = !rootData.seeded;
+  const shouldAudit =
+    forceAudit ||
+    needsSeed ||
+    Number(rootData.lastAuditRemaining || 0) > 0 ||
+    Date.now() - Number(rootData.lastAuditAtMs || 0) >= MAINTENANCE_INTERVAL_MS;
+
+  if (!shouldAudit) {
+    return;
+  }
+
+  try {
+    const snap = await db
+      .collection("articles")
+      .orderBy("publishedAtMs", "desc")
+      .limit(IMAGE_AUDIT_SCAN_LIMIT)
+      .get();
+    let docs = snap.docs.map((d) => ({ id: d.id, ref: d.ref, data: d.data() || {} }));
+
+    // Optional bounded continuation past the latest 300 articles when older cursor exists
+    const cursorMs = Number(rootData.olderCursorMs || 0);
+    if (cursorMs > 0) {
+      try {
+        const olderSnap = await db
+          .collection("articles")
+          .orderBy("publishedAtMs", "desc")
+          .startAfter(cursorMs)
+          .limit(IMAGE_AUDIT_MAX_REPLACEMENTS_PER_RUN)
+          .get();
+        const olderDocs = olderSnap.docs.map((d) => ({ id: d.id, ref: d.ref, data: d.data() || {} }));
+        if (olderDocs.length > 0) {
+          docs = [...docs, ...olderDocs];
+          const nextCursor = Number(olderDocs[olderDocs.length - 1].data?.publishedAtMs || 0);
+          rootData.olderCursorMs = nextCursor > 0 ? nextCursor : 0;
+        } else {
+          rootData.olderCursorMs = 0;
+        }
+      } catch {
+        rootData.olderCursorMs = 0;
+      }
+    } else if (snap.docs.length >= IMAGE_AUDIT_SCAN_LIMIT) {
+      rootData.olderCursorMs = Number(snap.docs[snap.docs.length - 1].data()?.publishedAtMs || 0);
+    }
+
+    if (needsSeed) {
+      const seedRes = await registry.seedFromArticles(docs);
+      console.log(`Image registry seeded: ${seedRes.seeded} new identities (${seedRes.alreadyKnown} already known).`);
+    }
+
+    const { stats } = await remediateExistingArticlesImages({
+      articles: docs,
+      registry,
+      maxReplacements: IMAGE_AUDIT_MAX_REPLACEMENTS_PER_RUN,
+      maxProbes: IMAGE_AUDIT_MAX_PROBES_PER_RUN,
+      timeoutMs: IMAGE_CHECK_TIMEOUT_MS,
+      extractCandidatesForArticleFn: async (data) => {
+        if (!data?.sourceUrl || !String(data.sourceUrl).startsWith("https://")) return [];
+        return await fetchImageCandidatesFromPage(data.sourceUrl, 6000);
+      },
+      applyPatchFn: async (item, patch) => {
+        if (item?.ref && patch && Object.keys(patch).length > 0) {
+          await item.ref.update(patch);
+        }
+      },
+    });
+
+    health.imageAuditChecked = stats.imageAuditChecked;
+    health.imageAuditDuplicates = stats.imageAuditDuplicates;
+    health.imageAuditReplacedSource = stats.imageAuditReplacedSource;
+    health.imageAuditReplacedFallback = stats.imageAuditReplacedFallback;
+    health.imageAuditRemaining = stats.imageAuditRemaining;
+    health.imagesBackfilled += stats.imageAuditReplacedSource + stats.imageAuditReplacedFallback;
+
+    await rootRef.set(
+      {
+        seeded: true,
+        lastAuditAtMs: Date.now(),
+        lastAuditChecked: stats.imageAuditChecked,
+        lastAuditDuplicates: stats.imageAuditDuplicates,
+        lastAuditReplacedSource: stats.imageAuditReplacedSource,
+        lastAuditReplacedFallback: stats.imageAuditReplacedFallback,
+        lastAuditRemaining: stats.imageAuditRemaining,
+        olderCursorMs: Number(rootData.olderCursorMs || 0),
+        updatedAtMs: Date.now(),
+      },
+      { merge: true }
+    );
+
+    console.log(
+      `Image audit: checked ${stats.imageAuditChecked}, dupes ${stats.imageAuditDuplicates}, ` +
+        `replacedSource ${stats.imageAuditReplacedSource}, replacedFallback ${stats.imageAuditReplacedFallback}, ` +
+        `backfilledMeta ${stats.imageAuditBackfilledMeta}, remaining ${stats.imageAuditRemaining}.`
+    );
+  } catch (err) {
+    console.warn(`⚠ Image registry/audit warning: ${sanitizeErrorMessage(err)}`);
+  }
 }
 function getIsraelDateParts(date = new Date()) {
   const fmt = new Intl.DateTimeFormat("en-GB", {
@@ -1459,6 +1508,11 @@ async function main() {
     failedFeedNames: [],
     articlesSaved: 0,
     imagesBackfilled: 0,
+    imageAuditChecked: 0,
+    imageAuditDuplicates: 0,
+    imageAuditReplacedSource: 0,
+    imageAuditReplacedFallback: 0,
+    imageAuditRemaining: 0,
     fieldsRepaired: 0,
     duplicatesPrevented: 0,
     duplicatesDeleted: 0,
@@ -1490,6 +1544,7 @@ async function main() {
     const shouldRunPeriodicMaint = runStartMs - prevMaintenanceAtMs >= MAINTENANCE_INTERVAL_MS;
     const youtubeCatalogPromise = fetchOfficialYouTubeCatalog();
 
+    const imageRegistry = createImageRegistry(db);
     if (shouldRunPeriodicMaint) {
       const maintCatalog = await youtubeCatalogPromise;
       const maint = await runPeriodicMaintenance(db, cleanup, statsRef, runStartMs, maintCatalog);
@@ -1499,6 +1554,7 @@ async function main() {
       health.lastMaintenanceAtMs = runStartMs;
       for (const mErr of maint.errors) pushError(mErr);
     }
+    await runImageRegistryAndAudit(db, imageRegistry, health, { forceAudit: shouldRunPeriodicMaint });
 
     const fetched = [];
     const nowMs = Date.now();
@@ -1532,7 +1588,8 @@ async function main() {
           if (publishedAtMs > nowMs + 24 * 60 * 60 * 1000) continue;
           if (publishedAtMs > nowMs + MAX_FUTURE_SKEW_MS) publishedAtMs = nowMs;
 
-          const rssImageUrl = extractRssImage(item);
+          const rssImageCandidates = extractRssImageCandidates(item, sourceUrl);
+          const rssImageUrl = rssImageCandidates[0]?.url || "";
           const rssYt = extractRssYouTubeVideo(item);
           const candidateObj = {
             id: docIdForUrl(sourceUrl),
@@ -1544,6 +1601,7 @@ async function main() {
             sourceTitle: rawTitle,
             rawSnippet,
             rssImageUrl,
+            rssImageCandidates,
             rssYouTubeVideoId: rssYt.videoId,
             rssVideoDurationSec: rssYt.durationSec,
             publishedAtMs,
@@ -1580,19 +1638,18 @@ async function main() {
       return b.publishedAtMs - a.publishedAtMs;
     });
 
-    // Multi-signal same-story clustering BEFORE Gemini (URL + image + entity/version/topic + title/summary similarity)
+    // Multi-signal same-story clustering BEFORE Gemini (do NOT drop unique stories just because a publisher reused a default og:image)
     const runUnique = [];
     for (const item of sortedCandidates) {
-      const dupInRun = runUnique.some((existing) => isSameStory(item.fp, existing.fp));
+      const dupInRun = runUnique.some((existing) => isSameStory(item.fp, existing.fp, { matchImage: false }));
       if (dupInRun) {
         health.duplicatesPrevented++;
         continue;
       }
       const dupInDb =
         cleanup.knownIds.has(item.id) ||
-        (item.fp.imageKey && cleanup.knownImageKeys.has(item.fp.imageKey)) ||
-        cleanup.keptTitles.some((t) => isSameStory(item.fp, buildStoryFingerprint({ title: t }))) ||
-        cleanup.recentFingerprints.some((knownFp) => isSameStory(item.fp, knownFp));
+        cleanup.keptTitles.some((t) => isSameStory(item.fp, buildStoryFingerprint({ title: t }), { matchImage: false })) ||
+        cleanup.recentFingerprints.some((knownFp) => isSameStory(item.fp, knownFp, { matchImage: false }));
       if (dupInDb) {
         health.duplicatesPrevented++;
         continue;
@@ -1662,17 +1719,15 @@ async function main() {
           item.id = docIdForUrl(pageMeta.finalUrl);
           item.fp = buildStoryFingerprint(item);
         }
-        const candidates = [pageMeta.imageUrl, item.rssImageUrl].filter(Boolean);
-        let verifiedUrl = "";
-        for (const cand of candidates) {
-          if (await verifyImageUrlReachable(cand)) {
-            verifiedUrl = cand;
-            break;
-          }
-        }
-        item.imageUrl = verifiedUrl;
-        item.imageKey = normalizeImageKey(verifiedUrl);
-        item.imageCredit = verifiedUrl ? `תמונה: ${item.sourceName}` : "";
+        const combinedCandidates = [
+          ...(Array.isArray(pageMeta.imageCandidates) ? pageMeta.imageCandidates : []),
+          ...(Array.isArray(item.rssImageCandidates) ? item.rssImageCandidates : []),
+        ];
+        item.imageCandidates = combinedCandidates;
+        item.sameSiteLinks = Array.isArray(pageMeta.sameSiteLinks) ? pageMeta.sameSiteLinks : [];
+        item.imageUrl = combinedCandidates[0]?.url || "";
+        item.imageKey = normalizeImageKey(item.imageUrl);
+        item.imageCredit = item.imageUrl ? `תמונה: ${item.sourceName}` : "";
         item.consensus = consensus;
 
         // Safe & free official YouTube video resolution (embedded in source OR official company YouTube channel feed)
@@ -1691,18 +1746,17 @@ async function main() {
       })
     );
 
-    // Filter out any post-metadata canonical URL or image collisions before spending AI tokens
+    // Filter out ONLY same-story/URL collisions before spending AI tokens.
+    // Unique stories sharing a publisher's default og:image are kept and given unique images at save time!
     const filteredForAi = [];
     for (const item of newItems) {
       const collidesPostMeta =
         cleanup.knownIds.has(item.id) ||
-        (item.imageKey && cleanup.knownImageKeys.has(item.imageKey)) ||
-        cleanup.recentFingerprints.some((kfp) => isSameStory(item.fp, kfp)) ||
+        cleanup.recentFingerprints.some((kfp) => isSameStory(item.fp, kfp, { matchImage: false })) ||
         filteredForAi.some(
           (kept) =>
             kept.id === item.id ||
-            (item.imageKey && kept.imageKey === item.imageKey) ||
-            isSameStory(item.fp, kept.fp)
+            isSameStory(item.fp, kept.fp, { matchImage: false })
         );
       if (collidesPostMeta) {
         health.duplicatesPrevented++;
@@ -1730,7 +1784,11 @@ async function main() {
     // Validate & save verified articles to Firestore (with post-translation dedup check)
     const savedForPush = [];
     const savedFps = [];
-    const usedImageKeysInRun = new Set(cleanup.imageKeys || []);
+    // BUG FIX: cleanup returns `knownImageKeys` (Set), NOT `cleanup.imageKeys`!
+    const usedImageKeysInRun = new Set(cleanup.knownImageKeys || []);
+    const usedImageIdentitiesInRun = new Set(
+      [...usedImageKeysInRun].map((k) => imageIdentityForKey(k)).filter(Boolean)
+    );
     const saveNowMs = Date.now();
     for (let i = 0; i < filteredForAi.length; i++) {
       const src = filteredForAi[i];
@@ -1781,36 +1839,54 @@ async function main() {
       const opinionSources = hasVerifiedConsensus ? consensusSources.slice(0, 6) : [];
 
       const { dateLabel, timeLabel } = getIsraelDateParts(new Date(src.publishedAtMs));
-      const rawImgKey = normalizeImageKey(src.imageUrl);
-      const isImgDuplicate = rawImgKey && usedImageKeysInRun.has(rawImgKey);
-      const finalImageUrl = (!src.imageUrl || isImgDuplicate)
-        ? fallbackImage(category, src.publishedAtMs || i, usedImageKeysInRun)
-        : src.imageUrl;
-      const finalImageCredit = (!src.imageUrl || isImgDuplicate)
-        ? "Unsplash"
-        : src.imageCredit;
-      const finalKey = normalizeImageKey(finalImageUrl);
-      if (finalKey) usedImageKeysInRun.add(finalKey);
-      const postAiFp = buildStoryFingerprint({
+      const preImgFp = buildStoryFingerprint({
         id: src.id,
         title: aiTitle,
         sourceTitle: src.rawTitle,
         summary: aiSummary,
         sourceUrl: src.sourceUrl,
-        imageUrl: finalImageUrl,
         publishedAtMs: src.publishedAtMs,
       });
 
-      // Last-chance server duplicate guard after Hebrew translation
+      // Last-chance server duplicate guard after Hebrew translation (before reserving image identity)
       const dupAfterAi =
-        savedFps.some((fp) => isSameStory(postAiFp, fp)) ||
-        cleanup.keptTitles.some((t) => isSameStory(postAiFp, buildStoryFingerprint({ title: t }))) ||
-        cleanup.recentFingerprints.some((fp) => isSameStory(postAiFp, fp));
+        savedFps.some((fp) => isSameStory(preImgFp, fp, { matchImage: false })) ||
+        cleanup.keptTitles.some((t) => isSameStory(preImgFp, buildStoryFingerprint({ title: t }), { matchImage: false })) ||
+        cleanup.recentFingerprints.some((fp) => isSameStory(preImgFp, fp, { matchImage: false }));
       if (dupAfterAi) {
         health.duplicatesPrevented++;
         console.log(`↷ Post-AI same-story duplicate suppressed: ${aiTitle}`);
         continue;
       }
+
+      // Allocate a GLOBALLY UNIQUE primary image (source -> same-site -> Wikimedia/Openverse)
+      // AND a DISTINCT registered fallbackImageUrl via the permanent sharded Firestore registry.
+      const allocatedImgs = await allocateArticleImages({
+        articleId: src.id,
+        title: src.rawTitle || aiTitle,
+        summary: src.rawSnippet || aiSummary,
+        category,
+        sourceName: src.sourceName,
+        sourceCandidates: src.imageCandidates || (src.imageUrl ? [{ url: src.imageUrl }] : []),
+        registry: imageRegistry,
+        usedIdentitiesInRun: usedImageIdentitiesInRun,
+        usedKeysInRun: usedImageKeysInRun,
+        fetchSameSiteCandidatesFn: async () => {
+          const extra = [];
+          for (const link of (src.sameSiteLinks || []).slice(0, 2)) {
+            const cands = await fetchImageCandidatesFromPage(link, 5000);
+            extra.push(...cands);
+          }
+          return extra;
+        },
+        timeoutMs: IMAGE_CHECK_TIMEOUT_MS,
+      });
+
+      const finalImageUrl = allocatedImgs.imageUrl;
+      const postAiFp = {
+        ...preImgFp,
+        imageKey: normalizeImageUrlKey(finalImageUrl),
+      };
 
       const docData = {
         title: aiTitle,
@@ -1835,7 +1911,14 @@ async function main() {
         storyKey: postAiFp.storyKey.slice(0, 120),
         sourceUrl: src.sourceUrl,
         imageUrl: finalImageUrl,
-        imageCredit: finalImageCredit,
+        imageIdentity: allocatedImgs.imageIdentity,
+        imageOrigin: allocatedImgs.imageOrigin,
+        imageCredit: allocatedImgs.imageCredit,
+        imageLicense: allocatedImgs.imageLicense,
+        fallbackImageUrl: allocatedImgs.fallbackImageUrl,
+        fallbackImageIdentity: allocatedImgs.fallbackImageIdentity,
+        fallbackImageCredit: allocatedImgs.fallbackImageCredit,
+        fallbackImageLicense: allocatedImgs.fallbackImageLicense,
         readTimeMinutes,
         publishedAtMs: src.publishedAtMs,
         publishedDateLabel: dateLabel,

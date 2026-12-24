@@ -217,6 +217,7 @@ private fun AiPulseRoot(
     val mostReadArticles by viewModel.mostReadArticles.collectAsStateWithLifecycle()
     val longReadArticles by viewModel.longReadArticles.collectAsStateWithLifecycle()
     val duplicateImageArticleIds by viewModel.duplicateImageArticleIds.collectAsStateWithLifecycle()
+    val suppressedImageArticleIds by viewModel.suppressedImageArticleIds.collectAsStateWithLifecycle()
     val glossaryTerms by viewModel.glossaryTerms.collectAsStateWithLifecycle()
     val selectedCategory by viewModel.selectedCategory.collectAsStateWithLifecycle()
     val searchQuery by viewModel.searchQuery.collectAsStateWithLifecycle()
@@ -592,6 +593,7 @@ private fun AiPulseRoot(
                                     mostReadArticles = mostReadArticles,
                                     longReadArticles = longReadArticles,
                                     duplicateImageArticleIds = duplicateImageArticleIds,
+                                    suppressedImageArticleIds = suppressedImageArticleIds,
                                     glossaryTerms = glossaryTerms,
                                     selectedCategory = selectedCategory,
                                     searchQuery = searchQuery,

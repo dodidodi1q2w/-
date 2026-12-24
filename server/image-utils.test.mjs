@@ -1,0 +1,375 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import {
+  allocateArticleImages,
+  createImageRegistry,
+  extractRankedImageCandidatesFromHtml,
+  extractRssImageCandidates,
+  fetchLicensedFallbackImage,
+  imageIdentityForKey,
+  imageIdentityForUrl,
+  isBlockedImageCandidate,
+  isLegacyGenericImage,
+  normalizeImageUrlKey,
+  remediateExistingArticlesImages,
+  unwrapProxyOrRedirectUrl,
+} from "./image-utils.mjs";
+
+function makeMockFetch(routes = {}) {
+  let wmSeq = 1;
+  let ovSeq = 1;
+  return async (url, init = {}) => {
+    const s = String(url);
+    if (typeof routes.handler === "function") {
+      const handled = await routes.handler(s, init);
+      if (handled) return handled;
+    }
+    if (s.includes("commons.wikimedia.org/w/api.php")) {
+      const pages = {};
+      for (let i = 0; i < 6; i++) {
+        const id = 1000 + wmSeq++;
+        pages[id] = {
+          pageid: id,
+          title: `File:Technology_Server_${id}.jpg`,
+          imageinfo: [
+            {
+              url: `https://upload.wikimedia.org/wikipedia/commons/a/a1/Technology_Server_${id}.jpg`,
+              thumburl: `https://upload.wikimedia.org/wikipedia/commons/thumb/a/a1/Technology_Server_${id}.jpg/1200px-Technology_Server_${id}.jpg`,
+              width: 1600,
+              height: 1000,
+              thumbwidth: 1200,
+              thumbheight: 750,
+              mime: "image/jpeg",
+              extmetadata: {
+                LicenseShortName: { value: "CC BY-SA 4.0" },
+                Artist: { value: `Photographer ${id}` },
+              },
+            },
+          ],
+        };
+      }
+      return new Response(JSON.stringify({ query: { pages } }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    if (s.includes("api.openverse.org/v1/images")) {
+      const results = [];
+      for (let i = 0; i < 6; i++) {
+        const id = `ov-uuid-${ovSeq++}`;
+        results.push({
+          id,
+          title: `Data center rack ${id}`,
+          url: `https://live.staticflickr.com/65535/${id}.jpg`,
+          width: 1400,
+          height: 900,
+          license: "by",
+          license_version: "2.0",
+          creator: `Creator ${id}`,
+          source: "flickr",
+        });
+      }
+      return new Response(JSON.stringify({ results }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    // Default image HEAD/GET probe OK
+    return new Response(null, {
+      status: 200,
+      headers: {
+        "content-type": "image/jpeg",
+        "content-length": "85000",
+        etag: `"etag-${s.replace(/[^a-z0-9]/gi, "").slice(-16)}"`,
+      },
+    });
+  };
+}
+
+test("(א) Two articles with the same og:image receive different unique images", async () => {
+  const store = new Map();
+  const registry = createImageRegistry(null, { inMemoryStore: store });
+  const mockFetch = makeMockFetch();
+  const usedIds = new Set();
+  const usedKeys = new Set();
+
+  const sharedOg = "https://publisher.example.com/images/default-hero.jpg";
+
+  const first = await allocateArticleImages({
+    articleId: "art_1",
+    title: "OpenAI announces new coding benchmark",
+    category: "ai",
+    sourceName: "ExampleTech",
+    sourceCandidates: [{ url: sharedOg }],
+    registry,
+    usedIdentitiesInRun: usedIds,
+    usedKeysInRun: usedKeys,
+    fetchFn: mockFetch,
+  });
+
+  const second = await allocateArticleImages({
+    articleId: "art_2",
+    title: "NVIDIA expands liquid cooled server chips",
+    category: "hardware",
+    sourceName: "ExampleTech",
+    sourceCandidates: [{ url: sharedOg }],
+    registry,
+    usedIdentitiesInRun: usedIds,
+    usedKeysInRun: usedKeys,
+    fetchFn: mockFetch,
+  });
+
+  assert.equal(first.imageUrl, sharedOg);
+  assert.equal(first.imageOrigin, "source");
+  assert.ok(second.imageUrl && second.imageUrl !== first.imageUrl);
+  assert.notEqual(second.imageIdentity, first.imageIdentity);
+  assert.equal(second.imageOrigin, "fallback");
+  assert.ok(second.imageLicense.includes("CC") || second.imageCredit.includes("Wikimedia") || second.imageCredit.includes("flickr"));
+  assert.ok(first.fallbackImageUrl && first.fallbackImageUrl !== first.imageUrl);
+  assert.ok(second.fallbackImageUrl && second.fallbackImageUrl !== second.imageUrl);
+  assert.notEqual(first.fallbackImageIdentity, second.fallbackImageIdentity);
+});
+
+test("(ב) Article without source image gets a unique registered CC fallback (non-empty, not Picsum, not local)", async () => {
+  const store = new Map();
+  const registry = createImageRegistry(null, { inMemoryStore: store });
+  const mockFetch = makeMockFetch();
+
+  const alloc = await allocateArticleImages({
+    articleId: "art_no_img",
+    title: "Google DeepMind robotics update",
+    summary: "New warehouse manipulation policy",
+    category: "models",
+    sourceName: "Blog",
+    sourceCandidates: [],
+    registry,
+    usedIdentitiesInRun: new Set(),
+    usedKeysInRun: new Set(),
+    fetchFn: mockFetch,
+  });
+
+  assert.ok(alloc.imageUrl.startsWith("https://"));
+  assert.ok(!alloc.imageUrl.includes("picsum.photos"));
+  assert.ok(!isLegacyGenericImage(alloc.imageUrl));
+  assert.equal(alloc.imageOrigin, "fallback");
+  assert.ok(alloc.imageIdentity.length === 32);
+  assert.ok(alloc.imageCredit.length > 0);
+  assert.ok(alloc.imageLicense.length > 0);
+  assert.ok(alloc.fallbackImageUrl.startsWith("https://"));
+  assert.notEqual(alloc.fallbackImageIdentity, alloc.imageIdentity);
+  assert.equal(await registry.isReserved(alloc.imageIdentity), true);
+  assert.equal(await registry.isReserved(alloc.fallbackImageIdentity), true);
+});
+
+test("(ג) Second run with persistent registry never reuses previous identities including legacy fallbacks", async () => {
+  const persistentStore = new Map();
+  const legacyUnsplash = "https://images.unsplash.com/photo-1677442136019-21780ecad995?auto=format&fit=crop&w=1200&q=80";
+  const repeatedProviderUrl = "https://upload.wikimedia.org/wikipedia/commons/thumb/a/a1/Fixed_Photo.jpg/1200px-Fixed_Photo.jpg";
+
+  const fixedFetch = async (url) => {
+    const s = String(url);
+    if (s.includes("commons.wikimedia.org")) {
+      return new Response(
+        JSON.stringify({
+          query: {
+            pages: {
+              501: {
+                pageid: 501,
+                title: "File:Fixed_Photo.jpg",
+                imageinfo: [{
+                  thumburl: repeatedProviderUrl,
+                  width: 1200,
+                  height: 800,
+                  mime: "image/jpeg",
+                  extmetadata: { LicenseShortName: { value: "CC BY 4.0" }, Artist: { value: "Alice" } },
+                }],
+              },
+              502: {
+                pageid: 502,
+                title: "File:Second_Photo.jpg",
+                imageinfo: [{
+                  thumburl: "https://upload.wikimedia.org/wikipedia/commons/thumb/b/b2/Second_Photo.jpg/1200px-Second_Photo.jpg",
+                  width: 1200,
+                  height: 800,
+                  mime: "image/jpeg",
+                  extmetadata: { LicenseShortName: { value: "CC BY 4.0" }, Artist: { value: "Bob" } },
+                }],
+              },
+            },
+          },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } }
+      );
+    }
+    return new Response(JSON.stringify({ results: [] }), { status: 200 });
+  };
+
+  // Run 1: seed legacy fallback + reserve wm:501
+  const regRun1 = createImageRegistry(null, { inMemoryStore: persistentStore });
+  await regRun1.seedFromArticles([{ id: "old_1", imageUrl: legacyUnsplash }]);
+  assert.equal(await regRun1.isReserved(imageIdentityForUrl(legacyUnsplash)), true);
+
+  const firstPick = await fetchLicensedFallbackImage({
+    title: "server cluster",
+    category: "ai",
+    articleId: "run1_art",
+    registry: regRun1,
+    fetchFn: fixedFetch,
+  });
+  assert.ok(firstPick.url.includes("Fixed_Photo.jpg"));
+
+  // Run 2: brand new registry instance sharing persistentStore + empty run sets
+  const regRun2 = createImageRegistry(null, { inMemoryStore: persistentStore });
+  const secondPick = await fetchLicensedFallbackImage({
+    title: "server cluster",
+    category: "ai",
+    articleId: "run2_art",
+    registry: regRun2,
+    fetchFn: fixedFetch,
+  });
+  assert.ok(secondPick.url.includes("Second_Photo.jpg"));
+  assert.notEqual(secondPick.identity, firstPick.identity);
+});
+
+test("(ד) Normalization collapses query/size/proxy/redirect/WP-suffix/Cloudinary transforms without merging distinct images", () => {
+  const base = "https://cdn.example.com/uploads/2026/05/chip-launch.jpg";
+  const withTracking = "https://www.cdn.example.com/uploads/2026/05/chip-launch.jpg?w=1200&q=80&auto=format&utm_source=rss&fbclid=xyz";
+  const withWpSize = "https://cdn.example.com/uploads/2026/05/chip-launch-300x200.jpg";
+  const withThumb = "https://cdn.example.com/uploads/2026/05/chip-launch_thumb.jpg";
+  const withScaled = "https://cdn.example.com/uploads/2026/05/chip-launch-scaled.jpg";
+  const photonProxy = "https://i0.wp.com/cdn.example.com/uploads/2026/05/chip-launch.jpg?resize=800%2C450&ssl=1";
+  const nextProxy = "https://news.example.org/_next/image?url=https%3A%2F%2Fcdn.example.com%2Fuploads%2F2026%2F05%2Fchip-launch.jpg&w=640&q=75";
+  const distinct = "https://cdn.example.com/uploads/2026/05/chip-launch-2.jpg";
+
+  const kBase = normalizeImageUrlKey(base);
+  assert.equal(normalizeImageUrlKey(withTracking), kBase);
+  assert.equal(normalizeImageUrlKey(withWpSize), kBase);
+  assert.equal(normalizeImageUrlKey(withThumb), kBase);
+  assert.equal(normalizeImageUrlKey(withScaled), kBase);
+  assert.equal(normalizeImageUrlKey(photonProxy), kBase);
+  assert.equal(normalizeImageUrlKey(nextProxy), kBase);
+  assert.equal(imageIdentityForUrl(withWpSize), imageIdentityForUrl(nextProxy));
+  assert.notEqual(normalizeImageUrlKey(distinct), kBase);
+  assert.equal(
+    normalizeImageUrlKey("https://media.wired.com/photos/abc/16:9/w_1200,q_80/hero.jpg"),
+    normalizeImageUrlKey("https://media.wired.com/photos/abc/4:3/w_640,c_limit/hero.jpg")
+  );
+  assert.equal(unwrapProxyOrRedirectUrl(nextProxy), base);
+
+  // HTML extraction picks largest srcset variant and ignores logos/icons
+  const html = `
+    <html><head>
+      <meta property="og:image" content="/assets/site-logo.png" />
+      <meta name="twitter:image" content="https://cdn.example.com/2026/real-hero.jpg?w=1200" />
+    </head><body>
+      <article>
+        <img src="https://cdn.example.com/2026/body-small.jpg"
+             srcset="https://cdn.example.com/2026/body-400.jpg 400w, https://cdn.example.com/2026/body-1600.jpg 1600w"
+             alt="Server room hardware" />
+      </article>
+    </body></html>
+  `;
+  const ranked = extractRankedImageCandidatesFromHtml(html, "https://site.example.com/post/1");
+  assert.ok(ranked.every((c) => !c.url.includes("site-logo")));
+  assert.ok(ranked.some((c) => c.url.includes("real-hero.jpg")));
+  assert.ok(ranked.some((c) => c.url.includes("body-1600.jpg")));
+  assert.ok(!ranked.some((c) => c.url.includes("body-400.jpg")));
+
+  const rssCands = extractRssImageCandidates({
+    link: "https://site.example.com/rss-post",
+    mediaContent: [
+      { $: { url: "https://cdn.example.com/small.jpg", width: "100", height: "60" } },
+      { $: { url: "https://cdn.example.com/large.jpg", width: "1200", height: "675" } },
+    ],
+  });
+  assert.equal(rssCands.length, 1);
+  assert.ok(rssCands[0].url.includes("large.jpg"));
+});
+
+test("(ה) Filters logo, icon, avatar, favicon, small dimensions, tracking pixels, sprites, SVG, GIF, and Picsum", () => {
+  const blockedSamples = [
+    "https://example.com/images/company-logo.png",
+    "https://example.com/assets/favicon.png",
+    "https://example.com/users/avatar.jpg",
+    "https://example.com/ui/sprite.png",
+    "https://example.com/ads/tracking-pixel.png",
+    "https://example.com/img/spacer.png",
+    "https://example.com/photo/1x1.png",
+    "https://example.com/photo-16x16.png",
+    "https://example.com/photo.jpg?w=50&h=50",
+    "https://example.com/vector.svg",
+    "https://example.com/anim.gif",
+    "https://example.com/default-og.jpg",
+    "https://picsum.photos/seed/abc/1200/800",
+    "https://images.unsplash.com/photo-1677442136019-21780ecad995?w=1200",
+  ];
+  for (const url of blockedSamples) {
+    assert.equal(isBlockedImageCandidate(url), true, `Expected blocked: ${url}`);
+  }
+  assert.equal(isBlockedImageCandidate("https://cdn.example.com/news/robot-demo.jpg", { width: 1200, height: 675 }), false);
+  assert.equal(isBlockedImageCandidate("https://cdn.example.com/news/robot-demo.jpg", { width: 120, height: 80 }), true);
+  assert.equal(isBlockedImageCandidate("https://cdn.example.com/news/robot-demo.jpg", { alt: "Author headshot" }), true);
+});
+
+test("(ו) Remediation over 300 articles replaces duplicates & legacy fallbacks, preserves stories/text, and leaves zero empty images", async () => {
+  const store = new Map();
+  const registry = createImageRegistry(null, { inMemoryStore: store });
+  const mockFetch = makeMockFetch();
+  const legacyUrl = "https://images.unsplash.com/photo-1677442136019-21780ecad995?auto=format&fit=crop&w=1200&q=80";
+
+  const articles = [];
+  for (let i = 0; i < 300; i++) {
+    const isLegacy = i % 25 === 0;
+    const isDup = i === 10 || i === 11;
+    articles.push({
+      id: `art_${i}`,
+      data: {
+        title: `כותרת כתבה ${i}`,
+        summary: `תקציר ${i}`,
+        bodyMarkdown: `גוף מלא ${i}`,
+        category: i % 2 === 0 ? "ai" : "hardware",
+        sourceName: "Source",
+        sourceUrl: `https://source.example.com/story-${i}`,
+        imageUrl: isLegacy
+          ? legacyUrl
+          : isDup
+            ? "https://cdn.example.com/unique/photo-5.jpg"
+            : `https://cdn.example.com/unique/photo-${i}.jpg`,
+      },
+    });
+  }
+
+  const applied = new Map();
+  const { stats } = await remediateExistingArticlesImages({
+    articles,
+    registry,
+    maxReplacements: 30,
+    maxProbes: 0,
+    fetchFn: mockFetch,
+    applyPatchFn: async (item, patch) => {
+      // Confirm remediation NEVER touches title, summary, or bodyMarkdown
+      assert.equal("title" in patch, false);
+      assert.equal("summary" in patch, false);
+      assert.equal("bodyMarkdown" in patch, false);
+      applied.set(item.id, patch);
+      Object.assign(item.data, patch);
+    },
+  });
+
+  assert.equal(stats.imageAuditChecked, 300);
+  assert.ok(stats.imageAuditDuplicates >= 2);
+  assert.ok(stats.imageAuditReplacedFallback + stats.imageAuditReplacedSource >= 14);
+
+  // Verify ALL replaced articles have unique, non-legacy, non-empty https images + distinct fallbackImageUrl
+  const replacedIds = new Set();
+  for (const [id, patch] of applied.entries()) {
+    if (patch.imageUrl) {
+      assert.ok(patch.imageUrl.startsWith("https://"), `${id} missing https image`);
+      assert.equal(isLegacyGenericImage(patch.imageUrl), false, `${id} still legacy`);
+      assert.ok(!replacedIds.has(patch.imageIdentity), `${id} reused identity`);
+      replacedIds.add(patch.imageIdentity);
+      assert.ok(patch.fallbackImageUrl.startsWith("https://"));
+      assert.notEqual(patch.fallbackImageIdentity, patch.imageIdentity);
+    }
+  }
+});

@@ -84,11 +84,22 @@ test("isSameStory keeps genuinely different stories apart even from the same com
   assert.equal(isSameStory(geminiRobotics, googleSecurityPatch), false);
 });
 
-test("normalizeImageKey ignores shared fallback Unsplash stock images", () => {
-  assert.equal(
-    normalizeImageKey("https://images.unsplash.com/photo-1677442136019-21780ecad995?auto=format&fit=crop&w=1200&q=80"),
-    ""
-  );
+test("normalizeImageKey tracks legacy fallback URLs for registry while isSameStory keeps unrelated stories apart", () => {
+  const legacyUrl = "https://images.unsplash.com/photo-1677442136019-21780ecad995?auto=format&fit=crop&w=1200&q=80";
+  assert.ok(normalizeImageKey(legacyUrl).includes("photo-1677442136019-21780ecad995"));
+  const a = buildStoryFingerprint({
+    title: "חברת שבבים משיקה מעבד חדש",
+    sourceUrl: "https://example.com/chip-a",
+    imageUrl: legacyUrl,
+    publishedAtMs: 1_765_000_000_000,
+  });
+  const b = buildStoryFingerprint({
+    title: "עדכון אבטחה בדפדפן נפוץ",
+    sourceUrl: "https://other.example/browser-b",
+    imageUrl: legacyUrl,
+    publishedAtMs: 1_765_000_010_000,
+  });
+  assert.equal(isSameStory(a, b), false);
   assert.equal(
     normalizeImageKey("https://media.wired.com/photos/abc/16:9/w_1200,q_80/hero.jpg"),
     normalizeImageKey("https://www.media.wired.com/photos/abc/16:9/w_1200,q_80/hero.jpg?w=400")

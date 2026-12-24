@@ -1,73 +1,8 @@
 import crypto from "node:crypto";
+import { isLegacyGenericImage, normalizeImageUrlKey } from "./image-utils.mjs";
 
 export const FRESH_CANDIDATE_MAX_AGE_MS = 48 * 60 * 60 * 1000; // 48h max age for new candidates
 export const SAME_STORY_WINDOW_MS = 48 * 60 * 60 * 1000; // 48h story clustering window
-
-export const FALLBACK_IMAGES = {
-  ai: "https://images.unsplash.com/photo-1677442136019-21780ecad995?auto=format&fit=crop&w=1200&q=80",
-  models: "https://images.unsplash.com/photo-1620712943543-bcc4688e7485?auto=format&fit=crop&w=1200&q=80",
-  tools: "https://images.unsplash.com/photo-1551288049-bebda4e38f71?auto=format&fit=crop&w=1200&q=80",
-  hardware: "https://images.unsplash.com/photo-1518770660439-4636190af475?auto=format&fit=crop&w=1200&q=80",
-  security: "https://images.unsplash.com/photo-1563986768609-322da13575f3?auto=format&fit=crop&w=1200&q=80",
-  wonder: "https://images.unsplash.com/photo-1446776811953-b23d57bd21aa?auto=format&fit=crop&w=1200&q=80",
-};
-
-export const DIVERSE_FALLBACK_IMAGES = {
-  ai: [
-    "https://images.unsplash.com/photo-1677442136019-21780ecad995?auto=format&fit=crop&w=1200&q=80",
-    "https://images.unsplash.com/photo-1618005182384-a83a8bd57fbe?auto=format&fit=crop&w=1200&q=80",
-    "https://images.unsplash.com/photo-1620712943543-bcc4688e7485?auto=format&fit=crop&w=1200&q=80",
-    "https://images.unsplash.com/photo-1634017839464-5c339ebe3cb4?auto=format&fit=crop&w=1200&q=80",
-  ],
-  models: [
-    "https://images.unsplash.com/photo-1620712943543-bcc4688e7485?auto=format&fit=crop&w=1200&q=80",
-    "https://images.unsplash.com/photo-1677442136019-21780ecad995?auto=format&fit=crop&w=1200&q=80",
-    "https://images.unsplash.com/photo-1633493106115-f53856ebfe96?auto=format&fit=crop&w=1200&q=80",
-    "https://images.unsplash.com/photo-1618005182384-a83a8bd57fbe?auto=format&fit=crop&w=1200&q=80",
-  ],
-  tools: [
-    "https://images.unsplash.com/photo-1551288049-bebda4e38f71?auto=format&fit=crop&w=1200&q=80",
-    "https://images.unsplash.com/photo-1555066931-4365d14bab8c?auto=format&fit=crop&w=1200&q=80",
-    "https://images.unsplash.com/photo-1526374965328-7f61d4dc18c5?auto=format&fit=crop&w=1200&q=80",
-    "https://images.unsplash.com/photo-1542831371-29b0f74f9713?auto=format&fit=crop&w=1200&q=80",
-  ],
-  hardware: [
-    "https://images.unsplash.com/photo-1518770660439-4636190af475?auto=format&fit=crop&w=1200&q=80",
-    "https://images.unsplash.com/photo-1591488320449-011701bb6704?auto=format&fit=crop&w=1200&q=80",
-    "https://images.unsplash.com/photo-1550751827-4bd374c3f58b?auto=format&fit=crop&w=1200&q=80",
-    "https://images.unsplash.com/photo-1525547719571-a2d4ac8945e2?auto=format&fit=crop&w=1200&q=80",
-  ],
-  security: [
-    "https://images.unsplash.com/photo-1563986768609-322da13575f3?auto=format&fit=crop&w=1200&q=80",
-    "https://images.unsplash.com/photo-1550751827-4bd374c3f58b?auto=format&fit=crop&w=1200&q=80",
-    "https://images.unsplash.com/photo-1614064641938-3bbee52942c7?auto=format&fit=crop&w=1200&q=80",
-    "https://images.unsplash.com/photo-1526374965328-7f61d4dc18c5?auto=format&fit=crop&w=1200&q=80",
-  ],
-  wonder: [
-    "https://images.unsplash.com/photo-1446776811953-b23d57bd21aa?auto=format&fit=crop&w=1200&q=80",
-    "https://images.unsplash.com/photo-1451187580459-43490279c0fa?auto=format&fit=crop&w=1200&q=80",
-    "https://images.unsplash.com/photo-1462331940025-496dfbfc7564?auto=format&fit=crop&w=1200&q=80",
-    "https://images.unsplash.com/photo-1506703719100-a0f3a48c0f86?auto=format&fit=crop&w=1200&q=80",
-  ],
-};
-
-const ALL_FALLBACKS = [
-  ...Object.values(FALLBACK_IMAGES),
-  ...Object.values(DIVERSE_FALLBACK_IMAGES).flat(),
-];
-const FALLBACK_IMAGE_SET = new Set(ALL_FALLBACKS);
-
-export function getDiverseFallbackImage(category, seed = 0, usedImageKeys = new Set()) {
-  const cat = String(category || "ai").toLowerCase();
-  const pool = DIVERSE_FALLBACK_IMAGES[cat] || DIVERSE_FALLBACK_IMAGES.ai;
-  const unused = pool.filter((url) => !usedImageKeys.has(normalizeImageKey(url)));
-  if (unused.length > 0) {
-    const idx = Math.abs(Number(seed) || 0) % unused.length;
-    return unused[idx];
-  }
-  const idx = Math.abs(Number(seed) || 0) % pool.length;
-  return pool[idx];
-}
 
 const TRACKING_QUERY_PARAMS = new Set([
   "ref", "ref_src", "fbclid", "gclid", "mc_cid", "mc_eid", "igshid",
@@ -208,26 +143,7 @@ export function normalizeUrl(raw) {
 }
 
 export function normalizeImageKey(rawUrl) {
-  if (!rawUrl || typeof rawUrl !== "string") return "";
-  try {
-    const parsed = new URL(rawUrl.trim());
-    if (parsed.protocol !== "https:") return "";
-    const full = parsed.toString();
-    if (FALLBACK_IMAGE_SET.has(full)) return "";
-    for (const fallback of FALLBACK_IMAGE_SET) {
-      const fBase = fallback.split("?")[0];
-      if (`${parsed.origin}${parsed.pathname}` === fBase) return "";
-    }
-    // Strip pure resizing/quality CDN params so identical crops compare identically
-    for (const k of ["w", "width", "h", "height", "q", "quality", "auto", "fit", "crop", "dpr", "format", "fm", "s", "resize"]) {
-      parsed.searchParams.delete(k);
-    }
-    parsed.hash = "";
-    parsed.searchParams.sort();
-    return `${parsed.hostname.toLowerCase().replace(/^www\./, "")}${parsed.pathname}${parsed.search}`.replace(/\/$/, "");
-  } catch {
-    return "";
-  }
+  return normalizeImageUrlKey(rawUrl);
 }
 
 export function docIdForUrl(url) {
@@ -389,10 +305,12 @@ export function buildStoryFingerprint(item) {
       ? anchorParts.join("|")
       : [...new Set([...anchorParts, ...fallbackStems])].slice(0, 4).join("|");
 
+  const rawImg = item?.imageUrl || item?.rssImageUrl || "";
   return {
     id: String(item?.id || ""),
     urlKey: normalizeUrl(item?.sourceUrl || "") || "",
-    imageKey: normalizeImageKey(item?.imageUrl || item?.rssImageUrl || ""),
+    imageKey: normalizeImageKey(rawImg),
+    isLegacyImage: isLegacyGenericImage(rawImg),
     normTitle: normalizeTextForMatch(title),
     normSourceTitle: normalizeTextForMatch(sourceTitle),
     titleTokens: tokenizeKeywords(title),
@@ -407,14 +325,23 @@ export function buildStoryFingerprint(item) {
   };
 }
 
-export function isSameStory(itemA, itemB) {
+export function isSameStory(itemA, itemB, { matchImage = true } = {}) {
   if (!itemA || !itemB) return false;
   const fpA = itemA.urlKey !== undefined ? itemA : buildStoryFingerprint(itemA);
   const fpB = itemB.urlKey !== undefined ? itemB : buildStoryFingerprint(itemB);
 
   if (fpA.id && fpB.id && fpA.id === fpB.id) return true;
   if (fpA.urlKey && fpB.urlKey && fpA.urlKey === fpB.urlKey) return true;
-  if (fpA.imageKey && fpB.imageKey && fpA.imageKey === fpB.imageKey) return true;
+  if (
+    matchImage &&
+    !fpA.isLegacyImage &&
+    !fpB.isLegacyImage &&
+    fpA.imageKey &&
+    fpB.imageKey &&
+    fpA.imageKey === fpB.imageKey
+  ) {
+    return true;
+  }
 
   if (fpA.normTitle && fpB.normTitle && fpA.normTitle === fpB.normTitle) return true;
   if (fpA.normSourceTitle && fpB.normSourceTitle && fpA.normSourceTitle === fpB.normSourceTitle) return true;
@@ -465,7 +392,12 @@ export function isSameStory(itemA, itemB) {
 
 export function articleRichnessScore(docData) {
   const d = docData || {};
-  const hasRealImage = Boolean(normalizeImageKey(d.imageUrl || ""));
+  const hasRealImage = Boolean(
+    d.imageUrl &&
+    !isLegacyGenericImage(d.imageUrl) &&
+    d.imageOrigin !== "fallback" &&
+    normalizeImageKey(d.imageUrl)
+  );
   const hasAnyImage = Boolean(d.imageUrl);
   const bodyLen = String(d.bodyMarkdown || "").length;
   const summaryLen = String(d.summary || "").length;
