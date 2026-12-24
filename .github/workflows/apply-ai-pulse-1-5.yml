@@ -1,0 +1,27 @@
+name: Apply AI Pulse 1.5 patch
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+      - name: Verify staged patch and apply
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f ai-pulse-1.5.patch
+          git apply --check ai-pulse-1.5.patch
+          git apply ai-pulse-1.5.patch
+          rm ai-pulse-1.5.patch .github/workflows/apply-ai-pulse-1-5.yml
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git status --short
+          git commit -m "feat: AI Pulse 1.5 images, admin AI memory and server fixes"
+          git push origin HEAD:main
