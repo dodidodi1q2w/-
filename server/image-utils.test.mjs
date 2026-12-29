@@ -13,7 +13,11 @@ import {
   isBlockedImageCandidate,
   isLegacyGenericImage,
   normalizeImageUrlKey,
+  assessExistingArticleImage,
+  planExistingImageRepairs,
+  rankImageCandidatesForArticle,
   remediateExistingArticlesImages,
+  scoreImageRelevance,
   unwrapProxyOrRedirectUrl,
 } from "./image-utils.mjs";
 
@@ -27,16 +31,18 @@ function makeMockFetch(routes = {}) {
       if (handled) return handled;
     }
     if (s.includes("commons.wikimedia.org/w/api.php")) {
+      const query = new URL(s).searchParams.get("gsrsearch")?.replace(/\s+filetype:bitmap$/, "") || "technology";
+      const queryTitle = query.replace(/[^a-z0-9]+/gi, "_");
       const pages = {};
       for (let i = 0; i < 6; i++) {
         const id = 1000 + wmSeq++;
         pages[id] = {
           pageid: id,
-          title: `File:Technology_Server_${id}.jpg`,
+          title: `File:${queryTitle}_photo_${id}.jpg`,
           imageinfo: [
             {
-              url: `https://upload.wikimedia.org/wikipedia/commons/a/a1/Technology_Server_${id}.jpg`,
-              thumburl: `https://upload.wikimedia.org/wikipedia/commons/thumb/a/a1/Technology_Server_${id}.jpg/1200px-Technology_Server_${id}.jpg`,
+              url: `https://upload.wikimedia.org/wikipedia/commons/a/a1/${queryTitle}_photo_${id}.jpg`,
+              thumburl: `https://upload.wikimedia.org/wikipedia/commons/thumb/a/a1/${queryTitle}_photo_${id}.jpg/1200px-${queryTitle}_photo_${id}.jpg`,
               width: 1600,
               height: 1000,
               thumbwidth: 1200,
@@ -56,12 +62,13 @@ function makeMockFetch(routes = {}) {
       });
     }
     if (s.includes("api.openverse.org/v1/images")) {
+      const query = new URL(s).searchParams.get("q") || "technology";
       const results = [];
       for (let i = 0; i < 6; i++) {
         const id = `ov-uuid-${ovSeq++}`;
         results.push({
           id,
-          title: `Data center rack ${id}`,
+          title: `${query} photo ${id}`,
           url: `https://live.staticflickr.com/65535/${id}.jpg`,
           width: 1400,
           height: 900,
@@ -95,14 +102,14 @@ test("(א) Two articles with the same og:image receive different unique images",
   const usedIds = new Set();
   const usedKeys = new Set();
 
-  const sharedOg = "https://publisher.example.com/images/default-hero.jpg";
+  const sharedOg = "https://publisher.example.com/images/openai-coding-benchmark.jpg";
 
   const first = await allocateArticleImages({
     articleId: "art_1",
     title: "OpenAI announces new coding benchmark",
     category: "ai",
     sourceName: "ExampleTech",
-    sourceCandidates: [{ url: sharedOg }],
+    sourceCandidates: [{ url: sharedOg, source: "og:image", alt: "OpenAI coding benchmark presentation", width: 1200, height: 675 }],
     registry,
     usedIdentitiesInRun: usedIds,
     usedKeysInRun: usedKeys,
@@ -114,7 +121,7 @@ test("(א) Two articles with the same og:image receive different unique images",
     title: "NVIDIA expands liquid cooled server chips",
     category: "hardware",
     sourceName: "ExampleTech",
-    sourceCandidates: [{ url: sharedOg }],
+    sourceCandidates: [{ url: sharedOg, source: "og:image", alt: "OpenAI coding benchmark presentation", width: 1200, height: 675 }],
     registry,
     usedIdentitiesInRun: usedIds,
     usedKeysInRun: usedKeys,
@@ -122,10 +129,12 @@ test("(א) Two articles with the same og:image receive different unique images",
   });
 
   assert.equal(first.imageUrl, sharedOg);
+  assert.ok(first.imageRelevanceScore >= 70);
   assert.equal(first.imageOrigin, "source");
   assert.ok(second.imageUrl && second.imageUrl !== first.imageUrl);
   assert.notEqual(second.imageIdentity, first.imageIdentity);
   assert.equal(second.imageOrigin, "fallback");
+  assert.ok(second.imageRelevanceScore >= 50);
   assert.ok(second.imageLicense.includes("CC") || second.imageCredit.includes("Wikimedia") || second.imageCredit.includes("flickr"));
   assert.ok(first.fallbackImageUrl && first.fallbackImageUrl !== first.imageUrl);
   assert.ok(second.fallbackImageUrl && second.fallbackImageUrl !== second.imageUrl);
@@ -166,7 +175,7 @@ test("(ב) Article without source image gets a unique registered CC fallback (no
 test("(ג) Second run with persistent registry never reuses previous identities including legacy fallbacks", async () => {
   const persistentStore = new Map();
   const legacyUnsplash = "https://images.unsplash.com/photo-1677442136019-21780ecad995?auto=format&fit=crop&w=1200&q=80";
-  const repeatedProviderUrl = "https://upload.wikimedia.org/wikipedia/commons/thumb/a/a1/Fixed_Photo.jpg/1200px-Fixed_Photo.jpg";
+  const repeatedProviderUrl = "https://upload.wikimedia.org/wikipedia/commons/thumb/a/a1/Server_Cluster_Fixed_Photo.jpg/1200px-Server_Cluster_Fixed_Photo.jpg";
 
   const fixedFetch = async (url) => {
     const s = String(url);
@@ -177,7 +186,7 @@ test("(ג) Second run with persistent registry never reuses previous identities 
             pages: {
               501: {
                 pageid: 501,
-                title: "File:Fixed_Photo.jpg",
+                title: "File:Server_Cluster_Fixed_Photo.jpg",
                 imageinfo: [{
                   thumburl: repeatedProviderUrl,
                   width: 1200,
@@ -188,9 +197,9 @@ test("(ג) Second run with persistent registry never reuses previous identities 
               },
               502: {
                 pageid: 502,
-                title: "File:Second_Photo.jpg",
+                title: "File:Server_Cluster_Second_Photo.jpg",
                 imageinfo: [{
-                  thumburl: "https://upload.wikimedia.org/wikipedia/commons/thumb/b/b2/Second_Photo.jpg/1200px-Second_Photo.jpg",
+                  thumburl: "https://upload.wikimedia.org/wikipedia/commons/thumb/b/b2/Server_Cluster_Second_Photo.jpg/1200px-Server_Cluster_Second_Photo.jpg",
                   width: 1200,
                   height: 800,
                   mime: "image/jpeg",
@@ -225,7 +234,7 @@ test("(ג) Second run with persistent registry never reuses previous identities 
     registry: regRun1,
     fetchFn: fixedFetch,
   });
-  assert.ok(firstPick.url.includes("Fixed_Photo.jpg"));
+  assert.ok(firstPick.url.includes("Server_Cluster_Fixed_Photo.jpg"));
 
   // Run 2: brand new registry instance sharing persistentStore + empty run sets
   const regRun2 = createImageRegistry(null, { inMemoryStore: persistentStore });
@@ -236,7 +245,7 @@ test("(ג) Second run with persistent registry never reuses previous identities 
     registry: regRun2,
     fetchFn: fixedFetch,
   });
-  assert.ok(secondPick.url.includes("Second_Photo.jpg"));
+  assert.ok(secondPick.url.includes("Server_Cluster_Second_Photo.jpg"));
   assert.notEqual(secondPick.identity, firstPick.identity);
 });
 
@@ -367,17 +376,17 @@ test("(ו) Remediation over 300 articles replaces duplicates & legacy fallbacks,
 
   assert.equal(stats.imageAuditChecked, 300);
   assert.ok(stats.imageAuditDuplicates >= 2);
-  assert.ok(stats.imageAuditReplacedFallback + stats.imageAuditReplacedSource >= 14);
+  assert.ok(stats.imageAuditReplacedFallback + stats.imageAuditReplacedSource + stats.imageAuditReplacedIllustration >= 14);
 
   // Verify ALL replaced articles have unique, non-legacy, non-empty https images + distinct fallbackImageUrl
   const replacedIds = new Set();
   for (const [id, patch] of applied.entries()) {
-    if (patch.imageUrl) {
-      assert.ok(patch.imageUrl.startsWith("https://"), `${id} missing https image`);
+    if (patch.imageIdentity && (patch.imageUrl || patch.imageKind === "illustration")) {
+      assert.ok(patch.imageUrl.startsWith("https://") || patch.imageKind === "illustration", `${id} missing image slot`);
       assert.equal(isLegacyGenericImage(patch.imageUrl), false, `${id} still legacy`);
       assert.ok(!replacedIds.has(patch.imageIdentity), `${id} reused identity`);
       replacedIds.add(patch.imageIdentity);
-      assert.ok(patch.fallbackImageUrl.startsWith("https://"));
+      assert.ok(patch.fallbackImageUrl.startsWith("https://") || patch.fallbackImageKind === "illustration");
       assert.notEqual(patch.fallbackImageIdentity, patch.imageIdentity);
     }
   }
@@ -421,7 +430,7 @@ test("(ח) allocation always returns primary+fallback thumbnails with distinct i
     title: "New AI accelerator announced",
     category: "hardware",
     sourceName: "ExampleTech",
-    sourceCandidates: [{ url: "https://publisher.example.com/images/hero-2400.jpg" }],
+    sourceCandidates: [{ url: "https://publisher.example.com/images/ai-accelerator-announced-2400.jpg", source: "og:image", alt: "New AI accelerator chip", width: 1600, height: 900 }],
     registry,
     usedIdentitiesInRun: new Set(),
     usedKeysInRun: new Set(),
@@ -429,8 +438,8 @@ test("(ח) allocation always returns primary+fallback thumbnails with distinct i
   });
   assert.ok(alloc.imageUrl.startsWith("https://"));
   assert.ok(alloc.imageThumbnailUrl.startsWith("https://"));
-  assert.ok(alloc.fallbackImageUrl.startsWith("https://"));
-  assert.ok(alloc.fallbackImageThumbnailUrl.startsWith("https://"));
+  assert.ok(alloc.fallbackImageUrl.startsWith("https://") || alloc.fallbackImageKind === "illustration");
+  assert.ok(alloc.fallbackImageThumbnailUrl.startsWith("https://") || alloc.fallbackImageKind === "illustration");
   assert.notEqual(alloc.fallbackImageUrl, alloc.imageUrl);
   assert.notEqual(alloc.fallbackImageIdentity, alloc.imageIdentity);
 });
@@ -468,4 +477,123 @@ test("(ט) registry quota failure degrades allocation instead of throwing (run #
   // No throw: caller skips this article via the image gate and the cycle completes.
   assert.equal(alloc.imageUrl, "");
   assert.equal(alloc.fallbackImageUrl, "");
+});
+
+
+test("(י) relevance: exact-article OpenAI image wins; car/logo/avatar/generic provider photo are rejected", async () => {
+  const context = {
+    title: "OpenAI launches a new coding model",
+    translatedTitle: "OpenAI משיקה מודל קוד חדש",
+    summary: "The model improves software engineering benchmarks.",
+    category: "models",
+    sourceName: "ExampleTech",
+    sourceUrl: "https://example.com/openai-coding-model",
+  };
+  const relevant = scoreImageRelevance({
+    url: "https://cdn.example.com/openai-coding-model.jpg",
+    source: "og:image",
+    alt: "OpenAI coding model presentation",
+    width: 1200,
+    height: 675,
+  }, context);
+  assert.equal(relevant.accepted, true);
+  assert.ok(relevant.score >= 70);
+  assert.deepEqual(relevant.matchedEntities, ["openai"]);
+
+  const car = scoreImageRelevance({
+    url: "https://cdn.example.com/red-sports-car.jpg",
+    source: "og:image",
+    alt: "A red sports car on a road",
+    width: 1200,
+    height: 675,
+  }, context);
+  assert.equal(car.accepted, false);
+  assert.ok(car.mismatchTerms.length > 0);
+
+  for (const bad of [
+    { url: "https://cdn.example.com/openai-logo.png", source: "og:image", alt: "OpenAI logo" },
+    { url: "https://cdn.example.com/author-avatar.jpg", source: "article_img", alt: "Author avatar" },
+    { url: "https://cdn.example.com/default-hero.jpg", source: "og:image", alt: "", width: 1200, height: 675 },
+  ]) {
+    assert.equal(scoreImageRelevance(bad, context).accepted, false, bad.url);
+  }
+
+  const ranked = rankImageCandidatesForArticle([
+    { url: "https://cdn.example.com/city-skyline.jpg", source: "body_img", alt: "City skyline at sunset", width: 1600, height: 900, position: 0 },
+    { url: "https://cdn.example.com/stage.jpg", source: "figure_img", alt: "Stage", caption: "OpenAI presents the coding model", width: 1200, height: 675, position: 0 },
+  ], context);
+  assert.equal(ranked[0].url, "https://cdn.example.com/stage.jpg");
+  assert.equal(ranked[0].relevanceAccepted, true);
+  assert.equal(ranked[1].relevanceAccepted, false);
+
+  const genericProviderFetch = async (url) => {
+    const s = String(url);
+    if (s.includes("commons.wikimedia.org")) {
+      return new Response(JSON.stringify({ query: { pages: { 900: {
+        pageid: 900,
+        title: "File:Red_sports_car.jpg",
+        imageinfo: [{ thumburl: "https://upload.wikimedia.org/wikipedia/commons/thumb/a/a1/Red_sports_car.jpg/1200px-Red_sports_car.jpg", width: 1200, height: 675, mime: "image/jpeg", extmetadata: { LicenseShortName: { value: "CC BY 4.0" }, Artist: { value: "Alice" } } }],
+      } } } }), { status: 200, headers: { "content-type": "application/json" } });
+    }
+    if (s.includes("api.openverse.org")) return new Response(JSON.stringify({ results: [] }), { status: 200 });
+    return new Response(null, { status: 200, headers: { "content-type": "image/jpeg", "content-length": "85000" } });
+  };
+  const alloc = await allocateArticleImages({
+    articleId: "openai_no_safe_photo",
+    ...context,
+    sourceCandidates: [{ url: "https://cdn.example.com/red-sports-car.jpg", source: "og:image", alt: "A red sports car", width: 1200, height: 675 }],
+    registry: createImageRegistry(null, { inMemoryStore: new Map() }),
+    usedIdentitiesInRun: new Set(),
+    usedKeysInRun: new Set(),
+    fetchFn: genericProviderFetch,
+  });
+  assert.equal(alloc.imageKind, "illustration");
+  assert.equal(alloc.imageUrl, "");
+  assert.equal(alloc.imageCredit, "איור AI Pulse");
+  assert.equal(alloc.imageNeedsRepair, true);
+  assert.notEqual(alloc.fallbackImageIdentity, alloc.imageIdentity);
+});
+
+test("(יא) existing-image audit marks legacy generic fallback and only proposes a safer relevant replacement", () => {
+  const article = {
+    id: "old_openai",
+    data: {
+      title: "OpenAI משיקה מודל חדש",
+      sourceTitle: "OpenAI launches a new model",
+      summary: "מודל חדש למפתחים",
+      category: "models",
+      sourceName: "ExampleTech",
+      sourceUrl: "https://example.com/openai-model",
+      imageUrl: "https://upload.wikimedia.org/wikipedia/commons/thumb/a/a1/Technology_Server_1.jpg/1200px-Technology_Server_1.jpg",
+      imageOrigin: "fallback",
+    },
+  };
+  const assessment = assessExistingArticleImage(article.data);
+  assert.equal(assessment.suspect, true);
+  assert.equal(assessment.reason, "legacy_generic_fallback_unverified");
+
+  const [plan] = planExistingImageRepairs([article], {
+    old_openai: [{
+      url: "https://cdn.example.com/openai-model-launch.jpg",
+      source: "og:image",
+      alt: "OpenAI model launch",
+      width: 1200,
+      height: 675,
+    }],
+  });
+  assert.equal(plan.action, "replace_after_admin_approval");
+  assert.equal(plan.requiresAdminApproval, true);
+  assert.ok(plan.proposedRelevanceScore > plan.relevanceScore);
+
+  const [noSafePlan] = planExistingImageRepairs([article], {
+    old_openai: [{
+      url: "https://cdn.example.com/red-sports-car.jpg",
+      source: "og:image",
+      alt: "Red sports car",
+      width: 1200,
+      height: 675,
+    }],
+  });
+  assert.equal(noSafePlan.action, "keep_and_mark_needs_repair_no_safe_replacement");
+  assert.equal(noSafePlan.proposedImageUrl, "");
 });

@@ -128,3 +128,51 @@ test("articleRichnessScore prefers real publisher image + full body + video when
   };
   assert.ok(articleRichnessScore(rich) > articleRichnessScore(weak));
 });
+
+test("title-only index entry does not block a genuinely new story from same company", () => {
+  const now = 1_765_000_000_000;
+  // Old kept title from meta/titleIndex: no timestamp, no summary.
+  const oldTitleOnly = buildStoryFingerprint({
+    title: "OpenAI משיקה מודל GPT-5 למפתחים",
+  });
+  const freshDifferentStory = buildStoryFingerprint({
+    title: "OpenAI חושפת סוכן קולי בזמן אמת לשיחות טלפון",
+    sourceTitle: "OpenAI launches a new voice agent for developers",
+    summary: "OpenAI released a realtime voice agent API for developers today",
+    sourceUrl: "https://techcrunch.com/openai-voice-agent",
+    publishedAtMs: now,
+  });
+  assert.equal(isSameStory(freshDifferentStory, oldTitleOnly, { matchImage: false }), false);
+});
+
+test("title-only index entry still blocks the same headline reappearing", () => {
+  const now = 1_765_000_000_000;
+  const oldTitleOnly = buildStoryFingerprint({
+    title: "OpenAI משיקה את GPT-5 למפתחים",
+  });
+  const sameHeadlineAgain = buildStoryFingerprint({
+    title: "OpenAI משיקה את GPT-5 למפתחים",
+    sourceUrl: "https://example.com/gpt5-again",
+    publishedAtMs: now,
+  });
+  assert.equal(isSameStory(sameHeadlineAgain, oldTitleOnly, { matchImage: false }), true);
+});
+
+test("two different fresh stories from same company are not merged", () => {
+  const now = 1_765_000_000_000;
+  const pricing = buildStoryFingerprint({
+    title: "OpenAI מורידה את מחיר ה־API למפתחים",
+    sourceTitle: "OpenAI cuts API prices for developers",
+    summary: "OpenAI announced lower API pricing tiers effective Monday",
+    sourceUrl: "https://example.com/openai-pricing",
+    publishedAtMs: now,
+  });
+  const outage = buildStoryFingerprint({
+    title: "תקלה ב־ChatGPT השביתה משתמשים ברחבי העולם",
+    sourceTitle: "ChatGPT outage hits users worldwide",
+    summary: "OpenAI said ChatGPT was down for several hours before recovering",
+    sourceUrl: "https://example.com/chatgpt-outage",
+    publishedAtMs: now + 3600_000,
+  });
+  assert.equal(isSameStory(pricing, outage, { matchImage: false }), false);
+});

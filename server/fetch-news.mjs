@@ -29,20 +29,49 @@ import {
   remediateExistingArticlesImages,
   unwrapProxyOrRedirectUrl,
 } from "./image-utils.mjs";
+import {
+  assessCompleteness,
+  buildFactCard,
+  extractArticleTextFromHtml,
+  mergeSourceTexts,
+} from "./article-depth.mjs";
+import { selectDiverseCandidates } from "./candidate-selection.mjs";
+import {
+  pacificDayKey,
+  nextPacificMidnightMs,
+  cycleItemCap,
+  classify429,
+  parseRetryDelayMs,
+} from "./quota-budget.mjs";
 
 // ---------------------------------------------------------------------------
 // Configuration (ALL secrets come strictly from GitHub Actions Secrets / env)
 // ---------------------------------------------------------------------------
 const GEMINI_API_KEY = process.env.GEMINI_API_KEY || "";
 const GROQ_API_KEY = (process.env.GROQ_API_KEY || "").trim();
-const GROQ_MODEL = (process.env.GROQ_MODEL || "llama-3.3-70b-versatile").trim();
+const GROQ_MODEL = (process.env.GROQ_MODEL || "openai/gpt-oss-120b").trim();
 const GROQ_TIMEOUT_MS = Number(process.env.GROQ_TIMEOUT_MS || "45000");
 const FIREBASE_SERVICE_ACCOUNT = process.env.FIREBASE_SERVICE_ACCOUNT || "";
 const DATABASE_ID =
   process.env.FIREBASE_DATABASE_ID ||
   "ai-studio-android-aipulse-270afc62-1d29-4fbc-8d37-08b336efbfcc";
 const DEFAULT_DAILY_PUSH_LIMIT = Number(process.env.DAILY_PUSH_LIMIT || "300");
-const MAX_NEW_PER_RUN = Number(process.env.MAX_NEW_PER_RUN || "8");
+// Ceiling per 5-minute cycle, never a target: only genuinely fresh, unique,
+// relevant stories are published. 6 (was 12): at 12 items in chunks of 2 plus
+// rewrites, a cycle could spend 6-12 Gemini calls; over 264 cycles/day that
+// exhausted the free daily request quota by early afternoon Israel time and
+// the feed went silent until the Pacific-midnight reset (diagnosed
+// 2026-12-30). 6/cycle is still a 72/hour ceiling, far above the genuinely
+// fresh flow, and quota pacing below spreads the budget into the evening.
+const MAX_NEW_PER_RUN = Number(process.env.MAX_NEW_PER_RUN || "6");
+// Self-imposed daily AI budgets (Pacific quota day). Gemini free tier is
+// roughly 500 requests/day on flash-lite (varies per project, not
+// guaranteed); 420 leaves headroom for the admin-AI workflow sharing the
+// same project. Groq free tokens/day (~100K) fits only ~15-20 of our
+// prompts, so Groq is an emergency lane for major stories only.
+const AI_DAILY_GEMINI_BUDGET = Number(process.env.AI_DAILY_GEMINI_BUDGET || "420");
+const AI_DAILY_GROQ_BUDGET = Number(process.env.AI_DAILY_GROQ_BUDGET || "18");
+const REWRITE_MAX_CHUNKS_PER_CYCLE = 2;
 const FEED_TIMEOUT_MS = Number(process.env.FEED_TIMEOUT_MS || "10000");
 const GEMINI_TIMEOUT_MS = Number(process.env.GEMINI_TIMEOUT_MS || "45000");
 const MAX_ARTICLE_AGE_MS = 7 * 24 * 60 * 60 * 1000;
@@ -77,6 +106,82 @@ const GEMINI_MODELS = [
   process.env.GEMINI_MODEL || "gemini-3.5-flash-lite",
   "gemini-3.8-flash",
 ];
+
+// ---------------------------------------------------------------------------
+// AI quota state: persisted in meta/aiQuota so a daily-quota 429 stops every
+// following cycle from re-burning attempts until the Pacific-midnight reset,
+// and so call counts pace the budget across the whole day. One read + at
+// most one write per cycle. No key rotation: one Gemini key, one Groq key,
+// provider fallback only.
+// ---------------------------------------------------------------------------
+const aiState = {
+  loaded: false,
+  dirty: false,
+  pacificDayKey: "",
+  geminiCallsToday: 0,
+  groqCallsToday: 0,
+  geminiCallsThisCycle: 0,
+  groqCallsThisCycle: 0,
+  // model -> ms timestamp until which it is daily-quota exhausted
+  geminiExhaustedUntilByModel: {},
+  groqExhaustedUntilMs: 0,
+  // in-memory minute-rate cooldowns (not persisted)
+  cooldownUntilByProvider: {},
+  lastQuotaReason: "",
+};
+
+async function loadAiQuotaState(db) {
+  aiState.pacificDayKey = pacificDayKey();
+  try {
+    const snap = await db.collection("meta").doc("aiQuota").get();
+    if (snap.exists) {
+      const d = snap.data() || {};
+      if (d.pacificDayKey === aiState.pacificDayKey) {
+        aiState.geminiCallsToday = Number(d.geminiCallsToday || 0);
+        aiState.groqCallsToday = Number(d.groqCallsToday || 0);
+        aiState.geminiExhaustedUntilByModel =
+          d.geminiExhaustedUntilByModel && typeof d.geminiExhaustedUntilByModel === "object"
+            ? d.geminiExhaustedUntilByModel
+            : {};
+        aiState.groqExhaustedUntilMs = Number(d.groqExhaustedUntilMs || 0);
+      }
+    }
+  } catch (err) {
+    console.warn(`⚠ Could not read meta/aiQuota: ${sanitizeErrorMessage(err)}`);
+  }
+  aiState.loaded = true;
+}
+
+async function saveAiQuotaState(db) {
+  if (!aiState.loaded || !aiState.dirty) return;
+  try {
+    await db.collection("meta").doc("aiQuota").set(
+      {
+        pacificDayKey: aiState.pacificDayKey,
+        geminiCallsToday: aiState.geminiCallsToday,
+        groqCallsToday: aiState.groqCallsToday,
+        geminiExhaustedUntilByModel: aiState.geminiExhaustedUntilByModel,
+        groqExhaustedUntilMs: aiState.groqExhaustedUntilMs,
+        lastQuotaReason: aiState.lastQuotaReason || "",
+        updatedAtMs: Date.now(),
+      },
+      { merge: true },
+    );
+    aiState.dirty = false;
+  } catch (err) {
+    console.warn(`⚠ Could not write meta/aiQuota: ${sanitizeErrorMessage(err)}`);
+  }
+}
+
+function geminiModelExhausted(model, nowMs = Date.now()) {
+  return Number(aiState.geminiExhaustedUntilByModel[model] || 0) > nowMs;
+}
+function allGeminiExhausted(nowMs = Date.now()) {
+  return GEMINI_MODELS.every((m) => geminiModelExhausted(m, nowMs));
+}
+function groqExhausted(nowMs = Date.now()) {
+  return aiState.groqExhaustedUntilMs > nowMs;
+}
 const FEEDS = [
   { name: "The Verge", url: "https://www.theverge.com/rss/index.xml", defaultCategory: "ai" },
   { name: "TechCrunch", url: "https://techcrunch.com/feed/", defaultCategory: "tools" },
@@ -99,7 +204,7 @@ const FEEDS = [
   { name: "Google News AI", url: "https://news.google.com/rss/search?q=artificial%20intelligence%20when%3A12h&hl=en-US&gl=US&ceid=US%3Aen", defaultCategory: "ai" },
   { name: "Google News Hebrew AI", url: "https://news.google.com/rss/search?q=%D7%91%D7%99%D7%A0%D7%94%20%D7%9E%D7%9C%D7%90%D7%9B%D7%95%D7%AA%D7%99%D7%AA%20when%3A12h&hl=he&gl=IL&ceid=IL%3Ahe", defaultCategory: "ai" },
   { name: "Google News Models", url: "https://news.google.com/rss/search?q=ChatGPT%20OR%20Gemini%20OR%20Claude%20OR%20Anthropic%20when%3A12h&hl=en-US&gl=US&ceid=US%3Aen", defaultCategory: "models" },
-  { name: "Microsoft AI", url: "https://blogs.microsoft.com/ai/feed/", defaultCategory: "models" },
+  { name: "Microsoft AI", url: "https://www.microsoft.com/en-us/ai/blog/feed/", defaultCategory: "models" },
   { name: "AWS Machine Learning", url: "https://aws.amazon.com/blogs/machine-learning/feed/", defaultCategory: "tools" },
   { name: "arXiv CS.AI", url: "https://export.arxiv.org/rss/cs.AI", defaultCategory: "models" },
   { name: "arXiv CS.CL", url: "https://export.arxiv.org/rss/cs.CL", defaultCategory: "models" },
@@ -305,7 +410,7 @@ function extractRssYouTubeVideo(item) {
   return { videoId, durationSec };
 }
 
-async function fetchImageCandidatesFromPage(pageUrl, timeoutMs = 6000) {
+async function fetchImageCandidatesFromPage(pageUrl, timeoutMs = 6000, context = null) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
@@ -322,7 +427,7 @@ async function fetchImageCandidatesFromPage(pageUrl, timeoutMs = 6000) {
     const ct = res.headers.get("content-type") || "";
     if (!ct.includes("text/html")) return [];
     const html = (await res.text()).slice(0, 350000);
-    return extractRankedImageCandidatesFromHtml(html, res.url || pageUrl);
+    return extractRankedImageCandidatesFromHtml(html, res.url || pageUrl, context);
   } catch {
     return [];
   } finally {
@@ -344,84 +449,26 @@ function decodeHtmlEntities(text) {
 }
 
 /**
- * Extract the publisher's own article text from HTML we already downloaded for
- * images. Without this the model only saw a <=700-char RSS snippet, which is
- * why articles came out short and generic no matter what the prompt asked.
+ * Article text extraction, fact cards and the completeness/promise gate live
+ * in ./article-depth.mjs (unit-tested). The old local extractor dropped
+ * short fact-bearing lines, stopped at the first </article>, and a short
+ * page teaser replaced richer RSS full text — all reasons articles came out
+ * thin and a headline could promise an answer the body never gave.
  */
-function extractArticleTextFromHtml(html) {
-  const source = String(html || "");
-  const blocks = [];
-
-  // 1) JSON-LD articleBody / description (cleanest when present)
-  for (const m of source.matchAll(/<script[^>]+type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi)) {
-    try {
-      const parsed = JSON.parse(m[1].trim());
-      const nodes = Array.isArray(parsed) ? parsed : [parsed, ...(parsed?.["@graph"] || [])];
-      for (const node of nodes) {
-        if (typeof node?.articleBody === "string" && node.articleBody.trim().length > 200) {
-          blocks.push(node.articleBody.trim());
-        } else if (typeof node?.description === "string" && node.description.trim().length > 80) {
-          blocks.push(node.description.trim());
-        }
-      }
-    } catch { /* ignore malformed JSON-LD */ }
-    if (blocks.join("\n").length > 6000) break;
-  }
-
-  // 2) Paragraphs/headings from <article>/<main>, boilerplate stripped
-  if (blocks.join("\n").length < 2500) {
-    let region = source;
-    const articleMatch = source.match(/<article[\s>][\s\S]*?<\/article>/i);
-    const mainMatch = source.match(/<main[\s>][\s\S]*?<\/main>/i);
-    if (articleMatch) region = articleMatch[0];
-    else if (mainMatch) region = mainMatch[0];
-    region = region
-      .replace(/<script[\s\S]*?<\/script>/gi, " ")
-      .replace(/<style[\s\S]*?<\/style>/gi, " ")
-      .replace(/<(nav|header|footer|aside|form|noscript|svg|button|select)[\s\S]*?<\/\1>/gi, " ");
-    const boilerplate = /subscribe|sign in|log in|cookie|advertisement|related (articles|stories)|read more|share this|follow us|all rights reserved|privacy policy|terms of (use|service)|הירשמו|התחברו|פרסומת|כתבות נוספות|קראו עוד|שתפו/i;
-    for (const m of region.matchAll(/<(h2|h3|p|li|blockquote)[^>]*>([\s\S]*?)<\/\1>/gi)) {
-      const text = decodeHtmlEntities(m[2].replace(/<[^>]+>/g, " "))
-        .replace(/\s+/g, " ")
-        .trim();
-      if (text.length < 40 || boilerplate.test(text)) continue;
-      blocks.push(/^h[23]$/.test(m[1].toLowerCase()) ? `## ${text}` : text);
-      if (blocks.join("\n\n").length > 13000) break;
-    }
-  }
-
-  const seen = new Set();
-  const unique = [];
-  for (const block of blocks) {
-    const key = block.toLowerCase().replace(/\s+/g, " ").slice(0, 160);
-    if (seen.has(key)) continue;
-    seen.add(key);
-    unique.push(block);
-  }
-  return unique.join("\n\n").slice(0, 14000);
-}
-
 function countWords(text) {
   return String(text || "").trim().split(/\s+/).filter(Boolean).length;
 }
 
-const GENERIC_AI_PHRASES = [
-  "בעולם המתפתח", "בעידן הדיגיטלי", "חשוב לציין", "לסיכום", "בנוסף לכך",
-  "יתרה מכך", "מהפכני", "פורץ דרך", "משנה את כללי המשחק", "צעד משמעותי קדימה",
-  "אין ספק ש", "בסופו של דבר", "כידוע", "לאחרונה,",
-];
-
 function assessArticleQuality(ai, item) {
-  const body = String(ai?.bodyMarkdown || "");
-  const words = countWords(body.replace(/[#>*_-]/g, " "));
-  const genericHits = GENERIC_AI_PHRASES.filter((phrase) => body.includes(phrase)).length;
-  const headings = (body.match(/^#{2,3}\s/gm) || []).length;
-  const materialChars = String(item?.articleText || item?.rawContentText || "").length;
-  const tooShort = materialChars >= 2500 && words < 380;
-  return { words, genericHits, headings, materialChars, needsRewrite: tooShort || genericHits >= 3 || (words >= 300 && headings < 2) };
+  const completeness = assessCompleteness(ai, item, item?.factCard || null);
+  return {
+    ...completeness,
+    tooShort: completeness.reasons.some((r) => r.includes("גוף קצר מדי")),
+    needsRewrite: completeness.needsRewrite,
+  };
 }
 
-async function fetchArticlePageMetadata(articleUrl) {
+async function fetchArticlePageMetadata(articleUrl, context = null) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 7500);
   try {
@@ -442,11 +489,11 @@ async function fetchArticlePageMetadata(articleUrl) {
     }
 
     // Read bounded chunk to stay fast & light while capturing JSON-LD and body <img>/srcset
-    const html = (await res.text()).slice(0, 180000);
+    const html = (await res.text()).slice(0, 350000);
     const effectiveBase = finalUrl || articleUrl;
-    const imageCandidates = extractRankedImageCandidatesFromHtml(html, effectiveBase);
-    const sameSiteLinks = extractSameSiteRelatedLinks(html, effectiveBase, 2);
-    const imageUrl = imageCandidates[0]?.url || "";
+    const imageCandidates = extractRankedImageCandidatesFromHtml(html, effectiveBase, context);
+    const sameSiteLinks = []; // Other-article images are never used for this story.
+    const imageUrl = imageCandidates.find((c) => c.relevanceAccepted)?.url || "";
 
     // Look ONLY for official embedded/linked YouTube video in the publisher's page
     const videoMetaPatterns = [
@@ -686,6 +733,7 @@ function validateArticleData(docData, nowMs = Date.now()) {
   const category = String(docData.category || "").trim();
   const publishedAtMs = Number(docData.publishedAtMs || 0);
   const imageUrl = normalizeHttpsImage(docData.imageUrl);
+  const isIllustration = docData.imageKind === "illustration" || docData.imageOrigin === "illustration";
 
   if (title.length < 6 || title.length > 180 || !hasHebrew(title)) {
     return { ok: false, reason: "invalid_hebrew_title" };
@@ -712,8 +760,17 @@ function validateArticleData(docData, nowMs = Date.now()) {
   ) {
     return { ok: false, reason: "invalid_published_date" };
   }
-  if (!imageUrl) {
+  if (!imageUrl && !(isIllustration && docData.imageIdentity)) {
     return { ok: false, reason: "invalid_image_url" };
+  }
+  if (!isIllustration && Number(docData.imageRelevanceScore || 0) < 42) {
+    return { ok: false, reason: "image_relevance_too_low" };
+  }
+  if (docData.completenessScore != null && Number(docData.completenessScore) < 55) {
+    return { ok: false, reason: "article_completeness_too_low" };
+  }
+  if (docData.promiseAnswered === false) {
+    return { ok: false, reason: "headline_promise_unanswered" };
   }
   return { ok: true, reason: null };
 }
@@ -1057,16 +1114,24 @@ async function runPeriodicMaintenance(db, cleanup, statsRef, nowMs, youtubeCatal
       }
     }
 
-    // Gradually enrich short legacy articles from their own source page.
-    // Only summary/body/terms/readTime change; comments, saves, images and
-    // identity are untouched. Max 2 per maintenance cycle to bound AI quota.
+    // Gradually enrich thin/incomplete articles from their own source page:
+    // legacy short bodies, low completeness scores, unanswered headline
+    // promises and bodyNeedsRepair flags. Title may change only to a modest
+    // title when the promised answer is not in the source. Comments, saves,
+    // images and identity are untouched. Max 2 per cycle to bound AI quota.
     let enriched = 0;
-    const shortDocs = kept
+    // Never spend the Groq emergency lane (or retry an exhausted Gemini)
+    // on enriching old articles; fresh news has priority for quota.
+    const shortDocs = (allGeminiExhausted() ? [] : kept)
       .filter((k) => {
         const d = k.data;
+        const thin =
+          (Number(d.bodyVersion || 0) < 3 && countWords(String(d.bodyMarkdown || "")) < 320) ||
+          d.bodyNeedsRepair === true ||
+          d.promiseAnswered === false ||
+          (Number(d.completenessScore || 100) < 70 && Number(d.completenessScore || 0) > 0);
         return (
-          Number(d.bodyVersion || 0) < 2 &&
-          countWords(String(d.bodyMarkdown || "")) < 320 &&
+          thin &&
           String(d.sourceUrl || "").startsWith("https://") &&
           nowMs - Number(d.bodyEnrichmentAttemptMs || 0) > 7 * 24 * 60 * 60 * 1000
         );
@@ -1075,9 +1140,16 @@ async function runPeriodicMaintenance(db, cleanup, statsRef, nowMs, youtubeCatal
       .slice(0, 2);
     for (const doc of shortDocs) {
       try {
-        const meta = await fetchArticlePageMetadata(doc.data.sourceUrl);
-        const articleText = meta.articleText || "";
-        if (articleText.length < 1400) {
+        const meta = await fetchArticlePageMetadata(doc.data.sourceUrl, {
+          title: doc.data.sourceTitle || doc.data.title || "",
+          translatedTitle: doc.data.title || "",
+          summary: doc.data.summary || "",
+          category: doc.data.category || "ai",
+          sourceName: doc.data.sourceName || "",
+          sourceUrl: doc.data.sourceUrl || "",
+        });
+        const articleText = mergeSourceTexts(meta.articleText, doc.data.summary || "");
+        if (articleText.length < 700) {
           await doc.ref.update({ bodyEnrichmentAttemptMs: nowMs });
           continue;
         }
@@ -1091,14 +1163,24 @@ async function runPeriodicMaintenance(db, cleanup, statsRef, nowMs, youtubeCatal
           sourceUrl: doc.data.sourceUrl,
           consensus: null,
         };
+        item.factCard = buildFactCard(item);
         const out = await callGeminiBatch([item]);
         const improved = await improveArticleQuality([item], out.results);
         const ai = improved.find((entry) => entry.index === 0);
         const newBody = sanitizeReaderAddressing(String(ai?.bodyMarkdown || "").trim()).slice(0, 12000);
         const oldWords = countWords(String(doc.data.bodyMarkdown || ""));
         const newWords = countWords(newBody.replace(/[#>*_-]/g, " "));
-        if (!ai || newWords < Math.max(320, oldWords + 80)) {
-          await doc.ref.update({ bodyEnrichmentAttemptMs: nowMs });
+        const completeness = ai ? assessCompleteness(ai, item, item.factCard) : null;
+        if (!ai || !completeness.publishable || newWords < Math.max(200, oldWords + 40)) {
+          await doc.ref.update({
+            bodyEnrichmentAttemptMs: nowMs,
+            bodyNeedsRepair: true,
+            completenessScore: completeness?.score ?? Number(doc.data.completenessScore || 0),
+            completenessReason: (completeness?.reasons || ["enrichment_failed"]).join("; ").slice(0, 300),
+            promiseAnswered: completeness?.promiseAnswered ?? doc.data.promiseAnswered ?? true,
+            sourceTextLength: completeness?.sourceTextLength ?? articleText.length,
+            factsCount: completeness?.factsCount ?? 0,
+          });
           continue;
         }
         const terms = Array.isArray(ai.terms)
@@ -1111,12 +1193,19 @@ async function runPeriodicMaintenance(db, cleanup, statsRef, nowMs, youtubeCatal
               }))
           : doc.data.terms || [];
         await doc.ref.update({
+          title: sanitizeReaderAddressing(String(ai.title || doc.data.title || "").trim()).slice(0, 180),
           summary: sanitizeReaderAddressing(String(ai.summary || doc.data.summary || "").trim()).slice(0, 300),
           bodyMarkdown: newBody,
           terms,
           readTimeMinutes: Math.max(1, Math.min(8, Math.ceil(newWords / 180))),
-          bodyVersion: 2,
+          bodyVersion: 3,
           bodyWordCount: newWords,
+          completenessScore: completeness.score,
+          completenessReason: completeness.reasons.join("; ").slice(0, 300),
+          promiseAnswered: completeness.promiseAnswered,
+          sourceTextLength: completeness.sourceTextLength,
+          factsCount: completeness.factsCount,
+          bodyNeedsRepair: completeness.score < 75,
           bodyEnrichedAtMs: nowMs,
         });
         enriched++;
@@ -1144,6 +1233,10 @@ async function runPeriodicMaintenance(db, cleanup, statsRef, nowMs, youtubeCatal
  * cursor for older articles) without touching title/summary/bodyMarkdown/comments.
  */
 async function runImageRegistryAndAudit(db, registry, health, { forceAudit = false } = {}) {
+  // Audit only on maintenance cycles (every 6h). Returning before the root
+  // read saves a Firestore read on every 5-minute cycle; the seed/audit
+  // state is re-checked on the next maintenance cycle.
+  if (!forceAudit) return;
   const rootRef = db.collection("meta").doc("imageRegistry");
   let rootData = {};
   try {
@@ -1216,7 +1309,14 @@ async function runImageRegistryAndAudit(db, registry, health, { forceAudit = fal
       timeoutMs: IMAGE_CHECK_TIMEOUT_MS,
       extractCandidatesForArticleFn: async (data) => {
         if (!data?.sourceUrl || !String(data.sourceUrl).startsWith("https://")) return [];
-        return await fetchImageCandidatesFromPage(data.sourceUrl, 6000);
+        return await fetchImageCandidatesFromPage(data.sourceUrl, 6000, {
+          title: data.sourceTitle || data.title || "",
+          translatedTitle: data.title || "",
+          summary: data.summary || "",
+          category: data.category || "ai",
+          sourceName: data.sourceName || "",
+          sourceUrl: data.sourceUrl || "",
+        });
       },
       applyPatchFn: async (item, patch) => {
         if (item?.ref && patch && Object.keys(patch).length > 0) {
@@ -1229,8 +1329,11 @@ async function runImageRegistryAndAudit(db, registry, health, { forceAudit = fal
     health.imageAuditDuplicates = stats.imageAuditDuplicates;
     health.imageAuditReplacedSource = stats.imageAuditReplacedSource;
     health.imageAuditReplacedFallback = stats.imageAuditReplacedFallback;
+    health.imageAuditReplacedIllustration = stats.imageAuditReplacedIllustration || 0;
+    health.imageAuditSuspectRelevance = stats.imageAuditSuspectRelevance || 0;
+    health.imageAuditMarkedNeedsRepair = stats.imageAuditMarkedNeedsRepair || 0;
     health.imageAuditRemaining = stats.imageAuditRemaining;
-    health.imagesBackfilled += stats.imageAuditReplacedSource + stats.imageAuditReplacedFallback;
+    health.imagesBackfilled += stats.imageAuditReplacedSource + stats.imageAuditReplacedFallback + (stats.imageAuditReplacedIllustration || 0);
 
     await rootRef.set(
       {
@@ -1240,6 +1343,9 @@ async function runImageRegistryAndAudit(db, registry, health, { forceAudit = fal
         lastAuditDuplicates: stats.imageAuditDuplicates,
         lastAuditReplacedSource: stats.imageAuditReplacedSource,
         lastAuditReplacedFallback: stats.imageAuditReplacedFallback,
+        lastAuditReplacedIllustration: stats.imageAuditReplacedIllustration || 0,
+        lastAuditSuspectRelevance: stats.imageAuditSuspectRelevance || 0,
+        lastAuditMarkedNeedsRepair: stats.imageAuditMarkedNeedsRepair || 0,
         lastAuditRemaining: stats.imageAuditRemaining,
         olderCursorMs: Number(rootData.olderCursorMs || 0),
         updatedAtMs: Date.now(),
@@ -1250,6 +1356,8 @@ async function runImageRegistryAndAudit(db, registry, health, { forceAudit = fal
     console.log(
       `Image audit: checked ${stats.imageAuditChecked}, dupes ${stats.imageAuditDuplicates}, ` +
         `replacedSource ${stats.imageAuditReplacedSource}, replacedFallback ${stats.imageAuditReplacedFallback}, ` +
+        `replacedIllustration ${stats.imageAuditReplacedIllustration || 0}, suspectRelevance ${stats.imageAuditSuspectRelevance || 0}, ` +
+        `markedNeedsRepair ${stats.imageAuditMarkedNeedsRepair || 0}, ` +
         `backfilledMeta ${stats.imageAuditBackfilledMeta}, remaining ${stats.imageAuditRemaining}.`
     );
   } catch (err) {
@@ -1450,14 +1558,15 @@ async function collectIndependentConsensusOpinions(item, allPool) {
 }
 
 function targetWordsForItem(item) {
-  const material = String(item.articleText || item.rawContentText || "").length;
+  const material = item.factCard?.sourceTextLength ||
+    mergeSourceTexts(item.articleText, item.rawContentText).length;
   if (material >= 6000) return "650-1000 מילים (כתבה חשובה: עד 1100)";
   if (material >= 3000) return "500-800 מילים";
   if (material >= 1400) return "400-650 מילים";
   return "250-450 מילים בלבד, ורק עובדות שיש בחומר; אם אין חומר, מבזק קצר ומדויק עדיף על מילוי מומצא";
 }
 
-function buildEditorialPrompt(items) {
+function buildEditorialPrompt(items, { sourceChars = 12000 } = {}) {
   const inputPayload = items.map((item, idx) => ({
     index: idx,
     sourceName: item.sourceName,
@@ -1466,7 +1575,8 @@ function buildEditorialPrompt(items) {
     snippet: String(item.rawSnippet || "").slice(0, 900),
     // Full publisher text extracted from the article page / RSS body. This is
     // the material for a rich article; the snippet alone was the old bottleneck.
-    sourceText: String(item.articleText || item.rawContentText || "").slice(0, 12000),
+    sourceText: mergeSourceTexts(item.articleText, item.rawContentText).slice(0, sourceChars),
+    factCard: item.factCard || buildFactCard(item),
     targetLength: targetWordsForItem(item),
     url: item.sourceUrl,
     consensusSourceCount: item.consensus?.independentSources?.length || 1,
@@ -1483,21 +1593,24 @@ function buildEditorialPrompt(items) {
 2. יחס מידע למקורו בתוך הכתבה: "לפי החברה", "החוקרים כתבו", "כך עולה מההכרזה", "לפי הדיווח". הפרד עובדה מפרשנות: פרשנות תיכתב כהערכה ("המשמעות היא...", "זה עשוי..."), לא כעובדה.
 3. אם פרט חשוב חסר בחומר, כתוב במפורש שהוא עדיין לא ידוע או לא פורסם. אל תמלא חללים בניחושים.
 4. אל תפנה לקורא בשם פרטי, אל תסביר שהטקסט נוצר או סוכם, ואל תטען שהיית במקום.
+4א. כרטיס העובדות (factCard) הוא חוזה הכתבה: אם factCard.promise=true ויש explicitAnswer, הפתיחה חייבת לומר מיד מה התשובה עצמה — שם המכשיר/הטכנולוגיה/ההחלטה, מי שאל או הכריז, איזה AI/גוף ענה, הנימוקים והציטוט המרכזי אם יש. אסור לכתוב "תשובה מעניינת/מפתיעה" בלי לומר מה היא. אם factCard.promise=true אבל explicitAnswer ריק, התשובה לא במקור: כתוב כותרת צנועה למה שידוע וציין במפורש שהתשובה המלאה לא פורסמה/לא ידועה; אל תבטיח תשובה ואל תמציא אותה.
+4ב. שמר בכתבה את המספרים, התאריכים, המחירים, השמות והציטוטים שב-factCard וב-sourceText. תרגום שמשמיט את הפרט המרכזי הוא כתבה דלה, גם אם היא ארוכה.
 
 כותרת ותקציר:
 5. title: כותרת חדשות מדויקת וחדה כמו באתר חדשות ישראלי, עד כ-90 תווים. בלי קליקבייט ריק ("לא תאמינו", "זה משנה הכול") ובלי הבטחה שהכתבה לא מקיימת.
-6. summary: שני משפטים שמושכים לקרוא ונותנים את העיקר, עד 260 תווים. לא לחזור על הכותרת במילים אחרות.
+6. summary: שני משפטים שמושכים לקרוא ונותנים את העיקר, עד 260 תווים. לא לחזור על הכותרת במילים אחרות, והגוף לא יפתח באותו ניסוח של התקציר.
 
 גוף הכתבה (bodyMarkdown):
 7. אורך לפי targetLength של כל כתבה. כתבה רגילה עם חומר: בערך 450-800 מילים. כתבה חשובה: 700-1100. מבזק קצר רק כשבאמת אין חומר.
 8. פתיחה (ליד) של 2-3 משפטים בלי כותרת משנה: מה החידוש, מי הכריז או מה קרה, ומה הפרט הכי מעניין. הפתיחה שונה בכל כתבה לפי הסיפור; אל תתחיל שתי כתבות באותה תבנית.
-9. אחרי הפתיחה, 3-5 כותרות משנה קצרות (###) שבחרת לפי הסיפור, למשל: מה בדיוק הוכרז / הפרטים החשובים / איך זה עובד / למה זה חשוב / למי זה משנה / מה עדיין לא ידוע / מה הצעד הבא. לא חובה להשתמש בכולן, ולא באותו סדר בכל כתבה.
+9. אחרי הפתיחה, 3-5 כותרות משנה קצרות (###) ספציפיות לסיפור: כל כותרת משנה מכילה שם, מספר או עובדה מהכתבה עצמה (למשל "79 דולר לעט, בלי מקלדת" ולא "הפרטים"). אסורות כותרות תבנית: "הפרטים", "הפרטים החשובים", "מה הלאה", "למה זה חשוב", "מה עדיין לא ידוע", "איך זה עובד", "למי זה משנה".
 10. בתוך הסעיפים: פרטים ומספרים מהמקור, רקע קצר שמסביר מאיפה זה בא, דוגמה מעשית אחת כשאפשר מהחומר, מגבלות ומה שעדיין לא ידוע, ומה צפוי בהמשך אם המקור אומר.
 11. פסקאות קצרות וקריאות (2-4 משפטים), משפטים מגוונים באורך, פעלים חזקים ומדויקים. רשימת תבליטים רק כשיש באמת רשימה (מחירים, תכונות, תאריכים), לא כתחליף לכתיבה.
 12. מונח טכני שמופיע בפעם הראשונה מוסבר במשפט קצר בתוך הכתבה, בלי לעצור את הזרימה.
 
 סגנון כתב חדשות, לא AI:
-13. אסורות קלישאות ותבניות של מודל שפה: "בעולם המתפתח", "בעידן הדיגיטלי", "חשוב לציין", "לסיכום", "בנוסף לכך" בתחילת כל פסקה, "יתרה מכך", "אין ספק ש", "בסופו של דבר", "מהפכני" או "פורץ דרך" בלי הוכחה מהמקור, ומבנה זהה בכל כתבה.
+13. אסורות קלישאות ותבניות של מודל שפה: "בעולם המתפתח", "בעידן הדיגיטלי", "חשוב לציין", "לסיכום", "בנוסף לכך" בתחילת כל פסקה, "יתרה מכך", "אין ספק ש", "בסופו של דבר", "ממשיכות לייצר כותרות", "מעלה מחדש את השאלות", "לשנות את פני הדברים", "פותח את הפתח", "מהלך חדש ובלתי צפוי", "שאלות נוקבות", "ההתרגשות סביב", "צעד נוסף לעולם", "רק הזמן יגיד", "נותר לראות", "מהפכני" או "פורץ דרך" בלי הוכחה מהמקור, ומבנה זהה בכל כתבה.
+13א. כותרת בנויה כרשת חדשות: מי עשה מה, עם הפרט המספרי אם יש. בלי כותרת שאלה אלא אם הכתבה עונה עליה מיד, ובלי סופרלטיבים ("מרשים", "מדהים", "חריג") במקום עובדה. הפתיחה מתחילה בעובדה החשובה ביותר, לא ברקע כללי ולא בחזרה על התקציר.
 14. עברית עיתונאית טבעית: מילים פשוטות, בלי תרגום מילולי מאנגלית, בלי סופרלטיבים ריקים. שם של מוצר/מודל/חברה נשאר באנגלית כפי שהוא.
 15. אל תסיים בפסקת סיכום גנרית. הסיום הוא הפרט האחרון החשוב: מגבלה, שאלה פתוחה, או הצעד הבא.
 
@@ -1532,30 +1645,28 @@ function buildEditorialPrompt(items) {
 ${JSON.stringify(inputPayload, null, 2)}`;
 }
 
-function buildRewritePrompt(entries) {
+function buildRewritePrompt(entries, { sourceChars = 12000, draftChars = 6000 } = {}) {
   const payload = entries.map((entry, idx) => ({
     index: idx,
     sourceName: entry.item.sourceName,
     title: entry.item.rawTitle,
     snippet: String(entry.item.rawSnippet || "").slice(0, 900),
-    sourceText: String(entry.item.articleText || entry.item.rawContentText || "").slice(0, 12000),
+    sourceText: mergeSourceTexts(entry.item.articleText, entry.item.rawContentText).slice(0, sourceChars),
+    factCard: entry.item.factCard || buildFactCard(entry.item),
     targetLength: targetWordsForItem(entry.item),
     url: entry.item.sourceUrl,
     currentDraft: {
       title: entry.ai.title || "",
       summary: entry.ai.summary || "",
-      bodyMarkdown: String(entry.ai.bodyMarkdown || "").slice(0, 6000),
+      bodyMarkdown: String(entry.ai.bodyMarkdown || "").slice(0, draftChars),
     },
-    problems: entry.quality.tooShort
-      ? "הטיוטה קצרה מדי ביחס לחומר המקור"
-      : entry.quality.genericHits >= 3
-        ? "הטיוטה מלאה בקלישאות של מודל שפה ונשמעת גנרית"
-        : "לטיוטה חסרות כותרות משנה ומבנה של כתבת חדשות",
+    problems: (entry.quality.reasons || []).join("; ") ||
+      "הטיוטה קצרה/גנרית או חסרת מבנה של כתבת חדשות",
   }));
   return `אתה כתב חדשות טכנולוגיה ותיק. הטיוטות הבאות נדחו בעריכה כי הן קצרות או נשמעות כמו טקסט של מודל שפה. כתוב כל אחת מחדש ככתבת חדשות עברית מלאה, רק מהעובדות ב-sourceText ובתקציר, בלי להמציא מספרים או ציטוטים.
-אורך לפי targetLength. פתיחה חדה בלי כותרת משנה, אחריה 3-5 כותרות משנה (###) לפי הסיפור: מה הוכרז, הפרטים, למה זה חשוב, למי זה משנה, מה עדיין לא ידוע, מה הלאה.
+אורך לפי targetLength. תקן במפורש כל בעיה ב-problems. אם factCard.promise=true ויש explicitAnswer, הפתיחה חייבת לומר מה התשובה עצמה, מי שאל/הכריז, איזה AI ענה, הנימוקים והציטוט; אסור "תשובה מעניינת" בלי התשובה. אם explicitAnswer ריק, כותרת צנועה וציון מפורש שהתשובה לא פורסמה. שמר מספרים/תאריכים/מחירים/שמות/ציטוטים מה-factCard. פתיחה חדה בלי כותרת משנה, אחריה 3-5 כותרות משנה (###) לפי הסיפור: מה הוכרז, הפרטים, למה זה חשוב, למי זה משנה, מה עדיין לא ידוע, מה הלאה.
 יחס למקור ("לפי החברה", "החוקרים כתבו"), הפרד עובדה מפרשנות, פסקאות קצרות, פעלים חזקים.
-אסור: "בעולם המתפתח", "חשוב לציין", "לסיכום", "בנוסף לכך", "מהפכני/פורץ דרך" בלי הוכחה, פנייה לקורא בשם, הסבר שהטקסט נוצר או סוכם, סיום גנרי.
+אסור: "בעולם המתפתח", "חשוב לציין", "לסיכום", "בנוסף לכך", "ממשיכות לייצר כותרות", "מעלה מחדש את השאלות", "לשנות את פני הדברים", "פותח את הפתח", "רק הזמן יגיד", "נותר לראות", "מהפכני/פורץ דרך" בלי הוכחה, פנייה לקורא בשם, הסבר שהטקסט נוצר או סוכם, סיום גנרי, פתיחה שחוזרת על התקציר, וכותרות משנה מתבנית ("הפרטים", "מה הלאה", "למה זה חשוב") — כל כותרת משנה ספציפית לסיפור עם שם או מספר.
 החזר מערך JSON בלבד באותה סכמה: index, title, summary (עד 260 תווים), bodyMarkdown, category, importance, readTimeMinutes, isNewModel, isNewTool, isResearch, isBeautiful, opinionSummary, opinionSentiment, opinionSources, terms. שמור category/importance/דגלים מהטיוטה אם הם נכונים, ו-opinion ריק אם לא היה קונצנזוס.
 
 הטיוטות והחומר:
@@ -1566,82 +1677,114 @@ async function callGroqBatch(items, prompt) {
   if (!GROQ_API_KEY) {
     throw new Error("GROQ_API_KEY is not configured.");
   }
-  const groqPrompt = `${prompt}\n\nחשוב לפורמט JSON: החזר אובייקט JSON יחיד בלבד בצורה {"articles": [ ... ]} שבו המערך articles מכיל את כל הכתבות לפי הסכמה שלמעלה.`;
-  for (let attempt = 1; attempt <= 2; attempt++) {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), GROQ_TIMEOUT_MS);
-    try {
-      const res = await fetch("https://api.groq.com/openai/v1/chat/completions", {
-        method: "POST",
-        signal: controller.signal,
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${GROQ_API_KEY}`,
-        },
-        body: JSON.stringify({
-          model: GROQ_MODEL,
-          temperature: 0.35,
-          max_tokens: 8192,
-          response_format: { type: "json_object" },
-          messages: [
-            {
-              role: "system",
-              content:
-                "You are a careful Hebrew tech news editor. Return valid JSON only matching {\"articles\": [...]}. Do not invent facts.",
-            },
-            { role: "user", content: groqPrompt },
-          ],
-        }),
-      });
-      if (res.status === 429 || res.status === 503) {
-        const waitMs = attempt * 4000;
-        console.warn(`Groq ${GROQ_MODEL} returned ${res.status}, retrying in ${waitMs}ms...`);
-        await new Promise((r) => setTimeout(r, waitMs));
-        continue;
-      }
-      if (!res.ok) {
-        const errText = await res.text();
-        throw new Error(`HTTP ${res.status}: ${sanitizeErrorMessage(errText)}`);
-      }
-      const data = await res.json();
-      const rawText = data?.choices?.[0]?.message?.content || "";
-      if (!rawText) throw new Error("Empty Groq response");
-      const trimmed = rawText
-        .replace(/^```json\s*/i, "")
-        .replace(/^```\s*/i, "")
-        .replace(/```\s*$/i, "")
-        .trim();
-      const parsedObj = JSON.parse(trimmed);
-      const articlesArray = Array.isArray(parsedObj)
-        ? parsedObj
-        : Array.isArray(parsedObj?.articles)
-          ? parsedObj.articles
-          : null;
-      if (!Array.isArray(articlesArray)) {
-        throw new Error("Groq JSON output did not contain an articles array");
-      }
-      return { results: articlesArray, modelUsed: GROQ_MODEL, providerUsed: "groq" };
-    } catch (err) {
-      console.warn(`Groq attempt ${attempt} failed: ${sanitizeErrorMessage(err)}`);
-      if (attempt === 2) throw err;
-      await new Promise((r) => setTimeout(r, attempt * 2500));
-    } finally {
-      clearTimeout(timer);
-    }
+  if (groqExhausted()) {
+    throw new Error("Groq daily quota exhausted (circuit breaker); skipping until Pacific reset.");
   }
-  throw new Error("Groq fallback failed.");
+  if (aiState.groqCallsToday >= AI_DAILY_GROQ_BUDGET) {
+    throw new Error(`Groq daily budget spent (${aiState.groqCallsToday}/${AI_DAILY_GROQ_BUDGET}); skipping.`);
+  }
+  const groqPrompt = `${prompt}\n\nחשוב לפורמט JSON: החזר אובייקט JSON יחיד בלבד בצורה {"articles": [ ... ]} שבו המערך articles מכיל את כל הכתבות לפי הסכמה שלמעלה.`;
+  // ONE attempt only. A 429 here is quota, not a transient error: retrying
+  // burns the tiny free tokens/day budget and delays the cycle. The prompt
+  // passed in is already trimmed for Groq's per-minute token limit, and
+  // max_tokens is capped so input+output stays under it.
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), GROQ_TIMEOUT_MS);
+  aiState.groqCallsToday++;
+  aiState.groqCallsThisCycle++;
+  aiState.dirty = true;
+  try {
+    const res = await fetch("https://api.groq.com/openai/v1/chat/completions", {
+      method: "POST",
+      signal: controller.signal,
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${GROQ_API_KEY}`,
+      },
+      body: JSON.stringify({
+        model: GROQ_MODEL,
+        ...(GROQ_MODEL.startsWith("openai/gpt-oss") ? { reasoning_effort: "low" } : {}),
+        temperature: 0.35,
+        max_tokens: 3500,
+        response_format: { type: "json_object" },
+        messages: [
+          {
+            role: "system",
+            content:
+              "You are a careful Hebrew tech news editor. Return valid JSON only matching {\"articles\": [...]}. Do not invent facts.",
+          },
+          { role: "user", content: groqPrompt },
+        ],
+      }),
+    });
+    if (res.status === 429) {
+      const errText = await res.text().catch(() => "");
+      const kind = classify429(errText);
+      if (kind === "daily" || kind === "unknown") {
+        // Groq free tokens/day is the binding limit for our prompt size;
+        // treat an unclassified 429 as daily exhaustion rather than
+        // hammering it every 5 minutes.
+        aiState.groqExhaustedUntilMs = nextPacificMidnightMs();
+        aiState.lastQuotaReason = `groq_429_${kind}`;
+        aiState.dirty = true;
+      } else {
+        aiState.cooldownUntilByProvider.groq =
+          Date.now() + Math.max(60_000, parseRetryDelayMs(errText, res.headers));
+      }
+      throw new Error(`Groq HTTP 429 (${kind} quota/rate limit)`);
+    }
+    if (!res.ok) {
+      const errText = await res.text();
+      throw new Error(`HTTP ${res.status}: ${sanitizeErrorMessage(errText)}`);
+    }
+    const data = await res.json();
+    const rawText = data?.choices?.[0]?.message?.content || "";
+    if (!rawText) throw new Error("Empty Groq response");
+    const trimmed = rawText
+      .replace(/^```json\s*/i, "")
+      .replace(/^```\s*/i, "")
+      .replace(/```\s*$/i, "")
+      .trim();
+    const parsedObj = JSON.parse(trimmed);
+    const articlesArray = Array.isArray(parsedObj)
+      ? parsedObj
+      : Array.isArray(parsedObj?.articles)
+        ? parsedObj.articles
+        : null;
+    if (!Array.isArray(articlesArray)) {
+      throw new Error("Groq JSON output did not contain an articles array");
+    }
+    return { results: articlesArray, modelUsed: GROQ_MODEL, providerUsed: "groq" };
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
-async function callAiBatchOnce(items, prompt) {
+async function callAiBatchOnce(items, prompt, groqPrompt = null) {
   let lastGeminiError = null;
 
   for (const model of GEMINI_MODELS) {
-    for (let attempt = 1; attempt <= 3; attempt++) {
+    if (geminiModelExhausted(model)) {
+      console.warn(`Gemini ${model} daily quota exhausted (circuit breaker); skipping until Pacific reset.`);
+      continue;
+    }
+    if (Number(aiState.cooldownUntilByProvider[model] || 0) > Date.now()) {
+      console.warn(`Gemini ${model} in minute-rate cooldown; skipping this cycle.`);
+      continue;
+    }
+    // At most 2 attempts, and the second only after a transient 503.
+    // A 429 is quota: never retry it in a loop (the old 3-attempts-per-model
+    // loop could burn 6 Gemini + 2 Groq requests per chunk, and failed
+    // requests still count against the daily quota).
+    for (let attempt = 1; attempt <= 2; attempt++) {
       try {
         const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(GEMINI_API_KEY)}`;
         const controller = new AbortController();
         const timer = setTimeout(() => controller.abort(), GEMINI_TIMEOUT_MS);
         let res;
+        aiState.geminiCallsToday++;
+        aiState.geminiCallsThisCycle++;
+        aiState.dirty = true;
         try {
           res = await fetch(endpoint, {
             method: "POST",
@@ -1660,10 +1803,25 @@ async function callAiBatchOnce(items, prompt) {
           clearTimeout(timer);
         }
 
-        if (res.status === 429 || res.status === 503) {
-          const waitMs = attempt * 4000;
-          console.warn(`Gemini ${model} returned ${res.status}, retrying in ${waitMs}ms...`);
-          await new Promise((r) => setTimeout(r, waitMs));
+        if (res.status === 429) {
+          const errText = await res.text().catch(() => "");
+          const kind = classify429(errText);
+          if (kind === "daily" || kind === "unknown") {
+            aiState.geminiExhaustedUntilByModel[model] = nextPacificMidnightMs();
+            aiState.lastQuotaReason = `gemini_429_${kind}:${model}`;
+            aiState.dirty = true;
+            console.warn(`Gemini ${model} returned 429 (${kind} quota); circuit breaker on until Pacific reset.`);
+          } else {
+            aiState.cooldownUntilByProvider[model] =
+              Date.now() + Math.max(60_000, parseRetryDelayMs(errText, res.headers));
+            console.warn(`Gemini ${model} returned 429 (minute rate); cooling down, no retry this cycle.`);
+          }
+          lastGeminiError = new Error(`Gemini ${model} HTTP 429 (${kind} quota/rate limit)`);
+          break;
+        }
+        if (res.status === 503 && attempt === 1) {
+          console.warn(`Gemini ${model} returned 503, one retry in 4s...`);
+          await new Promise((r) => setTimeout(r, 4000));
           continue;
         }
         if (res.status === 404) {
@@ -1685,16 +1843,16 @@ async function callAiBatchOnce(items, prompt) {
       } catch (err) {
         lastGeminiError = err;
         console.warn(`Attempt ${attempt} on ${model} failed: ${sanitizeErrorMessage(err)}`);
-        if (attempt === 3) break;
-        await new Promise((r) => setTimeout(r, attempt * 2500));
+        break;
       }
     }
   }
 
-  // Optional backup provider: Groq (ONLY if GROQ_API_KEY secret is set)
+  // Optional backup provider: Groq (ONLY if GROQ_API_KEY secret is set).
+  // Uses the trimmed prompt when provided (Groq free TPM/TPD limits).
   if (GROQ_API_KEY) {
-    console.warn("All Gemini models failed; falling back to Groq backup API...");
-    return await callGroqBatch(items, prompt);
+    console.warn("All Gemini models unavailable; falling back to Groq backup API...");
+    return await callGroqBatch(items, groqPrompt || prompt);
   }
 
   throw lastGeminiError || new Error("All Gemini models failed for batch processing.");
@@ -1716,7 +1874,11 @@ async function callGeminiBatch(items) {
   async function worker() {
     while (cursor < chunks.length) {
       const chunk = chunks[cursor++];
-      const out = await callAiBatchOnce(chunk.items, buildEditorialPrompt(chunk.items));
+      const out = await callAiBatchOnce(
+        chunk.items,
+        buildEditorialPrompt(chunk.items),
+        buildEditorialPrompt(chunk.items, { sourceChars: 3500 }),
+      );
       modelUsed = out.modelUsed || modelUsed;
       providerUsed = out.providerUsed || providerUsed;
       for (const entry of out.results || []) {
@@ -1730,7 +1892,10 @@ async function callGeminiBatch(items) {
   return { results, modelUsed, providerUsed };
 }
 
-/** One rewrite pass for drafts that are too short for their material or generic. */
+/** One rewrite pass for drafts that fail completeness (promise unanswered,
+ * missing facts, too short for their material, generic, invented numbers).
+ * Chunked by 2: a single 8192-token response cannot hold many long Hebrew
+ * articles, which itself truncated rewrites into thin teasers. */
 async function improveArticleQuality(items, aiResults) {
   const byIndex = new Map();
   for (const entry of aiResults || []) {
@@ -1740,35 +1905,52 @@ async function improveArticleQuality(items, aiResults) {
   items.forEach((item, idx) => {
     const ai = byIndex.get(idx);
     if (!ai) return;
+    if (!item.factCard) item.factCard = buildFactCard(item);
     const quality = assessArticleQuality(ai, item);
-    quality.tooShort = quality.materialChars >= 2500 && quality.words < 380;
-    if (quality.needsRewrite) weak.push({ item, ai, quality, originalIndex: idx });
+    // Quota: rewrite ONLY drafts that cannot publish at all. A publishable
+    // draft scoring 55-74 used to burn a second full AI call per chunk;
+    // that rewrite traffic was a large share of the daily quota burn.
+    if (!quality.publishable) weak.push({ item, ai, quality, originalIndex: idx });
   });
   if (weak.length === 0) return aiResults;
-  console.log(`Quality gate: rewriting ${weak.length} short/generic draft(s) once in newsroom style.`);
-  try {
-    const rewritten = await callAiBatchOnce(
-      weak.map((w) => w.item),
-      buildRewritePrompt(weak),
-    );
-    for (const entry of rewritten.results || []) {
-      if (typeof entry?.index !== "number") continue;
-      const target = weak[entry.index];
-      if (!target) continue;
-      const before = assessArticleQuality(target.ai, target.item);
-      const after = assessArticleQuality(entry, target.item);
-      const better =
-        after.words > before.words + 60 ||
-        (after.genericHits < before.genericHits && after.words >= before.words - 40);
-      if (better) {
-        byIndex.set(target.originalIndex, { ...entry, index: target.originalIndex });
-        console.log(
-          `✓ Rewrite accepted: ${before.words} -> ${after.words} words, generic ${before.genericHits} -> ${after.genericHits}.`,
-        );
+  console.log(`Completeness gate: rewriting ${weak.length} thin/incomplete draft(s) once with fact cards.`);
+  const rewriteChunks = Math.min(
+    Math.ceil(weak.length / 2),
+    REWRITE_MAX_CHUNKS_PER_CYCLE,
+  );
+  for (let c = 0; c < rewriteChunks; c++) {
+    const chunk = weak.slice(c * 2, c * 2 + 2);
+    try {
+      const rewritten = await callAiBatchOnce(
+        chunk.map((w) => w.item),
+        buildRewritePrompt(chunk),
+        buildRewritePrompt(chunk, { sourceChars: 3500, draftChars: 2500 }),
+      );
+      for (const entry of rewritten.results || []) {
+        if (typeof entry?.index !== "number") continue;
+        const target = chunk[entry.index];
+        if (!target) continue;
+        const before = target.quality;
+        const after = assessArticleQuality(entry, target.item);
+        const better =
+          (after.publishable && !before.publishable) ||
+          after.score > before.score + 5 ||
+          (after.promiseAnswered && !before.promiseAnswered);
+        if (better) {
+          byIndex.set(target.originalIndex, { ...entry, index: target.originalIndex });
+          console.log(
+            `✓ Rewrite accepted: completeness ${before.score} -> ${after.score}, ` +
+            `promiseAnswered ${before.promiseAnswered} -> ${after.promiseAnswered}, ${before.words} -> ${after.words} words.`,
+          );
+        } else {
+          console.log(
+            `↷ Rewrite not better (completeness ${before.score} -> ${after.score}); keeping draft for final gate.`,
+          );
+        }
       }
+    } catch (err) {
+      console.warn(`Completeness rewrite failed, keeping original drafts for final gate: ${sanitizeErrorMessage(err)}`);
     }
-  } catch (err) {
-    console.warn(`Quality rewrite failed, keeping original drafts: ${sanitizeErrorMessage(err)}`);
   }
   return [...byIndex.values()];
 }
@@ -1783,6 +1965,7 @@ async function main() {
     getIsraelDateParts(new Date(runStartMs));
   const healthRef = db.collection("meta").doc("health");
   const statsRef = db.collection("meta").doc(`notif_stats_${runDateKey}`);
+  await loadAiQuotaState(db);
 
   let prevMaintenanceAtMs = 0;
   try {
@@ -1809,6 +1992,9 @@ async function main() {
     imageAuditDuplicates: 0,
     imageAuditReplacedSource: 0,
     imageAuditReplacedFallback: 0,
+    imageAuditReplacedIllustration: 0,
+    imageAuditSuspectRelevance: 0,
+    imageAuditMarkedNeedsRepair: 0,
     imageAuditRemaining: 0,
     fieldsRepaired: 0,
     duplicatesPrevented: 0,
@@ -1818,6 +2004,12 @@ async function main() {
     groqConfigured: Boolean(GROQ_API_KEY),
     sentToday: 0,
     dailyPushLimit: DEFAULT_DAILY_PUSH_LIMIT,
+    savedZeroReason: "",
+    aiQuotaMode: "",
+    geminiCallsToday: aiState.geminiCallsToday,
+    groqCallsToday: aiState.groqCallsToday,
+    geminiCallsThisCycle: 0,
+    groqCallsThisCycle: 0,
     lastMaintenanceAtMs: prevMaintenanceAtMs,
     recentErrors: [],
   };
@@ -1866,10 +2058,14 @@ async function main() {
     const fetched = [];
     const nowMs = Date.now();
 
-    for (const feed of FEEDS) {
+    // Fetch feeds in parallel (bounded pool): sequentially, 29 feeds with a
+    // 10s timeout each could consume the whole 5-minute cycle before a
+    // single article published, which starved the feed of fresh stories.
+    async function fetchFeedCandidates(feed) {
+      const items = [];
       try {
         const parsed = await fetchAndParseFeed(feed);
-        const topItems = (parsed.items || []).slice(0, 10);
+        const topItems = (parsed.items || []).slice(0, 15);
         for (const item of topItems) {
           const rawLink = item.link || item.guid || "";
           const sourceUrl = normalizeUrl(rawLink);
@@ -1898,8 +2094,14 @@ async function main() {
           if (publishedAtMs > nowMs + 24 * 60 * 60 * 1000) continue;
           if (publishedAtMs > nowMs + MAX_FUTURE_SKEW_MS) publishedAtMs = nowMs;
 
-          const rssImageCandidates = extractRssImageCandidates(item, sourceUrl);
-          const rssImageUrl = rssImageCandidates[0]?.url || "";
+          const rssImageCandidates = extractRssImageCandidates(item, sourceUrl, {
+            title: rawTitle,
+            summary: rawSnippet,
+            category: feed.defaultCategory,
+            sourceName,
+            sourceUrl,
+          });
+          const rssImageUrl = rssImageCandidates.find((c) => c.relevanceAccepted)?.url || "";
           const rssYt = extractRssYouTubeVideo(item);
           const candidateObj = {
             id: docIdForUrl(sourceUrl),
@@ -1918,19 +2120,38 @@ async function main() {
             publishedAtMs,
           };
           candidateObj.fp = buildStoryFingerprint(candidateObj);
-          fetched.push(candidateObj);
+          items.push(candidateObj);
         }
-        health.healthyFeeds++;
-        console.log(`✓ Feed ${feed.name}: scanned`);
+        return items;
       } catch (err) {
-        health.failedFeeds++;
-        if (health.failedFeedNames.length < FEEDS.length) {
-          health.failedFeedNames.push(feed.name);
-        }
-        const safeErr = sanitizeErrorMessage(err);
-        pushError(`feed(${feed.name}): ${safeErr}`);
-        console.warn(`⚠ Feed ${feed.name} failed: ${safeErr}`);
+        err.feedName = feed.name;
+        throw err;
       }
+    }
+    {
+      let feedCursor = 0;
+      async function feedWorker() {
+        while (feedCursor < FEEDS.length) {
+          const feed = FEEDS[feedCursor++];
+          try {
+            const items = await fetchFeedCandidates(feed);
+            fetched.push(...items);
+            health.healthyFeeds++;
+            console.log(`✓ Feed ${feed.name}: scanned (${items.length} candidates)`);
+          } catch (err) {
+            health.failedFeeds++;
+            if (health.failedFeedNames.length < FEEDS.length) {
+              health.failedFeedNames.push(feed.name);
+            }
+            const safeErr = sanitizeErrorMessage(err);
+            pushError(`feed(${feed.name}): ${safeErr}`);
+            console.warn(`⚠ Feed ${feed.name} failed: ${safeErr}`);
+          }
+        }
+      }
+      await Promise.all(
+        Array.from({ length: Math.min(8, FEEDS.length) }, () => feedWorker()),
+      );
     }
 
     if (health.failedFeeds === FEEDS.length) {
@@ -1970,7 +2191,14 @@ async function main() {
 
     // Re-sort genuinely unique candidates newest-first and resolve any remaining Google News wrapper URLs
     runUnique.sort((a, b) => b.publishedAtMs - a.publishedAtMs);
-    const candidateShortlist = runUnique.slice(0, MAX_NEW_PER_RUN * 2);
+    // Diverse shortlist with backfill headroom: gates below (redirect dedup,
+    // completeness, image relevance) legitimately drop candidates, and a
+    // pure newest-first list let one aggregator flood every slot.
+    const candidateShortlist = selectDiverseCandidates(
+      runUnique,
+      MAX_NEW_PER_RUN * 3,
+      6,
+    );
     await Promise.all(
       candidateShortlist.map(async (item) => {
         if (item.sourceUrl.includes("news.google.com")) {
@@ -1984,25 +2212,78 @@ async function main() {
       })
     );
 
-    // Re-verify uniqueness after resolving Google News redirects; MAX_NEW_PER_RUN=8 is a CEILING, never a target!
-    const newItems = [];
+    // Re-verify uniqueness after resolving Google News redirects;
+    // MAX_NEW_PER_RUN is a CEILING, never a target! Selection is diverse
+    // (max 3 per source in the first pass) so the lead and feed actually
+    // change instead of repeating one outlet's cluster.
+    const eligibleItems = [];
     for (const item of candidateShortlist) {
       const dupKnown =
         cleanup.knownIds.has(item.id) ||
         cleanup.recentFingerprints.some((knownFp) => isSameStory(item.fp, knownFp)) ||
-        newItems.some((picked) => isSameStory(item.fp, picked.fp));
+        eligibleItems.some((picked) => isSameStory(item.fp, picked.fp));
       if (dupKnown) {
         health.duplicatesPrevented++;
         continue;
       }
-      newItems.push(item);
-      if (newItems.length >= MAX_NEW_PER_RUN) break;
+      eligibleItems.push(item);
     }
+    const newItems = selectDiverseCandidates(eligibleItems, MAX_NEW_PER_RUN, 3);
 
     console.log(
       `Quality gate: selected ${newItems.length}/${MAX_NEW_PER_RUN} genuinely fresh & unique articles ` +
         `(prevented ${health.duplicatesPrevented} duplicates before AI; zero quota padding).`
     );
+
+    // Quota pacing: spread the free daily AI budget across the Pacific
+    // quota day so the evening still publishes. When paced/emergency,
+    // major stories (new model/tool) go first.
+    const quotaCap = cycleItemCap({
+      nowMs: Date.now(),
+      baseCap: MAX_NEW_PER_RUN,
+      geminiCallsToday: aiState.geminiCallsToday,
+      dailyBudget: AI_DAILY_GEMINI_BUDGET,
+      geminiExhausted: allGeminiExhausted(),
+      groqAvailable: Boolean(GROQ_API_KEY) && !groqExhausted(),
+      groqCallsToday: aiState.groqCallsToday,
+      groqDailyBudget: AI_DAILY_GROQ_BUDGET,
+    });
+    health.aiQuotaMode = quotaCap.mode;
+    if (quotaCap.cap === 0 && newItems.length > 0) {
+      health.status = "degraded";
+      health.savedZeroReason = quotaCap.reason;
+      pushError(`quota: ${quotaCap.reason}`);
+      console.warn(
+        `saved=0 reason=${quotaCap.reason} geminiCallsToday=${aiState.geminiCallsToday} ` +
+          `groqCallsToday=${aiState.groqCallsToday} pacificDay=${aiState.pacificDayKey}; ` +
+          `skipping AI this cycle, articles stay fresh for the next cycle/reset.`,
+      );
+      return;
+    }
+    if (quotaCap.cap < newItems.length) {
+      const priorityScore = (item) => {
+        const flags = classifyArticleFlagsHeuristic({
+          title: item.rawTitle,
+          summary: item.rawSnippet,
+          category: item.defaultCategory,
+        });
+        return (
+          (flags.isNewModel ? 45 : 0) +
+          (flags.isNewTool ? 25 : 0) +
+          (flags.isResearch ? 12 : 0) +
+          (flags.isBeautiful ? 6 : 0)
+        );
+      };
+      newItems.sort(
+        (a, b) => priorityScore(b) - priorityScore(a) || b.publishedAtMs - a.publishedAtMs,
+      );
+      console.log(
+        `Quota pacing (${quotaCap.mode}): processing top ${quotaCap.cap}/${newItems.length} ` +
+          `items this cycle (geminiCallsToday=${aiState.geminiCallsToday}` +
+          `${quotaCap.allowed ? `, allowedByNow=${quotaCap.allowed}` : ""}).`,
+      );
+      newItems.length = quotaCap.cap;
+    }
 
     // Read current daily push counter for health reporting
     const statsSnapInitial = await statsRef.get().catch((err) => {
@@ -2017,7 +2298,8 @@ async function main() {
     health.sentToday = sentToday;
 
     if (newItems.length === 0) {
-      console.log("No genuinely fresh unique AI/tech articles found this run (0 published, no padding). Done.");
+      health.savedZeroReason = "no_fresh_unique";
+      console.log("saved=0 reason=no_fresh_unique (no genuinely fresh unique articles; no padding). Done.");
       return;
     }
 
@@ -2026,7 +2308,13 @@ async function main() {
     await Promise.all(
       newItems.map(async (item) => {
         const [pageMeta, consensus] = await Promise.all([
-          fetchArticlePageMetadata(item.sourceUrl),
+          fetchArticlePageMetadata(item.sourceUrl, {
+            title: item.rawTitle,
+            summary: item.rawSnippet,
+            category: item.defaultCategory,
+            sourceName: item.sourceName,
+            sourceUrl: item.sourceUrl,
+          }),
           collectIndependentConsensusOpinions(item, fetched),
         ]);
         if (pageMeta.finalUrl && pageMeta.finalUrl !== item.sourceUrl && !pageMeta.finalUrl.includes("news.google.com")) {
@@ -2040,11 +2328,14 @@ async function main() {
         ];
         item.imageCandidates = combinedCandidates;
         item.sameSiteLinks = Array.isArray(pageMeta.sameSiteLinks) ? pageMeta.sameSiteLinks : [];
-        item.imageUrl = combinedCandidates[0]?.url || "";
+        item.imageUrl = combinedCandidates.find((c) => c.relevanceAccepted)?.url || "";
         item.imageKey = normalizeImageKey(item.imageUrl);
         item.imageCredit = item.imageUrl ? `תמונה: ${item.sourceName}` : "";
         item.consensus = consensus;
-        item.articleText = pageMeta.articleText || item.rawContentText || "";
+        // Merge, never replace: a short page teaser must not discard a rich
+        // RSS content:encoded body (a root cause of thin articles).
+        item.articleText = mergeSourceTexts(pageMeta.articleText, item.rawContentText);
+        item.factCard = buildFactCard(item);
 
         // Safe & free official YouTube video resolution (embedded in source OR official company YouTube channel feed)
         const directVideoId = item.rssYouTubeVideoId || pageMeta.youtubeVideoId || "";
@@ -2095,8 +2386,13 @@ async function main() {
       // failing the whole hour-long workflow run. Articles are not marked
       // seen, so the next 5-minute cycle retries them.
       health.status = "degraded";
+      health.savedZeroReason = /429|quota|budget/i.test(String(err?.message || ""))
+        ? `ai_quota:${aiState.lastQuotaReason || "provider_429"}`
+        : "ai_provider_error";
       pushError(`ai: ${sanitizeErrorMessage(err)}`);
-      console.warn(`⚠ AI batch failed, skipping this cycle: ${sanitizeErrorMessage(err)}`);
+      console.warn(
+        `saved=0 reason=${health.savedZeroReason} AI batch failed, skipping this cycle: ${sanitizeErrorMessage(err)}`,
+      );
       return;
     }
     const aiResults = await improveArticleQuality(filteredForAi, aiBatch.results);
@@ -2124,6 +2420,20 @@ async function main() {
       const ai = byIndex.get(i);
       if (!ai || !src.sourceUrl.startsWith("https://")) continue;
 
+      if (!src.factCard) src.factCard = buildFactCard(src);
+      const completeness = assessCompleteness(ai, src, src.factCard);
+      if (!completeness.publishable) {
+        // Never publish a teaser that promises an answer it does not give,
+        // or a draft with invented numbers. The story is not marked seen,
+        // so a later cycle can retry with fuller source text; after the
+        // freshness window it simply drops instead of padding the feed.
+        health.status = "degraded";
+        pushError(`completeness(${completeness.score}): ${src.sourceName}`);
+        console.warn(
+          `⚠ Deferred incomplete article (score ${completeness.score}): ${ai?.title || src.rawTitle} — ${completeness.reasons.join("; ")}`,
+        );
+        continue;
+      }
       const category = ALLOWED_CATEGORIES.has(ai.category)
         ? ai.category
         : src.defaultCategory;
@@ -2199,21 +2509,17 @@ async function main() {
         allocatedImgs = await allocateArticleImages({
         articleId: src.id,
         title: src.rawTitle || aiTitle,
-        summary: src.rawSnippet || aiSummary,
+        translatedTitle: aiTitle,
+        summary: `${src.rawSnippet || ""} ${aiSummary || ""}`.trim(),
         category,
         sourceName: src.sourceName,
-        sourceCandidates: src.imageCandidates || (src.imageUrl ? [{ url: src.imageUrl }] : []),
+        sourceUrl: src.sourceUrl,
+        sourceCandidates: src.imageCandidates || (src.imageUrl ? [{ url: src.imageUrl, source: "og:image" }] : []),
         registry: imageRegistry,
         usedIdentitiesInRun: usedImageIdentitiesInRun,
         usedKeysInRun: usedImageKeysInRun,
-        fetchSameSiteCandidatesFn: async () => {
-          const extra = [];
-          for (const link of (src.sameSiteLinks || []).slice(0, 2)) {
-            const cands = await fetchImageCandidatesFromPage(link, 5000);
-            extra.push(...cands);
-          }
-          return extra;
-        },
+        // Deliberately no same-site related-page images: a photo from a
+        // different article is not evidence for this story.
           timeoutMs: IMAGE_CHECK_TIMEOUT_MS,
         });
       } catch (err) {
@@ -2224,16 +2530,20 @@ async function main() {
       }
 
       const finalImageUrl = allocatedImgs.imageUrl;
+      const primarySlotOk = finalImageUrl?.startsWith("https://") || allocatedImgs.imageKind === "illustration";
+      const fallbackSlotOk = allocatedImgs.fallbackImageUrl?.startsWith("https://") || allocatedImgs.fallbackImageKind === "illustration";
       if (
-        !finalImageUrl?.startsWith("https://") ||
-        !allocatedImgs.fallbackImageUrl?.startsWith("https://") ||
-        allocatedImgs.fallbackImageUrl === finalImageUrl ||
+        !primarySlotOk ||
+        !fallbackSlotOk ||
+        (finalImageUrl && allocatedImgs.fallbackImageUrl === finalImageUrl) ||
         !allocatedImgs.imageIdentity ||
         !allocatedImgs.fallbackImageIdentity ||
-        allocatedImgs.fallbackImageIdentity === allocatedImgs.imageIdentity
+        allocatedImgs.fallbackImageIdentity === allocatedImgs.imageIdentity ||
+        (allocatedImgs.imageKind === "photo" && Number(allocatedImgs.imageRelevanceScore || 0) < 42)
       ) {
         // Delivery condition: never publish an article that can show a blank
-        // image rectangle. Skip it this run; a later run can retry allocation.
+        // image rectangle or an unrelated low-relevance photo. A labelled
+        // category illustration is a valid slot; registry failure is not.
         health.status = "degraded";
         pushError(`image_gate: no unique primary+fallback for ${src.sourceName}`);
         console.warn(`⚠ Skipped article without unique primary+fallback image: ${aiTitle}`);
@@ -2270,17 +2580,38 @@ async function main() {
         imageThumbnailUrl: allocatedImgs.imageThumbnailUrl || finalImageUrl,
         imageIdentity: allocatedImgs.imageIdentity,
         imageOrigin: allocatedImgs.imageOrigin,
+        imageKind: allocatedImgs.imageKind || "photo",
         imageCredit: allocatedImgs.imageCredit,
         imageLicense: allocatedImgs.imageLicense,
+        imageAlt: allocatedImgs.imageAlt || "",
+        imageCaption: allocatedImgs.imageCaption || "",
+        imageSourceKind: allocatedImgs.imageSourceKind || "",
+        imageRelevanceScore: Number(allocatedImgs.imageRelevanceScore || 0),
+        imageRelevanceReason: allocatedImgs.imageRelevanceReason || "",
+        imageNeedsRepair: Boolean(allocatedImgs.imageNeedsRepair),
         fallbackImageUrl: allocatedImgs.fallbackImageUrl,
         fallbackImageThumbnailUrl:
           allocatedImgs.fallbackImageThumbnailUrl || allocatedImgs.fallbackImageUrl,
         fallbackImageIdentity: allocatedImgs.fallbackImageIdentity,
+        fallbackImageOrigin: allocatedImgs.fallbackImageOrigin || "",
+        fallbackImageKind: allocatedImgs.fallbackImageKind || "photo",
         fallbackImageCredit: allocatedImgs.fallbackImageCredit,
         fallbackImageLicense: allocatedImgs.fallbackImageLicense,
+        fallbackImageAlt: allocatedImgs.fallbackImageAlt || "",
+        fallbackImageCaption: allocatedImgs.fallbackImageCaption || "",
+        fallbackImageSourceKind: allocatedImgs.fallbackImageSourceKind || "",
+        fallbackImageRelevanceScore: Number(allocatedImgs.fallbackImageRelevanceScore || 0),
+        fallbackImageRelevanceReason: allocatedImgs.fallbackImageRelevanceReason || "",
+        fallbackImageNeedsRepair: Boolean(allocatedImgs.fallbackImageNeedsRepair),
         readTimeMinutes,
-        bodyVersion: 2,
+        bodyVersion: 3,
         bodyWordCount,
+        completenessScore: completeness.score,
+        completenessReason: completeness.reasons.join("; ").slice(0, 300),
+        promiseAnswered: completeness.promiseAnswered,
+        sourceTextLength: completeness.sourceTextLength,
+        factsCount: completeness.factsCount,
+        bodyNeedsRepair: completeness.score < 75,
         publishedAtMs: src.publishedAtMs,
         publishedDateLabel: dateLabel,
         publishedTimeLabel: timeLabel,
@@ -2494,6 +2825,14 @@ async function main() {
     pushError(`fatal: ${sanitizeErrorMessage(err)}`);
     throw err;
   } finally {
+    health.geminiCallsToday = aiState.geminiCallsToday;
+    health.groqCallsToday = aiState.groqCallsToday;
+    health.geminiCallsThisCycle = aiState.geminiCallsThisCycle;
+    health.groqCallsThisCycle = aiState.groqCallsThisCycle;
+    if (health.articlesSaved === 0 && !health.savedZeroReason) {
+      health.savedZeroReason = health.recentErrors.length ? "degraded_see_errors" : "none_saved";
+    }
+    await saveAiQuotaState(db);
     try {
       await healthRef.set(
         {

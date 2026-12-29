@@ -127,6 +127,251 @@ service cloud.firestore {
              isValidTimestamp(data.createdAt);
     }
 
+    // Newsletter subscribers (weekly Thursday digest, double opt-in).
+    // The document ID must be shaped like a lowercase SHA-256 hex digest
+    // (64 chars, [0-9a-f]). NOTE: Firestore rules have no hash function, so
+    // the rules CANNOT verify that the ID actually equals SHA-256(email);
+    // only its format is checked.
+    // Manual signup (guest or signed-in, app or web) always creates
+    // status='pending' with a separate confirmationToken; the server emails
+    // a confirmation link and only the token-checked confirm transition
+    // below moves pending -> subscribed. Legacy documents created before
+    // double opt-in may be status='subscribed' without the new fields and
+    // remain valid digest recipients; transitions use data.get() defaults
+    // and diff checks so legacy records can still unsubscribe/resubscribe
+    // and gain preference fields without rewriting identity fields.
+    function isValidNewsletterTopics(topics) {
+      return topics is list && topics.size() >= 1 && topics.size() <= 8 &&
+             topics.hasOnly(['all', 'models', 'tools', 'research', 'ai',
+                             'hardware', 'security', 'wonder']);
+    }
+
+    function isValidFollowCompanies(companies) {
+      return companies is list && companies.size() <= 8 &&
+             companies.hasOnly(['openai', 'google', 'anthropic', 'meta',
+                                'microsoft', 'apple', 'xai', 'nvidia']);
+    }
+
+    function isValidFollowKeywords(keywords) {
+      // Rules cannot iterate list elements; bound the count here and let
+      // clients enforce per-keyword length (2..40 chars, max 10).
+      return keywords is list && keywords.size() <= 10;
+    }
+
+    function isValidNewsletterPrefs(data) {
+      return (!('topics' in data) || isValidNewsletterTopics(data.topics)) &&
+             (!('digestLength' in data) ||
+               (data.digestLength is string &&
+                data.digestLength in ['short', 'full'])) &&
+             (!('followCompanies' in data) ||
+               isValidFollowCompanies(data.followCompanies)) &&
+             (!('followKeywords' in data) ||
+               isValidFollowKeywords(data.followKeywords));
+    }
+
+    function isUuid(value) {
+      return value is string && value.size() == 36 &&
+             value.matches('^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$');
+    }
+
+    function isValidNewsletterSubscriberCreate(data, subscriberId) {
+      return subscriberId.matches('^[0-9a-f]{64}$') &&
+             data.keys().hasAll([
+               'email', 'status', 'consent', 'consentAt', 'createdAt',
+               'updatedAt', 'source', 'locale', 'frequency',
+               'unsubscribeToken', 'confirmationToken', 'confirmationSentAt',
+               'confirmedAt', 'welcomeSentAt', 'confirmationRequestedAt',
+               'topics', 'digestLength', 'followCompanies', 'followKeywords'
+             ]) &&
+             data.keys().hasOnly([
+               'email', 'status', 'consent', 'consentAt', 'createdAt',
+               'updatedAt', 'source', 'locale', 'frequency',
+               'unsubscribeToken', 'confirmationToken', 'confirmationSentAt',
+               'confirmedAt', 'welcomeSentAt', 'confirmationRequestedAt',
+               'topics', 'digestLength', 'followCompanies', 'followKeywords'
+             ]) &&
+             data.email is string &&
+             data.email.size() >= 3 && data.email.size() <= 254 &&
+             data.email.matches('^[A-Za-z0-9._%+\\-]+@[A-Za-z0-9.\\-]+\\.[A-Za-z]{2,63}$') &&
+             data.status is string && data.status == 'pending' &&
+             data.consent is bool && data.consent == true &&
+             data.consentAt is timestamp && data.consentAt == request.time &&
+             data.createdAt is timestamp && data.createdAt == request.time &&
+             data.updatedAt is timestamp && data.updatedAt == request.time &&
+             data.confirmationRequestedAt is timestamp &&
+             data.confirmationRequestedAt == request.time &&
+             data.source is string && data.source in ['app', 'web'] &&
+             data.locale is string && data.locale == 'he' &&
+             data.frequency is string && data.frequency == 'weekly-thursday' &&
+             isUuid(data.unsubscribeToken) &&
+             isUuid(data.confirmationToken) &&
+             data.confirmationToken != data.unsubscribeToken &&
+             data.confirmationSentAt == null &&
+             data.confirmedAt == null &&
+             data.welcomeSentAt == null &&
+             isValidNewsletterTopics(data.topics) &&
+             data.digestLength is string &&
+             data.digestLength in ['short', 'full'] &&
+             isValidFollowCompanies(data.followCompanies) &&
+             isValidFollowKeywords(data.followKeywords);
+    }
+
+    // A signed-in user whose VERIFIED Google email equals the subscriber
+    // email owns that one record (profile status/unsubscribe/resubscribe).
+    function isNewsletterEmailOwner(prev) {
+      return isSignedIn() &&
+             request.auth.token.email_verified == true &&
+             request.auth.token.email is string &&
+             prev.email is string &&
+             request.auth.token.email.lower() == prev.email.lower();
+    }
+
+    // Proof for profile transitions: verified email owner, OR the caller
+    // presents the unsubscribe token in the separate attempt field. Rules
+    // evaluate the merged document, so comparing the stored
+    // unsubscribeToken field itself would prove nothing — a partial update
+    // from someone who only knows the email (and can therefore compute the
+    // docId) would still show the stored token after the merge. Requiring
+    // attempt == stored token proves the caller holds the token (email
+    // link, or the token saved locally on the device that subscribed).
+    // Attempt format is '<token>:<random nonce>', fresh on every request.
+    // A bare token attempt would be stored in the document by the first
+    // transition that uses it, and the merged document would then satisfy
+    // proof for later proof-less updates by anyone who knows the email.
+    // Requiring a fresh nonce (attempt != previously stored attempt)
+    // closes that stale-attempt hole while the token prefix still proves
+    // possession of the token itself.
+    function hasNewsletterProof(data, prev) {
+      return isNewsletterEmailOwner(prev) ||
+             (prev.unsubscribeToken is string &&
+              prev.unsubscribeToken.size() == 36 &&
+              data.get('unsubscribeTokenAttempt', '') is string &&
+              data.get('unsubscribeTokenAttempt', '').size() > 37 &&
+              data.get('unsubscribeTokenAttempt', '').split(':')[0] ==
+                prev.unsubscribeToken &&
+              data.get('unsubscribeTokenAttempt', '') !=
+                prev.get('unsubscribeTokenAttempt', ''));
+    }
+
+    // Double opt-in confirmation from the emailed link:
+    // pending -> subscribed only with the correct confirmation token
+    // attempt, changing nothing except status/confirmedAt/updatedAt/
+    // confirmationTokenAttempt.
+    function isValidNewsletterConfirm(data, prev) {
+      return prev.status == 'pending' &&
+             data.status == 'subscribed' &&
+             prev.confirmationToken is string &&
+             prev.confirmationToken.size() == 36 &&
+             data.get('confirmationTokenAttempt', '') is string &&
+             data.get('confirmationTokenAttempt', '').size() > 37 &&
+             data.get('confirmationTokenAttempt', '').split(':')[0] ==
+               prev.confirmationToken &&
+             data.get('confirmationTokenAttempt', '') !=
+               prev.get('confirmationTokenAttempt', '') &&
+             data.confirmationToken == prev.confirmationToken &&
+             data.confirmedAt is timestamp && data.confirmedAt == request.time &&
+             data.updatedAt is timestamp && data.updatedAt == request.time &&
+             data.diff(prev).affectedKeys().hasOnly(
+               ['status', 'confirmedAt', 'updatedAt', 'confirmationTokenAttempt']);
+    }
+
+    // Unsubscribe from profile or email link: subscribed|pending ->
+    // unsubscribed with proof, changing only status/updatedAt/
+    // unsubscribeTokenAttempt (diff also blocks changing email/tokens).
+    function isValidNewsletterUnsubscribe(data, prev) {
+      return prev.status in ['subscribed', 'pending'] &&
+             data.status == 'unsubscribed' &&
+             hasNewsletterProof(data, prev) &&
+             data.unsubscribeToken == prev.unsubscribeToken &&
+             data.updatedAt is timestamp && data.updatedAt == request.time &&
+             data.diff(prev).affectedKeys().hasOnly(
+               ['status', 'updatedAt', 'unsubscribeTokenAttempt']);
+    }
+
+    // Re-subscribe from the profile: identity is already proven (verified
+    // Google email or device/email token), so unsubscribed -> subscribed
+    // directly with renewed consent. Manual NEW signups still go pending.
+    function isValidNewsletterResubscribe(data, prev) {
+      return prev.status == 'unsubscribed' &&
+             data.status == 'subscribed' &&
+             hasNewsletterProof(data, prev) &&
+             data.consent is bool && data.consent == true &&
+             data.consentAt is timestamp && data.consentAt == request.time &&
+             data.confirmedAt is timestamp && data.confirmedAt == request.time &&
+             data.updatedAt is timestamp && data.updatedAt == request.time &&
+             data.diff(prev).affectedKeys().hasOnly(
+               ['status', 'consent', 'consentAt', 'confirmedAt', 'updatedAt',
+                'unsubscribeTokenAttempt']);
+    }
+
+    // Preference update from the profile (topics/digest length/follows)
+    // without changing status, with proof.
+    function isValidNewsletterPrefsUpdate(data, prev) {
+      return data.status == prev.status &&
+             hasNewsletterProof(data, prev) &&
+             isValidNewsletterPrefs(data) &&
+             data.updatedAt is timestamp && data.updatedAt == request.time &&
+             data.diff(prev).affectedKeys().hasOnly(
+               ['topics', 'digestLength', 'followCompanies', 'followKeywords',
+                'updatedAt', 'unsubscribeTokenAttempt']) &&
+             data.diff(prev).affectedKeys().hasAny(
+               ['topics', 'digestLength', 'followCompanies', 'followKeywords']);
+    }
+
+    // Ask the server to resend the confirmation email. Anti-spam: at most
+    // one resend per 15 minutes since the last confirmation send (the
+    // server enforces the same window before actually sending).
+    function isValidNewsletterResendRequest(data, prev) {
+      return prev.status == 'pending' &&
+             data.status == 'pending' &&
+             hasNewsletterProof(data, prev) &&
+             data.confirmationRequestedAt is timestamp &&
+             data.confirmationRequestedAt == request.time &&
+             data.updatedAt is timestamp && data.updatedAt == request.time &&
+             (prev.get('confirmationSentAt', null) == null ||
+              request.time >= prev.confirmationSentAt + duration.value(15, 'm')) &&
+             data.diff(prev).affectedKeys().hasOnly(
+               ['confirmationRequestedAt', 'updatedAt',
+                'unsubscribeTokenAttempt']);
+    }
+
+    function isValidPreferences(data) {
+      return data.keys().hasAll(['updatedAt']) &&
+             data.keys().hasOnly(['themeMode', 'textScale', 'interests',
+                                  'followCompanies', 'followKeywords',
+                                  'updatedAt']) &&
+             data.updatedAt is timestamp && data.updatedAt == request.time &&
+             (!('themeMode' in data) ||
+               (data.themeMode is string &&
+                data.themeMode in ['auto', 'light', 'dark'])) &&
+             (!('textScale' in data) ||
+               (data.textScale is number &&
+                data.textScale >= 0.8 && data.textScale <= 1.5)) &&
+             (!('interests' in data) ||
+               (data.interests is list && data.interests.size() <= 9 &&
+                data.interests.hasOnly(['all', 'ai', 'models', 'tools',
+                                        'hardware', 'security', 'wonder',
+                                        'research']))) &&
+             (!('followCompanies' in data) ||
+               isValidFollowCompanies(data.followCompanies)) &&
+             (!('followKeywords' in data) ||
+               isValidFollowKeywords(data.followKeywords));
+    }
+
+    function isValidReadingState(data) {
+      return data.keys().hasAll(['updatedAt']) &&
+             data.keys().hasOnly(['readIds', 'hiddenIds', 'lastArticleId',
+                                  'updatedAt']) &&
+             data.updatedAt is timestamp && data.updatedAt == request.time &&
+             (!('readIds' in data) ||
+               (data.readIds is list && data.readIds.size() <= 800)) &&
+             (!('hiddenIds' in data) ||
+               (data.hiddenIds is list && data.hiddenIds.size() <= 800)) &&
+             (!('lastArticleId' in data) ||
+               data.lastArticleId == null ||
+               (data.lastArticleId is string && isValidId(data.lastArticleId)));
+    }
+
     // Server health telemetry written ONLY by GitHub Actions (Service Account / OIDC).
     // Readable ONLY by verified admin; clients can never list or write /meta.
     match /meta/health {
@@ -147,21 +392,23 @@ service cloud.firestore {
     }
 
     // Shared newsroom articles written ONLY by GitHub Actions (Service Account / OIDC).
-    // Signed-in users can read articles; clients can never create or edit.
+    // Anyone (including guests) can read articles; clients can never create or edit.
     // Only verified admin can delete an article after explicit confirmation.
     match /articles/{articleId} {
-      allow list: if isSignedIn();
-      allow get: if isSignedIn() && isValidId(articleId);
+      allow list: if true;
+      allow get: if isValidId(articleId);
       allow create, update: if false;
       allow delete: if isAdmin() && isValidId(articleId);
 
-      // Open article comments: NO profanity/spam/link filtering, NO pre-approval.
+      // Open article comments: anyone can read; only signed-in users can post.
+      // NO profanity/spam/link filtering, NO pre-approval.
       // Strict anti-spoofing, bounded length (1..1000), author or verified admin can delete.
       match /comments/{commentId} {
-        allow list: if isSignedIn() && isValidId(articleId);
-        allow get: if isSignedIn() && isValidId(articleId) && isValidId(commentId);
+        allow list: if isValidId(articleId);
+        allow get: if isValidId(articleId) && isValidId(commentId);
         allow create: if isSignedIn() &&
                          isValidId(articleId) &&
+                         exists(/databases/$(database)/documents/articles/$(articleId)) &&
                          isValidId(commentId) &&
                          incoming().keys().hasAll(['articleId', 'authorUid', 'authorName', 'text', 'createdAt']) &&
                          incoming().keys().hasOnly(['articleId', 'authorUid', 'authorName', 'authorPhotoUrl', 'text', 'createdAt']) &&
@@ -198,6 +445,26 @@ service cloud.firestore {
                        incoming().createdAt == existing().createdAt &&
                        incoming().diff(existing()).affectedKeys().hasOnly(['status']);
       allow delete: if isAdmin() && isValidId(reportId);
+    }
+
+    // Newsletter subscribers: NO public list and no public read of other
+    // people's records (emails + tokens are private). A verified Google
+    // user can get ONLY the record whose email equals their verified
+    // email; verified admin can list/read/manage. Public create is the
+    // strict pending schema above; public updates are only the
+    // proof-checked confirm/unsubscribe/resubscribe/preferences/resend
+    // transitions. No public delete. The server (Admin SDK) bypasses rules.
+    match /newsletterSubscribers/{subscriberId} {
+      allow get: if isAdmin() || isNewsletterEmailOwner(existing());
+      allow list: if isAdmin();
+      allow create: if isValidNewsletterSubscriberCreate(incoming(), subscriberId);
+      allow update: if isAdmin() ||
+                       isValidNewsletterConfirm(incoming(), existing()) ||
+                       isValidNewsletterUnsubscribe(incoming(), existing()) ||
+                       isValidNewsletterResubscribe(incoming(), existing()) ||
+                       isValidNewsletterPrefsUpdate(incoming(), existing()) ||
+                       isValidNewsletterResendRequest(incoming(), existing());
+      allow delete: if isAdmin();
     }
 
     function isValidAdminAiRequestCreate(data) {
@@ -320,6 +587,12 @@ service cloud.firestore {
              data.adminUid == request.auth.uid &&
              data.title is string && data.title.size() >= 1 && data.title.size() <= 120 &&
              data.lastMessagePreview is string && data.lastMessagePreview.size() <= 240 &&
+             (!('articleId' in data) || data.articleId == null ||
+               (data.articleId is string && isValidId(data.articleId))) &&
+             (!('articleTitle' in data) ||
+               (data.articleTitle is string && data.articleTitle.size() <= 300)) &&
+             (!('articleContext' in data) ||
+               (data.articleContext is string && data.articleContext.size() <= 10000)) &&
              isValidTimestamp(data.createdAt) &&
              isValidTimestamp(data.updatedAt);
     }
@@ -330,14 +603,14 @@ service cloud.firestore {
       allow create: if isAdmin() &&
                        isValidId(chatId) &&
                        incoming().keys().hasAll(['adminUid', 'title', 'lastMessagePreview', 'createdAt', 'updatedAt']) &&
-                       incoming().keys().hasOnly(['adminUid', 'title', 'lastMessagePreview', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['adminUid', 'title', 'lastMessagePreview', 'createdAt', 'updatedAt', 'articleId', 'articleTitle', 'articleContext']) &&
                        isValidAdminAiChat(incoming());
       allow update: if ownsAdminAiChat(chatId) &&
                        isValidAdminAiChat(incoming()) &&
                        incoming().adminUid == existing().adminUid &&
                        incoming().title == existing().title &&
                        incoming().createdAt == existing().createdAt &&
-                       incoming().diff(existing()).affectedKeys().hasOnly(['lastMessagePreview', 'updatedAt']);
+                       incoming().diff(existing()).affectedKeys().hasOnly(['lastMessagePreview', 'updatedAt', 'articleId', 'articleTitle', 'articleContext']);
       allow delete: if ownsAdminAiChat(chatId) && isValidId(chatId);
 
       match /messages/{messageId} {
@@ -348,10 +621,13 @@ service cloud.firestore {
                          isValidId(messageId) &&
                          incoming().keys().hasAll(['role', 'content', 'status', 'errorMessage', 'requestId', 'createdAt', 'updatedAt']) &&
                          incoming().keys().hasOnly(['role', 'content', 'status', 'errorMessage', 'requestId', 'createdAt', 'updatedAt']) &&
-                         incoming().role == 'user' &&
-                         incoming().content is string && incoming().content.size() >= 1 && incoming().content.size() <= 30000 &&
-                         incoming().status == 'pending' &&
-                         incoming().errorMessage == '' &&
+                         incoming().role in ['user', 'assistant'] &&
+                         incoming().content is string && incoming().content.size() >= 1 && incoming().content.size() <= 60000 &&
+                         (incoming().role != 'user' || incoming().content.size() <= 30000) &&
+                         incoming().status in ['pending', 'done', 'stopped', 'error'] &&
+                         (incoming().role != 'assistant' ||
+                           incoming().status in ['done', 'stopped', 'error']) &&
+                         incoming().errorMessage is string && incoming().errorMessage.size() <= 500 &&
                          isValidId(incoming().requestId) &&
                          isValidTimestamp(incoming().createdAt) &&
                          isValidTimestamp(incoming().updatedAt);
@@ -415,6 +691,22 @@ service cloud.firestore {
                        incoming().createdAt == existing().createdAt &&
                        incoming().diff(existing()).affectedKeys().hasOnly(['title', 'content', 'section', 'sources', 'updatedAt']);
       allow delete: if isOwner(userId) && isValidId(favoriteId);
+    }
+
+    // Synced settings (theme/text scale/interests/follows), owner only.
+    match /users/{userId}/settings/{docId} {
+      allow get: if isOwner(userId) && docId == 'preferences';
+      allow create, update: if isOwner(userId) && docId == 'preferences' &&
+                               isValidPreferences(incoming());
+      allow list, delete: if false;
+    }
+
+    // Synced reading state (read/hidden article ids), owner only.
+    match /users/{userId}/reading/{docId} {
+      allow get: if isOwner(userId) && docId == 'state';
+      allow create, update: if isOwner(userId) && docId == 'state' &&
+                               isValidReadingState(incoming());
+      allow list, delete: if false;
     }
 
     match /users/{userId}/learning_progress/{levelId} {

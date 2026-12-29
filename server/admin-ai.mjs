@@ -21,11 +21,10 @@ const GEMINI_ADMIN_API_KEY = (process.env.GEMINI_ADMIN_API_KEY || "").trim();
 const ADMIN_GEMINI_KEY = GEMINI_ADMIN_API_KEY || GEMINI_API_KEY;
 const ADMIN_GEMINI_KEY_LABEL = GEMINI_ADMIN_API_KEY ? "Gemini admin" : "Gemini";
 const GROQ_API_KEY = (process.env.GROQ_API_KEY || "").trim();
-const GROQ_MODEL = (process.env.GROQ_MODEL || "llama-3.3-70b-versatile").trim();
+const GROQ_MODEL = (process.env.GROQ_MODEL || "openai/gpt-oss-120b").trim();
 const GEMINI_MODELS = [
   process.env.GEMINI_MODEL || "gemini-3.5-flash-lite",
   "gemini-3.8-flash",
-  "gemini-2.5-flash",
 ];
 const MAX_REQUESTS_PER_RUN = 20; // sequential queue so requests never mix; no artificial rate limit
 const REQUEST_TIMEOUT_MS = Number(process.env.ADMIN_AI_TIMEOUT_MS || "120000");
@@ -280,6 +279,7 @@ async function callGroqChat(systemPrompt, userPrompt) {
       },
       body: JSON.stringify({
         model: GROQ_MODEL,
+        ...(GROQ_MODEL.startsWith("openai/gpt-oss") ? { reasoning_effort: "low" } : {}),
         temperature: 0.3,
         max_tokens: 8192,
         messages: [

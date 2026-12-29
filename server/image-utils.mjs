@@ -35,10 +35,10 @@ const BLOCKED_HOSTS_RE =
 const BLOCKED_EXTENSIONS_RE = /\.(?:svg|ico|bmp|tiff?|gif)(?:$|[?#])/i;
 
 const BLOCKED_URL_PATTERN_RE =
-  /(?:^|[\/._-])(?:logo|logos|favicon|apple-touch-icon|touch-icon|icon|icons|avatar|avatars|headshot|author-photo|profile-pic|sprite|sprites|spacer|blank|transparent|pixel|tracking|tracker|beacon|1x1|2x2|adserver|adsense|advert|advertisement|doubleclick|banner-ad|sponsor|badge|emoji|placeholder|no[-_]?image|default[-_]?image|default[-_]?og|og[-_]?default|fallback|share[-_]?default|site[-_]?logo|brand[-_]?mark|wordmark|watermark)(?:$|[\/._-])/i;
+  /(?:^|[\/._-])(?:logo|logos|favicon|apple-touch-icon|touch-icon|icon|icons|avatar|avatars|headshot|author-photo|profile-pic|sprite|sprites|spacer|blank|transparent|pixel|tracking|tracker|beacon|1x1|2x2|adserver|adsense|advert|advertisement|doubleclick|banner-ad|sponsor|badge|emoji|placeholder|no[-_]?image|default[-_]?image|default[-_]?og|og[-_]?default|fallback|share[-_]?default|site[-_]?logo|brand[-_]?mark|wordmark|watermark|masthead|newsletter|subscribe|promo|promotion|author|profile|headshot|related[-_]?story|generic[-_]?hero|homepage[-_]?hero)(?:$|[\/._-])/i;
 
 const BLOCKED_ALT_OR_CLASS_RE =
-  /\b(?:logo|favicon|avatar|icon|sprite|tracking|pixel|spacer|placeholder|advertisement|author[-_ ]photo|headshot|site[-_ ]brand|brand[-_ ]logo|wordmark)\b/i;
+  /\b(?:logo|favicon|avatar|icon|sprite|tracking|pixel|spacer|placeholder|advertisement|sponsored|promo|newsletter|subscribe|author[-_ ]photo|author portrait|headshot|profile picture|site[-_ ]brand|brand[-_ ]logo|wordmark|masthead)\b/i;
 
 const BLOCKED_COMMONS_TITLE_RE =
   /\b(?:logo|icon|flag|coat of arms|emblem|seal|map|diagram|chart|graph|signature|autograph|screenshot|text|stamp|coin|badge|symbol|locator|svg)\b/i;
@@ -558,7 +558,7 @@ function scoreImageCandidate(candidate) {
   return score;
 }
 
-function dedupeAndSortCandidates(candidates) {
+function dedupeAndSortCandidates(candidates, context = null) {
   const byKey = new Map();
   for (const c of candidates) {
     if (!c || !c.url) continue;
@@ -574,7 +574,15 @@ function dedupeAndSortCandidates(candidates) {
       source: c.source || "body",
       width: Number(c.width || 0),
       height: Number(c.height || 0),
-      alt: String(c.alt || "").slice(0, 160),
+      alt: String(c.alt || "").slice(0, 300),
+      caption: String(c.caption || "").slice(0, 300),
+      title: String(c.title || c.providerTitle || "").slice(0, 300),
+      providerTitle: String(c.providerTitle || c.title || "").slice(0, 300),
+      description: String(c.description || "").slice(0, 500),
+      tags: Array.isArray(c.tags) ? c.tags.map((t) => String(t).slice(0, 60)).slice(0, 20) : [],
+      position: Number.isFinite(Number(c.position)) ? Number(c.position) : 999,
+      pageUrl: String(c.pageUrl || c.baseUrl || "").slice(0, 500),
+      className: String(c.className || "").slice(0, 160),
       credit: String(c.credit || "").slice(0, 160),
       score: scoreImageCandidate({ ...c, url: unwrapped }),
     };
@@ -583,13 +591,450 @@ function dedupeAndSortCandidates(candidates) {
       byKey.set(key, scored);
     }
   }
-  return [...byKey.values()].sort((a, b) => b.score - a.score || b.width - a.width);
+  const ranked = [...byKey.values()];
+  if (context) return rankImageCandidatesForArticle(ranked, context);
+  return ranked.sort((a, b) => b.score - a.score || b.width - a.width);
 }
+
+// ---------------------------------------------------------------------------
+// Image relevance: an image is not relevant merely because it is large, is an
+// og:image, or came from a category search.  Score the exact-article
+// provenance together with entity/keyword evidence in alt, caption, provider
+// title/description and the file URL.  Generic category photography is not
+// accepted as an article photo; allocation falls back to a clearly labelled
+// branded illustration instead of attaching an unrelated picture.
+// ---------------------------------------------------------------------------
+
+const KNOWN_IMAGE_ENTITIES = [
+  ["openai", ["openai", "open ai", "אופן איי", "אופן־איי"]],
+  ["chatgpt", ["chatgpt", "chat gpt", "צ'אט ג'יפיטי", "צאט גיפיטי"]],
+  ["google", ["google", "גוגל"]],
+  ["deepmind", ["deepmind", "deep mind", "דיפמיינד"]],
+  ["gemini", ["gemini", "ג'מיני", "גמיני"]],
+  ["anthropic", ["anthropic", "אנתרופיק"]],
+  ["claude", ["claude", "קלוד"]],
+  ["meta", ["meta", "מטא"]],
+  ["llama", ["llama", "לאמה"]],
+  ["microsoft", ["microsoft", "מיקרוסופט"]],
+  ["copilot", ["copilot", "קופיילוט"]],
+  ["nvidia", ["nvidia", "אנבידיה", "אנווידיה"]],
+  ["apple", ["apple", "אפל"]],
+  ["amazon", ["amazon", "אמזון"]],
+  ["tesla", ["tesla", "טסלה"]],
+  ["samsung", ["samsung", "סמסונג"]],
+  ["intel", ["intel", "אינטל"]],
+  ["amd", ["amd"]],
+  ["xai", ["xai", "x.ai"]],
+  ["grok", ["grok", "גרוק"]],
+  ["mistral", ["mistral", "מיסטרל"]],
+  ["deepseek", ["deepseek", "deep seek", "דיפסיק"]],
+  ["qwen", ["qwen", "קוון"]],
+  ["sora", ["sora", "סורה"]],
+  ["veo", ["veo", "ויאו"]],
+  ["imagen", ["imagen"]],
+  ["midjourney", ["midjourney", "מידג'רני"]],
+  ["runway", ["runway"]],
+  ["perplexity", ["perplexity", "פרפלקסיטי"]],
+  ["hugging face", ["hugging face", "huggingface"]],
+  ["github", ["github", "גיטהאב"]],
+  ["youtube", ["youtube", "יוטיוב"]],
+  ["whatsapp", ["whatsapp", "וואטסאפ"]],
+  ["telegram", ["telegram", "טלגרם"]],
+  ["spacex", ["spacex", "space x"]],
+  ["nasa", ["nasa", "נאסא", "נאס\"א"]],
+];
+
+const IMAGE_CONTEXT_STOP_WORDS = new Set([
+  "the", "and", "for", "with", "from", "that", "this", "into", "over", "after",
+  "about", "using", "their", "your", "have", "will", "just", "more", "than",
+  "what", "when", "where", "how", "why", "news", "blog", "report", "says",
+  "said", "could", "would", "make", "new", "now", "here", "today", "launch",
+  "launches", "launched", "release", "releases", "released", "announces",
+  "announced", "artificial", "intelligence", "technology", "tech", "company",
+  "users", "user", "model", "models", "system", "platform", "feature",
+  "features", "update", "version", "first", "could", "image", "photo",
+  "של", "את", "על", "עם", "לא", "זה", "זו", "הוא", "היא", "גם", "כי",
+  "אבל", "או", "אם", "כל", "יותר", "חדש", "חדשה", "חדשים", "מודל",
+  "בינה", "מלאכותית", "טכנולוגיה", "חברה", "משתמשים", "מערכת", "גרסה",
+]);
+
+const GENERIC_IMAGE_TOKENS = new Set([
+  "default", "generic", "stock", "hero", "banner", "share", "social", "cover",
+  "placeholder", "homepage", "home", "site", "brand", "branding", "fallback",
+  "thumbnail", "thumb", "featured", "header", "background", "wallpaper",
+  "illustration", "concept", "abstract", "technology", "tech", "digital",
+  "futuristic", "innovation", "data", "network", "computer", "screen",
+]);
+
+const MISMATCH_TOPIC_LEXICON = {
+  vehicle: ["car", "cars", "automobile", "vehicle", "sports car", "motorcycle", "truck", "מכונית", "רכב", "אופנוע"],
+  food: ["food", "restaurant", "recipe", "burger", "pizza", "coffee", "cooking", "אוכל", "מסעדה", "מתכון"],
+  nature: ["forest", "mountain", "beach", "ocean", "sunset", "flower", "wildlife", "יער", "הר", "חוף", "פרח"],
+  sports: ["football", "soccer", "basketball", "tennis", "stadium", "athlete", "כדורגל", "כדורסל", "אצטדיון"],
+  fashion: ["fashion", "dress", "runway model", "makeup", "אופנה", "שמלה", "איפור"],
+  travel: ["travel", "tourism", "hotel", "vacation", "airport", "flight", "טיול", "מלון", "חופשה", "טיסה"],
+  animal: ["dog", "cat", "horse", "bird", "elephant", "כלב", "חתול", "סוס", "ציפור"],
+  realestate: ["apartment", "real estate", "house for sale", "דירה", "נדלן", "נדל\"ן"],
+};
+
+export function normalizeImageSearchText(raw) {
+  let text = decodeHtmlEntities(String(raw || ""));
+  try { text = decodeURIComponent(text); } catch { /* keep raw text */ }
+  return text
+    .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+    .toLowerCase()
+    .replace(/[_\-./\\|:+#?&=%()[\]{}'"“”‘’`~!@$^*;,<>]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function imageTextTokens(raw) {
+  return normalizeImageSearchText(raw).split(/\s+/).filter(Boolean);
+}
+
+function containsNormalizedPhrase(haystack, phrase) {
+  const h = ` ${normalizeImageSearchText(haystack)} `;
+  const p = normalizeImageSearchText(phrase);
+  return Boolean(p && h.includes(` ${p} `));
+}
+
+export function extractArticleImageContext(input = {}) {
+  const title = String(input.title || input.sourceTitle || "");
+  const translatedTitle = String(input.translatedTitle || input.hebrewTitle || "");
+  const summary = String(input.summary || input.rawSnippet || "");
+  const allText = `${title} ${translatedTitle} ${summary}`;
+  const entities = [];
+  for (const [canonical, aliases] of KNOWN_IMAGE_ENTITIES) {
+    if (aliases.some((alias) => containsNormalizedPhrase(allText, alias))) {
+      entities.push({ canonical, aliases });
+    }
+  }
+  // Capitalized product/company phrases and model-like tokens from the
+  // original title are useful when the entity is not in the known list.
+  const phraseMatches = title.match(/\b(?:[A-Z][A-Za-z0-9]+(?:[- ][A-Z0-9][A-Za-z0-9]+){0,2}|[A-Za-z]+[- ]?\d+(?:\.\d+)?[A-Za-z]*)\b/g) || [];
+  for (const phrase of phraseMatches.slice(0, 8)) {
+    const canonical = normalizeImageSearchText(phrase);
+    const compact = canonical.replace(/\s+/g, "");
+    if (
+      canonical.length >= 3 &&
+      !IMAGE_CONTEXT_STOP_WORDS.has(canonical) &&
+      !entities.some((e) =>
+        e.canonical === canonical ||
+        e.canonical.replace(/\s+/g, "") === compact ||
+        e.aliases.some((alias) => normalizeImageSearchText(alias).replace(/\s+/g, "") === compact)
+      )
+    ) {
+      entities.push({ canonical, aliases: [phrase, canonical] });
+    }
+  }
+  const keywordTokens = imageTextTokens(`${title} ${translatedTitle}`)
+    .filter((w) => w.length >= 3 && !IMAGE_CONTEXT_STOP_WORDS.has(w) && !GENERIC_IMAGE_TOKENS.has(w) && !/^\d+$/.test(w));
+  const keywords = [...new Set(keywordTokens)].slice(0, 14);
+  return {
+    title,
+    translatedTitle,
+    summary,
+    category: String(input.category || "ai").toLowerCase(),
+    sourceName: String(input.sourceName || ""),
+    sourceUrl: String(input.sourceUrl || input.pageUrl || ""),
+    entities,
+    keywords,
+    contextText: allText,
+  };
+}
+
+function candidateUrlText(url) {
+  try {
+    const u = new URL(url);
+    return `${u.hostname} ${decodeURIComponent(u.pathname)}`;
+  } catch {
+    return String(url || "");
+  }
+}
+
+function relevanceThresholdForSource(source) {
+  const s = String(source || "").toLowerCase();
+  if (["og:image", "og:image:secure_url", "twitter:image", "json_ld", "link_image_src"].includes(s)) return 42;
+  if (["rss_media_content", "rss_enclosure", "rss_thumbnail"].includes(s)) return 42;
+  if (["figure_img", "article_img"].includes(s)) return 48;
+  if (["rss_body_img", "body_img"].includes(s)) return 52;
+  if (["wikimedia", "openverse", "fallback", "provider"].includes(s)) return 50;
+  return 55;
+}
+
+export function scoreImageRelevance(candidate = {}, contextInput = {}) {
+  const context = contextInput?.entities && contextInput?.keywords
+    ? contextInput
+    : extractArticleImageContext(contextInput);
+  const source = String(candidate.source || candidate.provider || candidate.origin || "").toLowerCase();
+  const reasons = [];
+  if (source.includes("same_site") || source.includes("related")) {
+    return {
+      score: 0,
+      threshold: relevanceThresholdForSource(source),
+      accepted: false,
+      reasons: ["other_article_image"],
+      matchedEntities: [],
+      matchedKeywords: [],
+      mismatchTerms: [],
+    };
+  }
+
+  const provenanceBase = {
+    "og:image:secure_url": 44,
+    "og:image": 44,
+    "twitter:image": 42,
+    json_ld: 42,
+    link_image_src: 40,
+    rss_media_content: 40,
+    rss_enclosure: 38,
+    rss_thumbnail: 34,
+    figure_img: 38,
+    article_img: 34,
+    rss_body_img: 26,
+    body_img: 22,
+    wikimedia: 18,
+    openverse: 18,
+    fallback: 18,
+    provider: 18,
+  }[source] ?? 16;
+  let score = provenanceBase;
+  reasons.push(`provenance:${source || "unknown"}`);
+
+  const descriptiveText = [
+    candidate.alt,
+    candidate.caption,
+    candidate.title,
+    candidate.providerTitle,
+    candidate.description,
+    Array.isArray(candidate.tags) ? candidate.tags.join(" ") : "",
+  ].filter(Boolean).join(" ");
+  const urlText = candidateUrlText(candidate.url || "");
+  const candidateText = `${descriptiveText} ${urlText}`;
+  const candidateTokens = new Set(imageTextTokens(candidateText));
+
+  const matchedEntities = [];
+  for (const entity of context.entities || []) {
+    const inDescription = entity.aliases.some((alias) => containsNormalizedPhrase(descriptiveText, alias));
+    const inUrl = entity.aliases.some((alias) => containsNormalizedPhrase(urlText, alias));
+    if (inDescription || inUrl) {
+      matchedEntities.push(entity.canonical);
+      score += inDescription ? 30 : 22;
+      reasons.push(`entity:${entity.canonical}${inDescription ? ":alt_caption" : ":url"}`);
+    }
+  }
+
+  const matchedKeywords = (context.keywords || []).filter((w) => candidateTokens.has(w));
+  if (matchedKeywords.length) {
+    score += Math.min(30, matchedKeywords.length * 12);
+    reasons.push(`keywords:${matchedKeywords.slice(0, 5).join(",")}`);
+  }
+
+  if (descriptiveText.trim().length >= 18) {
+    score += 4;
+    reasons.push("descriptive_alt_or_caption");
+  }
+
+  const width = Number(candidate.width || 0);
+  const height = Number(candidate.height || 0);
+  if (width >= 800) score += 5;
+  else if (width >= 500) score += 3;
+  if (width > 0 && height > 0) {
+    const ratio = width / height;
+    if (ratio >= 1.2 && ratio <= 2.3) score += 4;
+    else if (ratio < 0.75 || ratio > 3.2) score -= 14;
+  }
+  const position = Number(candidate.position);
+  if (Number.isFinite(position) && position >= 0 && position <= 2 && ["figure_img", "article_img"].includes(source)) {
+    score += 5;
+    reasons.push("early_in_article");
+  }
+
+  const urlTokens = new Set(imageTextTokens(urlText));
+  const genericHits = [...GENERIC_IMAGE_TOKENS].filter((w) => urlTokens.has(w) || candidateTokens.has(w));
+  if (!matchedEntities.length && matchedKeywords.length === 0 && genericHits.length) {
+    score -= Math.min(28, 14 + genericHits.length * 5);
+    reasons.push(`generic:${genericHits.slice(0, 4).join(",")}`);
+  }
+
+  const mismatchTerms = [];
+  for (const [topic, terms] of Object.entries(MISMATCH_TOPIC_LEXICON)) {
+    const inCandidate = terms.filter((term) => containsNormalizedPhrase(candidateText, term));
+    const inContext = terms.some((term) => containsNormalizedPhrase(context.contextText, term));
+    if (inCandidate.length && !inContext && !matchedEntities.length) {
+      mismatchTerms.push(...inCandidate.slice(0, 2));
+      score -= 34;
+      reasons.push(`mismatch:${topic}`);
+    }
+  }
+
+  if (isBlockedImageCandidate(candidate.url || "", candidate)) {
+    score = Math.min(score, 5);
+    reasons.push("blocked_logo_avatar_ad_or_tiny");
+  }
+
+  score = Math.max(0, Math.min(100, Math.round(score)));
+  const threshold = relevanceThresholdForSource(source);
+  const providerNeedsEvidence = ["wikimedia", "openverse", "fallback", "provider"].includes(source) &&
+    matchedEntities.length === 0 && matchedKeywords.length < 2;
+  return {
+    score,
+    threshold,
+    accepted: score >= threshold && !providerNeedsEvidence && mismatchTerms.length === 0,
+    reasons,
+    matchedEntities,
+    matchedKeywords,
+    mismatchTerms,
+  };
+}
+
+export function rankImageCandidatesForArticle(candidates = [], contextInput = {}) {
+  const context = extractArticleImageContext(contextInput);
+  return (Array.isArray(candidates) ? candidates : [])
+    .filter((c) => c?.url)
+    .map((candidate) => {
+      const relevance = scoreImageRelevance(candidate, context);
+      return {
+        ...candidate,
+        relevanceScore: relevance.score,
+        relevanceThreshold: relevance.threshold,
+        relevanceAccepted: relevance.accepted,
+        relevanceReason: relevance.reasons.join(";"),
+        matchedEntities: relevance.matchedEntities,
+        matchedKeywords: relevance.matchedKeywords,
+      };
+    })
+    .sort((a, b) =>
+      Number(b.relevanceAccepted) - Number(a.relevanceAccepted) ||
+      b.relevanceScore - a.relevanceScore ||
+      (b.score || 0) - (a.score || 0) ||
+      (b.width || 0) - (a.width || 0)
+    );
+}
+
+export function assessExistingArticleImage(data = {}) {
+  const origin = String(data.imageOrigin || "").toLowerCase();
+  const kind = String(data.imageKind || "").toLowerCase();
+  const url = String(data.imageUrl || "");
+  const storedScore = Number(data.imageRelevanceScore);
+  const hasStoredScore = Number.isFinite(storedScore) && data.imageRelevanceScore !== undefined && data.imageRelevanceScore !== null && data.imageRelevanceScore !== "";
+  if (kind === "illustration" || origin === "illustration") {
+    return {
+      suspect: false,
+      needsRepair: true,
+      score: hasStoredScore ? storedScore : 0,
+      reason: "illustration_waiting_for_relevant_photo",
+    };
+  }
+  if (!url || isLegacyGenericImage(url) || isBlockedImageCandidate(url)) {
+    return { suspect: true, needsRepair: true, score: 0, reason: "missing_legacy_or_blocked_image" };
+  }
+  if (hasStoredScore && storedScore < 42) {
+    return { suspect: true, needsRepair: true, score: storedScore, reason: data.imageRelevanceReason || "low_relevance_score" };
+  }
+  const context = extractArticleImageContext({
+    title: data.sourceTitle || data.title || "",
+    translatedTitle: data.title || "",
+    summary: data.summary || "",
+    category: data.category || "ai",
+    sourceName: data.sourceName || "",
+    sourceUrl: data.sourceUrl || "",
+  });
+  const assessed = scoreImageRelevance({
+    url,
+    alt: data.imageAlt || "",
+    caption: data.imageCaption || "",
+    source: data.imageSourceKind || (origin === "fallback" ? "fallback" : "og:image"),
+    width: data.imageWidth || 0,
+    height: data.imageHeight || 0,
+  }, context);
+  if ((origin === "fallback" || origin === "wikimedia" || origin === "openverse") && !hasStoredScore) {
+    return {
+      suspect: true,
+      needsRepair: true,
+      score: Math.min(assessed.score, 35),
+      reason: "legacy_generic_fallback_unverified",
+      matchedEntities: assessed.matchedEntities,
+      matchedKeywords: assessed.matchedKeywords,
+    };
+  }
+  if (!assessed.accepted && assessed.mismatchTerms.length) {
+    return {
+      suspect: true,
+      needsRepair: true,
+      score: assessed.score,
+      reason: assessed.reasons.join(";"),
+      matchedEntities: assessed.matchedEntities,
+      matchedKeywords: assessed.matchedKeywords,
+    };
+  }
+  if (!hasStoredScore && assessed.score < 42) {
+    return {
+      suspect: true,
+      needsRepair: true,
+      score: assessed.score,
+      reason: assessed.reasons.join(";") || "unverified_low_relevance",
+      matchedEntities: assessed.matchedEntities,
+      matchedKeywords: assessed.matchedKeywords,
+    };
+  }
+  return {
+    suspect: false,
+    needsRepair: Boolean(data.imageNeedsRepair),
+    score: hasStoredScore ? storedScore : assessed.score,
+    reason: data.imageRelevanceReason || assessed.reasons.join(";"),
+    matchedEntities: assessed.matchedEntities,
+    matchedKeywords: assessed.matchedKeywords,
+  };
+}
+
+export function planExistingImageRepairs(articles = [], candidateMap = {}) {
+  return (Array.isArray(articles) ? articles : []).map((item) => {
+    const data = item?.data || item || {};
+    const id = String(item?.id || data.id || "");
+    const assessment = assessExistingArticleImage(data);
+    const supplied = candidateMap[id] || data.imageCandidates || [];
+    const ranked = rankImageCandidatesForArticle(supplied, {
+      title: data.sourceTitle || data.title || "",
+      translatedTitle: data.title || "",
+      summary: data.summary || "",
+      category: data.category || "ai",
+      sourceName: data.sourceName || "",
+      sourceUrl: data.sourceUrl || "",
+    });
+    const proposed = ranked.find((c) =>
+      c.relevanceAccepted &&
+      normalizeImageUrlKey(c.url) !== normalizeImageUrlKey(data.imageUrl || "") &&
+      c.relevanceScore > assessment.score
+    ) || null;
+    return {
+      id,
+      title: data.title || data.sourceTitle || "",
+      sourceUrl: data.sourceUrl || "",
+      currentImageUrl: data.imageUrl || "",
+      currentOrigin: data.imageOrigin || "",
+      suspect: assessment.suspect,
+      needsRepair: assessment.needsRepair,
+      relevanceScore: assessment.score,
+      reason: assessment.reason,
+      proposedImageUrl: proposed?.url || "",
+      proposedRelevanceScore: proposed?.relevanceScore || 0,
+      proposedReason: proposed?.relevanceReason || "",
+      action: !assessment.needsRepair
+        ? "keep"
+        : proposed
+          ? "replace_after_admin_approval"
+          : "keep_and_mark_needs_repair_no_safe_replacement",
+      requiresAdminApproval: Boolean(assessment.needsRepair && proposed),
+    };
+  }).filter((row) => row.needsRepair || row.suspect);
+}
+
 
 /**
  * Extracts ALL ranked, filtered image candidates from an RSS feed item.
  */
-export function extractRssImageCandidates(item, baseUrl = "") {
+export function extractRssImageCandidates(item, baseUrl = "", context = null) {
   if (!item || typeof item !== "object") return [];
   const raw = [];
   const itemBase = baseUrl || sanitizeHttpsUrl(item.link || "");
@@ -608,6 +1053,9 @@ export function extractRssImageCandidates(item, baseUrl = "") {
           width: Number(mc?.$?.width || 0),
           height: Number(mc?.$?.height || 0),
           credit: mc?.["media:credit"] || "",
+          title: String(mc?.["media:title"] || ""),
+          description: String(mc?.["media:description"] || ""),
+          alt: String(mc?.["media:title"] || mc?.["media:description"] || ""),
           baseScore: 78,
         });
       }
@@ -636,6 +1084,9 @@ export function extractRssImageCandidates(item, baseUrl = "") {
           source: "rss_thumbnail",
           width: Number(mt?.$?.width || 0),
           height: Number(mt?.$?.height || 0),
+          title: String(mt?.["media:title"] || ""),
+          description: String(mt?.["media:description"] || ""),
+          alt: String(mt?.["media:title"] || mt?.["media:description"] || ""),
           baseScore: 60,
         });
       }
@@ -675,22 +1126,25 @@ export function extractRssImageCandidates(item, baseUrl = "") {
     }
   }
 
-  return dedupeAndSortCandidates(raw);
+  return dedupeAndSortCandidates(raw, context);
 }
 
-function collectJsonLdImages(node, out, baseUrl) {
+function collectJsonLdImages(node, out, baseUrl, inArticle = false) {
   if (!node || out.length >= 20) return;
   if (typeof node === "string") {
-    out.push({ url: node, baseUrl, source: "json_ld", baseScore: 86 });
+    if (inArticle) out.push({ url: node, baseUrl, source: "json_ld", baseScore: 86 });
     return;
   }
   if (Array.isArray(node)) {
-    for (const item of node) collectJsonLdImages(item, out, baseUrl);
+    for (const item of node) collectJsonLdImages(item, out, baseUrl, inArticle);
     return;
   }
   if (typeof node === "object") {
     const type = String(node["@type"] || "").toLowerCase();
-    if (type.includes("imageobject") || (!type && (node.url || node.contentUrl))) {
+    const isArticle = /(?:newsarticle|article|blogposting|report|liveblogposting)/.test(type);
+    const isNonArticleEntity = /(?:organization|person|website|webpage|publisher|author|brand|localbusiness)/.test(type);
+    if (isNonArticleEntity && !isArticle) return;
+    if (inArticle && (type.includes("imageobject") || (!type && (node.url || node.contentUrl)))) {
       const u = node.url || node.contentUrl || "";
       if (typeof u === "string" && u) {
         out.push({
@@ -706,10 +1160,16 @@ function collectJsonLdImages(node, out, baseUrl) {
       }
       return;
     }
-    if (node.image) collectJsonLdImages(node.image, out, baseUrl);
-    if (node.thumbnailUrl) collectJsonLdImages(node.thumbnailUrl, out, baseUrl);
+    const childInArticle = inArticle || isArticle;
+    if (childInArticle && node.image) collectJsonLdImages(node.image, out, baseUrl, true);
+    if (childInArticle && node.thumbnailUrl) collectJsonLdImages(node.thumbnailUrl, out, baseUrl, true);
     if (Array.isArray(node["@graph"])) {
-      for (const g of node["@graph"]) collectJsonLdImages(g, out, baseUrl);
+      for (const g of node["@graph"]) collectJsonLdImages(g, out, baseUrl, inArticle);
+    }
+    if (Array.isArray(node.mainEntity)) {
+      for (const g of node.mainEntity) collectJsonLdImages(g, out, baseUrl, inArticle);
+    } else if (node.mainEntity && typeof node.mainEntity === "object") {
+      collectJsonLdImages(node.mainEntity, out, baseUrl, inArticle);
     }
   }
 }
@@ -719,7 +1179,7 @@ function collectJsonLdImages(node, out, baseUrl) {
  * Checks og:image:secure_url, og:image, twitter:image, link[rel=image_src],
  * JSON-LD image objects, and body/article/figure <img> (src, srcset largest, data-src, data-lazy-src).
  */
-export function extractRankedImageCandidatesFromHtml(html, baseUrl = "") {
+export function extractRankedImageCandidatesFromHtml(html, baseUrl = "", context = null) {
   if (!html || typeof html !== "string") return [];
   const candidates = [];
 
@@ -728,6 +1188,7 @@ export function extractRankedImageCandidatesFromHtml(html, baseUrl = "") {
   let ogWidth = 0;
   let ogHeight = 0;
   let ogAlt = "";
+  let twitterAlt = "";
   const metaImages = [];
 
   for (const tag of metaTags) {
@@ -737,6 +1198,7 @@ export function extractRankedImageCandidatesFromHtml(html, baseUrl = "") {
     if (prop === "og:image:width") ogWidth = Number(content) || ogWidth;
     else if (prop === "og:image:height") ogHeight = Number(content) || ogHeight;
     else if (prop === "og:image:alt") ogAlt = content;
+    else if (prop === "twitter:image:alt") twitterAlt = content;
     else if (prop === "og:image:secure_url") {
       metaImages.push({ url: content, source: "og:image:secure_url", baseScore: 100 });
     } else if (prop === "og:image" || prop === "og:image:url") {
@@ -752,7 +1214,8 @@ export function extractRankedImageCandidatesFromHtml(html, baseUrl = "") {
       baseUrl,
       width: ogWidth,
       height: ogHeight,
-      alt: ogAlt,
+      alt: m.source.startsWith("twitter") ? twitterAlt : ogAlt,
+      pageUrl: baseUrl,
     });
   }
 
@@ -779,6 +1242,39 @@ export function extractRankedImageCandidatesFromHtml(html, baseUrl = "") {
     }
   }
 
+  // 4a. Figure images carry the strongest in-article evidence: caption text.
+  const figureBlocks = html.match(/<figure\b[^>]*>[\s\S]*?<\/figure>/gi) || [];
+  figureBlocks.slice(0, 24).forEach((block, position) => {
+    const imgTag = block.match(/<img\b[^>]*>/i)?.[0] || "";
+    if (!imgTag) return;
+    const captionRaw = block.match(/<figcaption\b[^>]*>([\s\S]*?)<\/figcaption>/i)?.[1] || "";
+    const caption = decodeHtmlEntities(captionRaw.replace(/<[^>]+>/g, " ")).replace(/\s+/g, " ").trim();
+    const srcsetBest = pickLargestFromSrcset(
+      getAttr(imgTag, "srcset") || getAttr(imgTag, "data-srcset") || getAttr(imgTag, "data-lazy-srcset"),
+      baseUrl
+    );
+    const chosen =
+      srcsetBest.url ||
+      getAttr(imgTag, "data-src") ||
+      getAttr(imgTag, "data-lazy-src") ||
+      getAttr(imgTag, "data-original") ||
+      getAttr(imgTag, "src");
+    if (!chosen) return;
+    candidates.push({
+      url: chosen,
+      baseUrl,
+      pageUrl: baseUrl,
+      source: "figure_img",
+      width: srcsetBest.width || Number(getAttr(imgTag, "width") || 0),
+      height: Number(getAttr(imgTag, "height") || 0),
+      alt: getAttr(imgTag, "alt"),
+      caption,
+      className: getAttr(imgTag, "class"),
+      position,
+      baseScore: 78,
+    });
+  });
+
   // 4. Prefer images inside <article>/<main>/<figure>, then general body <img>
   const scopedMatches = html.match(/<(?:article|figure|main)\b[^>]*>[\s\S]*?<\/(?:article|figure|main)>/gi) || [];
   const scopedHtml = scopedMatches.join("\n").slice(0, 120000);
@@ -790,7 +1286,7 @@ export function extractRankedImageCandidatesFromHtml(html, baseUrl = "") {
   for (const { chunk, source, baseScore } of scanSources) {
     if (!chunk) continue;
     const imgTags = chunk.match(/<img\b[^>]*>/gi) || [];
-    for (const tag of imgTags.slice(0, 40)) {
+    for (const [position, tag] of imgTags.slice(0, 40).entries()) {
       const alt = getAttr(tag, "alt");
       const className = getAttr(tag, "class");
       const width = Number(getAttr(tag, "width") || 0);
@@ -816,7 +1312,10 @@ export function extractRankedImageCandidatesFromHtml(html, baseUrl = "") {
           width: srcsetBest.width || width,
           height,
           alt,
+          caption: getAttr(tag, "data-caption") || getAttr(tag, "title"),
           className,
+          position,
+          pageUrl: baseUrl,
           baseScore,
         });
       }
@@ -828,14 +1327,17 @@ export function extractRankedImageCandidatesFromHtml(html, baseUrl = "") {
           width,
           height,
           alt,
+          caption: getAttr(tag, "data-caption") || getAttr(tag, "title"),
           className,
+          position,
+          pageUrl: baseUrl,
           baseScore: baseScore - 8,
         });
       }
     }
   }
 
-  return dedupeAndSortCandidates(candidates);
+  return dedupeAndSortCandidates(candidates, context);
 }
 
 /**
@@ -1184,70 +1686,23 @@ const STOP_QUERY_WORDS = new Set([
   "artificial", "intelligence", "model", "models", "company", "users",
 ]);
 
-const CATEGORY_FALLBACK_QUERIES = {
-  ai: [
-    "supercomputer server room data center",
-    "humanoid robot research laboratory",
-    "neural network scientific visualization",
-    "technology conference stage presentation",
-  ],
-  models: [
-    "data center server rack corridor",
-    "high performance computing cluster",
-    "research laboratory computer workstation",
-    "fiber optic cables glowing network",
-  ],
-  tools: [
-    "software developer workstation monitor code",
-    "modern laptop desk minimal office",
-    "computer keyboard closeup programming",
-    "smartphone app interface display",
-  ],
-  hardware: [
-    "silicon wafer microchip semiconductor",
-    "computer motherboard processor closeup",
-    "graphics card cooling fan hardware",
-    "electronic circuit board macro photography",
-  ],
-  security: [
-    "cybersecurity operations center screens",
-    "network switch ethernet cables rack",
-    "padlock digital security concept hardware",
-    "server cabinet datacenter infrastructure",
-  ],
-  wonder: [
-    "deep space nebula telescope photograph",
-    "galaxy stars astronomy observatory",
-    "earth horizon orbit space station",
-    "particle physics accelerator laboratory",
-  ],
-};
-
-export function extractTopicSearchQueries({ title = "", summary = "", category = "ai" } = {}) {
-  const englishTokens = `${title} ${summary}`
-    .toLowerCase()
-    .replace(/[^a-z0-9\s-]/g, " ")
-    .split(/\s+/)
-    .filter((w) => w.length >= 3 && !STOP_QUERY_WORDS.has(w) && !/^\d+$/.test(w));
-
-  const uniqueTokens = [...new Set(englishTokens)];
+export function extractTopicSearchQueries({ title = "", translatedTitle = "", summary = "", category = "ai" } = {}) {
+  void category; // Category alone is not evidence that a photograph fits.
+  const context = extractArticleImageContext({ title, translatedTitle, summary, category });
   const queries = [];
-
-  if (uniqueTokens.length >= 2) {
-    queries.push(uniqueTokens.slice(0, 3).join(" "));
+  const entityNames = context.entities.map((e) => e.canonical).filter(Boolean);
+  const specificKeywords = context.keywords.filter(
+    (w) => !entityNames.some((entity) => entity.split(" ").includes(w))
+  );
+  for (const entity of entityNames.slice(0, 3)) {
+    if (specificKeywords.length) queries.push(`${entity} ${specificKeywords.slice(0, 2).join(" ")}`);
+    queries.push(entity);
   }
-  if (uniqueTokens.length >= 1) {
-    queries.push(`${uniqueTokens[0]} technology`);
-  }
-
-  const cat = String(category || "ai").toLowerCase();
-  const catPool = CATEGORY_FALLBACK_QUERIES[cat] || CATEGORY_FALLBACK_QUERIES.ai;
-  for (const q of catPool) queries.push(q);
-  // Secondary cross-category general tech queries if category pool exhausted
-  if (cat !== "ai") queries.push("supercomputer data center");
-  if (cat !== "hardware") queries.push("semiconductor microchip macro");
-
-  return [...new Set(queries)];
+  if (specificKeywords.length >= 3) queries.push(specificKeywords.slice(0, 3).join(" "));
+  else if (specificKeywords.length === 2) queries.push(specificKeywords.join(" "));
+  // A single generic word is not a safe photo search.  Allocation will use
+  // a labelled illustration rather than a category stock photograph.
+  return [...new Set(queries.map((q) => q.trim()).filter(Boolean))].slice(0, 6);
 }
 
 async function fetchJson(url, { timeoutMs = 6000, fetchFn = fetch } = {}) {
@@ -1314,12 +1769,20 @@ async function searchWikimediaCommons(query, { timeoutMs = 6000, fetchFn = fetch
     const artist = stripHtmlTags(meta.Artist?.value || "").slice(0, 80);
     const credit = artist ? `${artist} · Wikimedia Commons` : "Wikimedia Commons";
     const providerKey = `wm:${page.pageid || title}`;
+    const cleanTitle = title.replace(/^File:/i, "").replace(/\.[a-z0-9]+$/i, "").replace(/[_-]+/g, " ");
+    const description = stripHtmlTags(meta.ImageDescription?.value || meta.Categories?.value || "");
     out.push({
       url,
       key: providerKey,
       urlKey: normalizeImageUrlKey(url),
       identity: imageIdentityForKey(providerKey),
       provider: "wikimedia",
+      source: "wikimedia",
+      title: cleanTitle,
+      providerTitle: cleanTitle,
+      alt: cleanTitle,
+      description,
+      caption: description,
       credit,
       license,
       width,
@@ -1364,12 +1827,22 @@ async function searchOpenverse(query, { timeoutMs = 6000, fetchFn = fetch } = {}
     const sourceLabel = String(item?.source || "Openverse").trim();
     const credit = creator ? `${creator} · ${sourceLabel}` : `Openverse (${sourceLabel})`;
     const providerKey = `ov:${id}`;
+    const tags = Array.isArray(item?.tags)
+      ? item.tags.map((t) => String(t?.name || t || "")).filter(Boolean)
+      : [];
     out.push({
       url,
       key: providerKey,
       urlKey: normalizeImageUrlKey(url),
       identity: imageIdentityForKey(providerKey),
       provider: "openverse",
+      source: "openverse",
+      title,
+      providerTitle: title,
+      alt: title,
+      description: String(item?.description || ""),
+      caption: String(item?.description || ""),
+      tags,
       credit,
       license,
       width,
@@ -1385,8 +1858,11 @@ async function searchOpenverse(query, { timeoutMs = 6000, fetchFn = fetch } = {}
  */
 export async function fetchLicensedFallbackImage({
   title = "",
+  translatedTitle = "",
   summary = "",
   category = "ai",
+  sourceName = "",
+  sourceUrl = "",
   articleId = "",
   registry,
   usedIdentitiesInRun = new Set(),
@@ -1396,7 +1872,8 @@ export async function fetchLicensedFallbackImage({
   preferProvider = "wikimedia",
   probeFn = probeImageMetadata,
 } = {}) {
-  const queries = extractTopicSearchQueries({ title, summary, category });
+  const context = extractArticleImageContext({ title, translatedTitle, summary, category, sourceName, sourceUrl });
+  const queries = extractTopicSearchQueries({ title, translatedTitle, summary, category });
   const providerOrder =
     preferProvider === "openverse"
       ? [searchOpenverse, searchWikimediaCommons]
@@ -1404,7 +1881,9 @@ export async function fetchLicensedFallbackImage({
 
   for (const query of queries) {
     for (const searchFn of providerOrder) {
-      const candidates = await searchFn(query, { timeoutMs, fetchFn });
+      const foundCandidates = await searchFn(query, { timeoutMs, fetchFn });
+      const candidates = rankImageCandidatesForArticle(foundCandidates, context)
+        .filter((candidate) => candidate.relevanceAccepted);
       for (const cand of candidates) {
         if (!cand.url || !cand.identity) continue;
         if (usedIdentitiesInRun.has(cand.identity)) continue;
@@ -1432,6 +1911,8 @@ export async function fetchLicensedFallbackImage({
             articleId,
             credit: cand.credit,
             license: cand.license,
+            relevanceScore: cand.relevanceScore,
+            relevanceReason: cand.relevanceReason,
           });
           if (!reserved) continue;
           // Also reserve normalized URL hash so another endpoint returning same file cannot repeat it
@@ -1457,9 +1938,20 @@ export async function fetchLicensedFallbackImage({
           key: cand.key,
           identity: cand.identity,
           origin: "fallback",
+          kind: "photo",
           provider: cand.provider,
+          title: cand.title || cand.providerTitle || "",
+          providerTitle: cand.providerTitle || cand.title || "",
+          alt: cand.alt || cand.title || "",
+          caption: cand.caption || cand.description || "",
+          description: cand.description || "",
+          tags: cand.tags || [],
+          width: cand.width || 0,
+          height: cand.height || 0,
           credit: cand.credit,
           license: cand.license,
+          relevanceScore: cand.relevanceScore,
+          relevanceReason: cand.relevanceReason,
         };
       }
     }
@@ -1480,21 +1972,37 @@ export async function fetchLicensedFallbackImage({
 export async function allocateArticleImages({
   articleId = "",
   title = "",
+  translatedTitle = "",
   summary = "",
   category = "ai",
   sourceName = "",
+  sourceUrl = "",
   sourceCandidates = [],
   registry,
   usedIdentitiesInRun = new Set(),
   usedKeysInRun = new Set(),
+  // Deprecated: images from other same-site articles are not evidence for
+  // this article and are intentionally never used as its photo.
   fetchSameSiteCandidatesFn = null,
   probeFn = probeImageMetadata,
   fetchFallbackFn = fetchLicensedFallbackImage,
   fetchFn = fetch,
   timeoutMs = 5000,
 } = {}) {
+  void fetchSameSiteCandidatesFn;
+  const context = extractArticleImageContext({
+    title,
+    translatedTitle,
+    summary,
+    category,
+    sourceName,
+    sourceUrl,
+  });
+
   const tryReserveSourceCandidates = async (candidates) => {
-    for (const cand of candidates) {
+    const ranked = rankImageCandidatesForArticle(candidates, context)
+      .filter((candidate) => candidate.relevanceAccepted);
+    for (const cand of ranked) {
       const url = unwrapProxyOrRedirectUrl(cand?.url || cand);
       if (!url || isBlockedImageCandidate(url, cand)) continue;
       const key = normalizeImageUrlKey(url);
@@ -1533,6 +2041,8 @@ export async function allocateArticleImages({
           articleId,
           credit,
           license: "",
+          relevanceScore: cand.relevanceScore,
+          relevanceReason: cand.relevanceReason,
         });
         if (!reserved) continue;
         if (fpIdentity) {
@@ -1543,6 +2053,8 @@ export async function allocateArticleImages({
             provider: sourceName || "source",
             articleId,
             credit,
+            relevanceScore: cand.relevanceScore,
+            relevanceReason: cand.relevanceReason,
           });
           if (!fpReserved) continue;
         }
@@ -1559,93 +2071,106 @@ export async function allocateArticleImages({
         key: finalKey,
         identity: finalIdentity,
         origin: "source",
+        kind: "photo",
         credit,
         license: "",
+        alt: String(cand.alt || "").slice(0, 300),
+        caption: String(cand.caption || "").slice(0, 300),
+        sourceKind: String(cand.source || "source"),
+        relevanceScore: cand.relevanceScore,
+        relevanceReason: cand.relevanceReason,
+        needsRepair: false,
       };
     }
     return null;
   };
 
-  // Priority 1: source article candidates
-  let primary = await tryReserveSourceCandidates(sourceCandidates);
-
-  // Priority 1b: official same-site related page/gallery if article's own images were used/blocked
-  if (!primary && typeof fetchSameSiteCandidatesFn === "function") {
-    const extraCandidates = await fetchSameSiteCandidatesFn();
-    if (Array.isArray(extraCandidates) && extraCandidates.length > 0) {
-      primary = await tryReserveSourceCandidates(extraCandidates);
-    }
-  }
-
-  // Priority 2: topic-relevant zero-key CC fallback (Wikimedia Commons / Openverse)
-  if (!primary) {
-    primary = await fetchFallbackFn({
-      title,
-      summary,
-      category,
-      articleId,
-      registry,
-      usedIdentitiesInRun,
-      usedKeysInRun,
-      fetchFn,
-      timeoutMs,
-      preferProvider: "wikimedia",
-      probeFn,
-    });
-  }
-
-  // Always reserve a DISTINCT unique fallbackImageUrl for runtime image-load failures on device
-  let fallback = await fetchFallbackFn({
-    title,
-    summary,
-    category,
+  const reserveIllustration = async (role) => reserveCategoryIllustration({
     articleId,
+    title,
+    category,
+    role,
     registry,
     usedIdentitiesInRun,
-    usedKeysInRun,
-    fetchFn,
-    timeoutMs,
-    preferProvider: primary?.provider === "wikimedia" ? "openverse" : "wikimedia",
-    probeFn,
   });
-  if (!fallback) {
-    // Delivery condition: no article without a distinct fallback. Try the
-    // other provider / broader category queries once more before giving up.
-    fallback = await fetchFallbackFn({
-      title: "",
-      summary: "",
+  const relevantProviderImage = async (preferProvider) => {
+    const found = await fetchFallbackFn({
+      title,
+      translatedTitle,
+      summary,
       category,
+      sourceName,
+      sourceUrl,
       articleId,
       registry,
       usedIdentitiesInRun,
       usedKeysInRun,
       fetchFn,
       timeoutMs,
-      preferProvider: primary?.provider === "openverse" ? "wikimedia" : "openverse",
+      preferProvider,
       probeFn,
     });
-  }
+    if (!found?.url) return null;
+    // Defence in depth for injected/legacy fallback functions: a provider
+    // photo still has to prove relevance to this exact article.
+    const relevance = scoreImageRelevance({
+      ...found,
+      source: found.provider || found.origin || "fallback",
+      title: found.title || found.providerTitle || "",
+      alt: found.alt || found.title || found.providerTitle || "",
+      caption: found.caption || found.description || "",
+    }, context);
+    const score = Number(found.relevanceScore ?? relevance.score);
+    if (!relevance.accepted || score < relevance.threshold) return null;
+    return {
+      ...found,
+      kind: "photo",
+      alt: String(found.alt || found.title || found.providerTitle || "").slice(0, 300),
+      caption: String(found.caption || found.description || "").slice(0, 300),
+      sourceKind: String(found.provider || found.origin || "fallback"),
+      relevanceScore: score,
+      relevanceReason: found.relevanceReason || relevance.reasons.join(";"),
+      needsRepair: false,
+    };
+  };
 
-  // If primary failed completely (e.g. provider temporarily unreachable), promote fallback
-  if (!primary && fallback) {
-    primary = fallback;
-    fallback = null;
-  }
+  // Priority 1: a relevant photo from the exact source article.
+  // Priority 2: a relevant licensed photo matching entities/exact topic.
+  // Priority 3: a clearly labelled unique category illustration.  A generic
+  // category photograph is never promoted to look like the article photo.
+  let primary = await tryReserveSourceCandidates(sourceCandidates);
+  if (!primary) primary = await relevantProviderImage("wikimedia");
+  if (!primary) primary = await reserveIllustration("primary");
+
+  // Distinct runtime fallback: another relevant photo if one exists,
+  // otherwise a distinct illustration seed.  Never a generic stock photo.
+  let fallback = await relevantProviderImage(primary?.provider === "wikimedia" ? "openverse" : "wikimedia");
+  if (!fallback) fallback = await reserveIllustration("fallback");
+
+  const describe = (image, prefix) => ({
+    [`${prefix}Url`]: image?.url || "",
+    [`${prefix}ThumbnailUrl`]: image?.url ? deriveThumbnailUrl(image.url, 720, 405) : "",
+    [`${prefix}Identity`]: image?.identity || "",
+    [`${prefix}Origin`]: image?.origin || "",
+    [`${prefix}Kind`]: image?.kind || (image?.url ? "photo" : ""),
+    [`${prefix}Credit`]: image?.credit || "",
+    [`${prefix}License`]: image?.license || "",
+    [`${prefix}Alt`]: image?.alt || "",
+    [`${prefix}Caption`]: image?.caption || "",
+    [`${prefix}SourceKind`]: image?.sourceKind || "",
+    [`${prefix}RelevanceScore`]: Number(image?.relevanceScore || 0),
+    [`${prefix}RelevanceReason`]: image?.relevanceReason || "",
+    [`${prefix}NeedsRepair`]: Boolean(image?.needsRepair),
+  });
 
   return {
-    imageUrl: primary?.url || "",
-    imageThumbnailUrl: primary?.url ? deriveThumbnailUrl(primary.url, 720, 405) : "",
-    imageIdentity: primary?.identity || "",
-    imageOrigin: primary?.origin || "",
-    imageCredit: primary?.credit || "",
-    imageLicense: primary?.license || "",
-    fallbackImageUrl: fallback?.url || "",
-    fallbackImageThumbnailUrl: fallback?.url ? deriveThumbnailUrl(fallback.url, 720, 405) : "",
-    fallbackImageIdentity: fallback?.identity || "",
-    fallbackImageCredit: fallback?.credit || "",
-    fallbackImageLicense: fallback?.license || "",
+    ...describe(primary, "image"),
+    ...describe(fallback, "fallbackImage"),
+    // Compatibility aliases used by older callers/tests.
+    imageNeedsRepair: Boolean(primary?.needsRepair),
   };
 }
+
 
 // ---------------------------------------------------------------------------
 // Existing Articles Image Remediation (Last 300 + bounded continuation)
@@ -1658,10 +2183,58 @@ export async function allocateArticleImages({
  *
  * Never deletes stories. Never modifies title, summary, bodyMarkdown, or comments.
  */
+export async function reserveCategoryIllustration({
+  articleId = "",
+  title = "",
+  category = "ai",
+  role = "primary",
+  registry = null,
+  usedIdentitiesInRun = new Set(),
+} = {}) {
+  for (let variant = 0; variant < 8; variant++) {
+    const seed = `illustration:${articleId || title}:${role}:${category}:${variant}`;
+    const identity = imageIdentityForKey(seed);
+    if (usedIdentitiesInRun.has(identity)) continue;
+    if (registry && await registry.isReserved(identity)) continue;
+    if (registry) {
+      const reserved = await registry.reserve(identity, {
+        key: seed,
+        url: "",
+        origin: "illustration",
+        provider: "ai-pulse",
+        articleId,
+        credit: "איור AI Pulse",
+        license: "",
+        relevanceScore: 0,
+        relevanceReason: "category_illustration_no_relevant_photo",
+      });
+      if (!reserved) return null;
+    }
+    usedIdentitiesInRun.add(identity);
+    return {
+      url: "",
+      key: seed,
+      identity,
+      origin: "illustration",
+      kind: "illustration",
+      credit: "איור AI Pulse",
+      license: "",
+      alt: "",
+      caption: "",
+      sourceKind: "category_illustration",
+      relevanceScore: 0,
+      relevanceReason: "category_illustration_no_relevant_photo",
+      needsRepair: true,
+    };
+  }
+  return null;
+}
+
 export async function remediateExistingArticlesImages({
   articles = [],
   registry,
   maxReplacements = 20,
+  maxFallbackBackfills = 20,
   maxProbes = 12,
   extractCandidatesForArticleFn = null,
   probeFn = probeImageMetadata,
@@ -1669,12 +2242,16 @@ export async function remediateExistingArticlesImages({
   fetchFn = fetch,
   timeoutMs = 5000,
   applyPatchFn = null,
+  nowMs = Date.now(),
 } = {}) {
   const stats = {
     imageAuditChecked: articles.length,
     imageAuditDuplicates: 0,
     imageAuditReplacedSource: 0,
     imageAuditReplacedFallback: 0,
+    imageAuditReplacedIllustration: 0,
+    imageAuditSuspectRelevance: 0,
+    imageAuditMarkedNeedsRepair: 0,
     imageAuditBackfilledMeta: 0,
     imageAuditRemaining: 0,
   };
@@ -1682,8 +2259,26 @@ export async function remediateExistingArticlesImages({
   const usedIdentities = new Set();
   const usedKeys = new Set();
   let replacementsDone = 0;
+  let fallbackBackfillsDone = 0;
   let probesDone = 0;
   const patches = [];
+  const repairRetryMs = 7 * 24 * 60 * 60 * 1000;
+
+  const imagePatchFields = (allocated, prefix) => ({
+    [`${prefix}Url`]: allocated[`${prefix}Url`] || "",
+    [`${prefix}ThumbnailUrl`]: allocated[`${prefix}ThumbnailUrl`] || "",
+    [`${prefix}Identity`]: allocated[`${prefix}Identity`] || "",
+    [`${prefix}Origin`]: allocated[`${prefix}Origin`] || "",
+    [`${prefix}Kind`]: allocated[`${prefix}Kind`] || "",
+    [`${prefix}Credit`]: allocated[`${prefix}Credit`] || "",
+    [`${prefix}License`]: allocated[`${prefix}License`] || "",
+    [`${prefix}Alt`]: allocated[`${prefix}Alt`] || "",
+    [`${prefix}Caption`]: allocated[`${prefix}Caption`] || "",
+    [`${prefix}SourceKind`]: allocated[`${prefix}SourceKind`] || "",
+    [`${prefix}RelevanceScore`]: Number(allocated[`${prefix}RelevanceScore`] || 0),
+    [`${prefix}RelevanceReason`]: allocated[`${prefix}RelevanceReason`] || "",
+    [`${prefix}NeedsRepair`]: Boolean(allocated[`${prefix}NeedsRepair`]),
+  });
 
   for (const item of articles) {
     const id = String(item?.id || "");
@@ -1694,27 +2289,41 @@ export async function remediateExistingArticlesImages({
     const curFallbackUrl = unwrapProxyOrRedirectUrl(data.fallbackImageUrl || "");
     const curFallbackKey = curFallbackUrl ? normalizeImageUrlKey(curFallbackUrl) : "";
     const curFallbackId = data.fallbackImageIdentity || (curFallbackKey ? imageIdentityForKey(curFallbackKey) : "");
+    const assessment = assessExistingArticleImage(data);
+    const fallbackAssessment = assessExistingArticleImage({
+      ...data,
+      imageUrl: data.fallbackImageUrl || "",
+      imageOrigin: data.fallbackImageOrigin || (data.fallbackImageUrl ? "fallback" : ""),
+      imageKind: data.fallbackImageKind || "",
+      imageAlt: data.fallbackImageAlt || "",
+      imageCaption: data.fallbackImageCaption || "",
+      imageSourceKind: data.fallbackImageSourceKind || "",
+      imageRelevanceScore: data.fallbackImageRelevanceScore,
+      imageRelevanceReason: data.fallbackImageRelevanceReason || "",
+    });
 
-    const isLegacy = !curUrl || isLegacyGenericImage(curUrl) || isBlockedImageCandidate(curUrl);
+    const isIllustration = data.imageKind === "illustration" || data.imageOrigin === "illustration";
+    const isLegacy = !isIllustration && (!curUrl || isLegacyGenericImage(curUrl) || isBlockedImageCandidate(curUrl));
     const isDup = Boolean(curIdentity && usedIdentities.has(curIdentity));
     let isBroken = false;
-
-    if (!isLegacy && !isDup && probesDone < maxProbes && curUrl) {
+    if (!isIllustration && !isLegacy && !isDup && probesDone < maxProbes && curUrl) {
       probesDone++;
       const probe = await probeFn(curUrl, { timeoutMs, fetchFn });
       if (!probe?.ok) isBroken = true;
     }
-
     if (isDup) stats.imageAuditDuplicates++;
+    if (assessment.suspect) stats.imageAuditSuspectRelevance++;
 
-    const needsPrimaryReplace = isLegacy || isDup || isBroken;
-    const needsFallbackBackfill =
-      !curFallbackUrl ||
+    const hardReplace = isLegacy || isDup || isBroken;
+    const recentlyChecked = Number(data.imageRepairCheckedAt || 0) > nowMs - repairRetryMs;
+    const relevanceRepairDue = assessment.needsRepair && !recentlyChecked;
+    const needsFallbackReplace =
+      (!curFallbackUrl && data.fallbackImageKind !== "illustration" && data.fallbackImageOrigin !== "illustration") ||
       isLegacyGenericImage(curFallbackUrl) ||
-      (curFallbackId && (curFallbackId === curIdentity || usedIdentities.has(curFallbackId)));
+      Boolean(curFallbackId && (curFallbackId === curIdentity || usedIdentities.has(curFallbackId))) ||
+      fallbackAssessment.suspect;
 
-    if (!needsPrimaryReplace) {
-      // Keep this first/valid occurrence and register it
+    if (!hardReplace && !relevanceRepairDue) {
       if (curIdentity) {
         usedIdentities.add(curIdentity);
         if (curKey) usedKeys.add(curKey);
@@ -1726,22 +2335,20 @@ export async function remediateExistingArticlesImages({
             articleId: id,
             credit: data.imageCredit || "",
             license: data.imageLicense || "",
+            relevanceScore: assessment.score,
+            relevanceReason: assessment.reason,
           });
         }
       }
-      if (!needsFallbackBackfill && curFallbackId) {
+      if (!needsFallbackReplace && curFallbackId) {
         usedIdentities.add(curFallbackId);
         if (curFallbackKey) usedKeys.add(curFallbackKey);
       }
 
       const patch = {};
       const wantedThumb = curUrl ? deriveThumbnailUrl(curUrl, 720, 405) : "";
-      if (wantedThumb && data.imageThumbnailUrl !== wantedThumb) {
-        patch.imageThumbnailUrl = wantedThumb;
-      }
-      const wantedFallbackThumb = curFallbackUrl
-        ? deriveThumbnailUrl(curFallbackUrl, 720, 405)
-        : "";
+      if (wantedThumb && data.imageThumbnailUrl !== wantedThumb) patch.imageThumbnailUrl = wantedThumb;
+      const wantedFallbackThumb = curFallbackUrl ? deriveThumbnailUrl(curFallbackUrl, 720, 405) : "";
       if (wantedFallbackThumb && data.fallbackImageThumbnailUrl !== wantedFallbackThumb) {
         patch.fallbackImageThumbnailUrl = wantedFallbackThumb;
       }
@@ -1749,35 +2356,97 @@ export async function remediateExistingArticlesImages({
         patch.imageIdentity = curIdentity;
         patch.imageOrigin = data.imageOrigin || "source";
       }
-      if (needsFallbackBackfill && replacementsDone < maxReplacements) {
-        const fb = await fetchFallbackFn({
+      if (data.imageRelevanceScore === undefined || data.imageRelevanceScore === null) {
+        patch.imageRelevanceScore = assessment.score;
+        patch.imageRelevanceReason = assessment.reason;
+        patch.imageNeedsRepair = Boolean(assessment.needsRepair);
+        if (assessment.needsRepair) patch.imageRepairCheckedAt = nowMs;
+      }
+      if (needsFallbackReplace && fallbackBackfillsDone < maxFallbackBackfills) {
+        const context = extractArticleImageContext({
           title: data.sourceTitle || data.title || "",
+          translatedTitle: data.title || "",
           summary: data.summary || "",
           category: data.category || "ai",
+          sourceName: data.sourceName || "",
+          sourceUrl: data.sourceUrl || "",
+        });
+        let fb = await fetchFallbackFn({
+          title: data.sourceTitle || data.title || "",
+          translatedTitle: data.title || "",
+          summary: data.summary || "",
+          category: data.category || "ai",
+          sourceName: data.sourceName || "",
+          sourceUrl: data.sourceUrl || "",
           articleId: id,
           registry,
           usedIdentitiesInRun: usedIdentities,
           usedKeysInRun: usedKeys,
           fetchFn,
           timeoutMs,
+          probeFn,
         });
         if (fb?.url) {
-          patch.fallbackImageUrl = fb.url;
-          patch.fallbackImageThumbnailUrl = deriveThumbnailUrl(fb.url, 720, 405);
-          patch.fallbackImageIdentity = fb.identity;
-          patch.fallbackImageCredit = fb.credit;
-          patch.fallbackImageLicense = fb.license;
+          const relevance = scoreImageRelevance({
+            ...fb,
+            source: fb.provider || fb.origin || "fallback",
+            title: fb.title || fb.providerTitle || "",
+            alt: fb.alt || fb.title || fb.providerTitle || "",
+            caption: fb.caption || fb.description || "",
+          }, context);
+          if (!relevance.accepted) fb = null;
+          else {
+            fb = {
+              ...fb,
+              kind: "photo",
+              alt: fb.alt || fb.title || "",
+              caption: fb.caption || fb.description || "",
+              sourceKind: fb.provider || fb.origin || "fallback",
+              relevanceScore: Number(fb.relevanceScore ?? relevance.score),
+              relevanceReason: fb.relevanceReason || relevance.reasons.join(";"),
+              needsRepair: false,
+            };
+          }
+        }
+        if (!fb) {
+          fb = await reserveCategoryIllustration({
+            articleId: id,
+            title: data.title || data.sourceTitle || "",
+            category: data.category || "ai",
+            role: "fallback",
+            registry,
+            usedIdentitiesInRun: usedIdentities,
+          });
+        }
+        if (fb) {
+          fallbackBackfillsDone++;
+          Object.assign(patch, imagePatchFields({
+            fallbackImageUrl: fb.url || "",
+            fallbackImageThumbnailUrl: fb.url ? deriveThumbnailUrl(fb.url, 720, 405) : "",
+            fallbackImageIdentity: fb.identity,
+            fallbackImageOrigin: fb.origin || "fallback",
+            fallbackImageKind: fb.kind || "photo",
+            fallbackImageCredit: fb.credit || "",
+            fallbackImageLicense: fb.license || "",
+            fallbackImageAlt: fb.alt || "",
+            fallbackImageCaption: fb.caption || "",
+            fallbackImageSourceKind: fb.sourceKind || fb.provider || "fallback",
+            fallbackImageRelevanceScore: Number(fb.relevanceScore || 0),
+            fallbackImageRelevanceReason: fb.relevanceReason || "",
+            fallbackImageNeedsRepair: Boolean(fb.needsRepair),
+          }, "fallbackImage"));
+          if (fb.identity) usedIdentities.add(fb.identity);
         }
       }
       if (Object.keys(patch).length > 0) {
         stats.imageAuditBackfilledMeta++;
+        if (patch.imageNeedsRepair) stats.imageAuditMarkedNeedsRepair++;
         patches.push({ id, ref: item?.ref, patch });
         if (applyPatchFn) await applyPatchFn(item, patch);
       }
       continue;
     }
 
-    // Needs primary replacement — respect bounded batch quota
     if (replacementsDone >= maxReplacements) {
       stats.imageAuditRemaining++;
       continue;
@@ -1792,47 +2461,69 @@ export async function remediateExistingArticlesImages({
       }
     }
 
+    // For a merely suspect photo, do not let the current identity block a
+    // better exact-source candidate, but also do not swap it for an
+    // illustration or generic provider photo.
+    const allocationUsedIdentities = new Set(usedIdentities);
+    const allocationUsedKeys = new Set(usedKeys);
+    if (!hardReplace && curIdentity) {
+      allocationUsedIdentities.delete(curIdentity);
+      if (curKey) allocationUsedKeys.delete(curKey);
+    }
     const allocated = await allocateArticleImages({
       articleId: id,
       title: data.sourceTitle || data.title || "",
+      translatedTitle: data.title || "",
       summary: data.summary || "",
       category: data.category || "ai",
       sourceName: data.sourceName || "",
+      sourceUrl: data.sourceUrl || "",
       sourceCandidates,
       registry,
-      usedIdentitiesInRun: usedIdentities,
-      usedKeysInRun: usedKeys,
+      usedIdentitiesInRun: allocationUsedIdentities,
+      usedKeysInRun: allocationUsedKeys,
       probeFn,
       fetchFallbackFn,
       fetchFn,
       timeoutMs,
     });
 
-    if (allocated.imageUrl) {
+    const allocatedIsBetterPhoto =
+      allocated.imageKind === "photo" &&
+      allocated.imageUrl &&
+      allocated.imageIdentity !== curIdentity &&
+      Number(allocated.imageRelevanceScore || 0) > assessment.score;
+
+    if (hardReplace ? Boolean(allocated.imageIdentity) : allocatedIsBetterPhoto) {
       replacementsDone++;
       if (allocated.imageOrigin === "source") stats.imageAuditReplacedSource++;
+      else if (allocated.imageKind === "illustration") stats.imageAuditReplacedIllustration++;
       else stats.imageAuditReplacedFallback++;
 
-      // STRICT: only touch image metadata fields; NEVER touch title/summary/bodyMarkdown/comments
       const patch = {
-        imageUrl: allocated.imageUrl,
-        imageThumbnailUrl: allocated.imageThumbnailUrl || deriveThumbnailUrl(allocated.imageUrl, 720, 405),
-        imageIdentity: allocated.imageIdentity,
-        imageOrigin: allocated.imageOrigin,
-        imageCredit: allocated.imageCredit,
-        imageLicense: allocated.imageLicense,
-        fallbackImageUrl: allocated.fallbackImageUrl,
-        fallbackImageThumbnailUrl:
-          allocated.fallbackImageThumbnailUrl ||
-          deriveThumbnailUrl(allocated.fallbackImageUrl, 720, 405),
-        fallbackImageIdentity: allocated.fallbackImageIdentity,
-        fallbackImageCredit: allocated.fallbackImageCredit,
-        fallbackImageLicense: allocated.fallbackImageLicense,
+        ...imagePatchFields(allocated, "image"),
+        ...imagePatchFields(allocated, "fallbackImage"),
+        imageRepairCheckedAt: nowMs,
       };
+      if (allocated.imageIdentity) usedIdentities.add(allocated.imageIdentity);
+      if (allocated.fallbackImageIdentity) usedIdentities.add(allocated.fallbackImageIdentity);
       patches.push({ id, ref: item?.ref, patch });
       if (applyPatchFn) await applyPatchFn(item, patch);
     } else {
+      // Keep the existing photo, mark it for a future bounded retry, and
+      // never replace it with a less relevant/generic image.
+      if (curIdentity) usedIdentities.add(curIdentity);
+      if (curKey) usedKeys.add(curKey);
+      const patch = {
+        imageRelevanceScore: assessment.score,
+        imageRelevanceReason: assessment.reason,
+        imageNeedsRepair: true,
+        imageRepairCheckedAt: nowMs,
+      };
+      stats.imageAuditMarkedNeedsRepair++;
       stats.imageAuditRemaining++;
+      patches.push({ id, ref: item?.ref, patch });
+      if (applyPatchFn) await applyPatchFn(item, patch);
     }
   }
 

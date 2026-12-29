@@ -360,6 +360,13 @@ export function isSameStory(itemA, itemB, { matchImage = true } = {}) {
     return true;
   }
 
+  // Title-only index entries (meta/titleIndex keptTitles carry no timestamp)
+  // already had their exact/similar-headline checks above. They must not go
+  // on to entity/topic clustering: without a time bound, an old headline
+  // like "OpenAI launches..." blocked every genuinely new OpenAI launch
+  // story forever, starving the feed and freezing the lead headline.
+  if (!fpA.publishedAtMs || !fpB.publishedAtMs) return false;
+
   // Time-bounded cross-outlet story clustering (within 48 hours)
   const bothTimed = fpA.publishedAtMs > 0 && fpB.publishedAtMs > 0;
   const withinWindow = !bothTimed || Math.abs(fpA.publishedAtMs - fpB.publishedAtMs) <= SAME_STORY_WINDOW_MS;
