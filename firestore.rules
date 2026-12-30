@@ -37,20 +37,38 @@ service cloud.firestore {
     }
 
     function isValidSourcesList(sources) {
+      // Rules cannot iterate; check every allowed slot so later elements
+      // cannot smuggle oversized/non-string values into a document.
       return sources is list &&
              sources.size() <= 15 &&
-             (sources.size() == 0 || (sources[0] is string && sources[0].size() <= 1000));
+             (sources.size() <= 0 || (sources[0] is string && sources[0].size() <= 1000)) &&
+             (sources.size() <= 1 || (sources[1] is string && sources[1].size() <= 1000)) &&
+             (sources.size() <= 2 || (sources[2] is string && sources[2].size() <= 1000)) &&
+             (sources.size() <= 3 || (sources[3] is string && sources[3].size() <= 1000)) &&
+             (sources.size() <= 4 || (sources[4] is string && sources[4].size() <= 1000)) &&
+             (sources.size() <= 5 || (sources[5] is string && sources[5].size() <= 1000)) &&
+             (sources.size() <= 6 || (sources[6] is string && sources[6].size() <= 1000)) &&
+             (sources.size() <= 7 || (sources[7] is string && sources[7].size() <= 1000)) &&
+             (sources.size() <= 8 || (sources[8] is string && sources[8].size() <= 1000)) &&
+             (sources.size() <= 9 || (sources[9] is string && sources[9].size() <= 1000)) &&
+             (sources.size() <= 10 || (sources[10] is string && sources[10].size() <= 1000)) &&
+             (sources.size() <= 11 || (sources[11] is string && sources[11].size() <= 1000)) &&
+             (sources.size() <= 12 || (sources[12] is string && sources[12].size() <= 1000)) &&
+             (sources.size() <= 13 || (sources[13] is string && sources[13].size() <= 1000)) &&
+             (sources.size() <= 14 || (sources[14] is string && sources[14].size() <= 1000));
     }
 
     function isValidUserProfile(data, userId) {
       return data.uid is string &&
              data.uid == userId &&
              data.email is string && data.email.size() >= 3 && data.email.size() <= 200 &&
+             request.auth.token.email is string &&
+             data.email.lower() == request.auth.token.email.lower() &&
              (!('displayName' in data) || (data.displayName is string && data.displayName.size() <= 120)) &&
              (!('photoUrl' in data) || (data.photoUrl is string && data.photoUrl.size() <= 1000)) &&
              (!('deviceModel' in data) || (data.deviceModel is string && data.deviceModel.size() <= 120)) &&
              (!('appVersion' in data) || (data.appVersion is string && data.appVersion.size() <= 40)) &&
-             isValidTimestamp(data.firstSeen) &&
+             (!('firstSeen' in data) || isValidTimestamp(data.firstSeen)) &&
              isValidTimestamp(data.lastSeen);
     }
 
@@ -153,9 +171,20 @@ service cloud.firestore {
     }
 
     function isValidFollowKeywords(keywords) {
-      // Rules cannot iterate list elements; bound the count here and let
-      // clients enforce per-keyword length (2..40 chars, max 10).
-      return keywords is list && keywords.size() <= 10;
+      // Rules cannot iterate; check every allowed slot (2..40 chars each).
+      // Without this, the public newsletter create could store 10 huge
+      // strings/maps in one document.
+      return keywords is list && keywords.size() <= 10 &&
+             (keywords.size() <= 0 || (keywords[0] is string && keywords[0].size() >= 2 && keywords[0].size() <= 40)) &&
+             (keywords.size() <= 1 || (keywords[1] is string && keywords[1].size() >= 2 && keywords[1].size() <= 40)) &&
+             (keywords.size() <= 2 || (keywords[2] is string && keywords[2].size() >= 2 && keywords[2].size() <= 40)) &&
+             (keywords.size() <= 3 || (keywords[3] is string && keywords[3].size() >= 2 && keywords[3].size() <= 40)) &&
+             (keywords.size() <= 4 || (keywords[4] is string && keywords[4].size() >= 2 && keywords[4].size() <= 40)) &&
+             (keywords.size() <= 5 || (keywords[5] is string && keywords[5].size() >= 2 && keywords[5].size() <= 40)) &&
+             (keywords.size() <= 6 || (keywords[6] is string && keywords[6].size() >= 2 && keywords[6].size() <= 40)) &&
+             (keywords.size() <= 7 || (keywords[7] is string && keywords[7].size() >= 2 && keywords[7].size() <= 40)) &&
+             (keywords.size() <= 8 || (keywords[8] is string && keywords[8].size() >= 2 && keywords[8].size() <= 40)) &&
+             (keywords.size() <= 9 || (keywords[9] is string && keywords[9].size() >= 2 && keywords[9].size() <= 40));
     }
 
     function isValidNewsletterPrefs(data) {
@@ -222,8 +251,8 @@ service cloud.firestore {
       return isSignedIn() &&
              request.auth.token.email_verified == true &&
              request.auth.token.email is string &&
-             prev.email is string &&
-             request.auth.token.email.lower() == prev.email.lower();
+             prev.get('email', '') is string &&
+             request.auth.token.email.lower() == prev.get('email', '').lower();
     }
 
     // Proof for profile transitions: verified email owner, OR the caller
@@ -243,12 +272,12 @@ service cloud.firestore {
     // possession of the token itself.
     function hasNewsletterProof(data, prev) {
       return isNewsletterEmailOwner(prev) ||
-             (prev.unsubscribeToken is string &&
-              prev.unsubscribeToken.size() == 36 &&
+             (prev.get('unsubscribeToken', '') is string &&
+              prev.get('unsubscribeToken', '').size() == 36 &&
               data.get('unsubscribeTokenAttempt', '') is string &&
               data.get('unsubscribeTokenAttempt', '').size() > 37 &&
               data.get('unsubscribeTokenAttempt', '').split(':')[0] ==
-                prev.unsubscribeToken &&
+                prev.get('unsubscribeToken', '') &&
               data.get('unsubscribeTokenAttempt', '') !=
                 prev.get('unsubscribeTokenAttempt', ''));
     }
@@ -260,15 +289,16 @@ service cloud.firestore {
     function isValidNewsletterConfirm(data, prev) {
       return prev.status == 'pending' &&
              data.status == 'subscribed' &&
-             prev.confirmationToken is string &&
-             prev.confirmationToken.size() == 36 &&
+             prev.get('confirmationToken', '') is string &&
+             prev.get('confirmationToken', '').size() == 36 &&
              data.get('confirmationTokenAttempt', '') is string &&
              data.get('confirmationTokenAttempt', '').size() > 37 &&
              data.get('confirmationTokenAttempt', '').split(':')[0] ==
-               prev.confirmationToken &&
+               prev.get('confirmationToken', '') &&
              data.get('confirmationTokenAttempt', '') !=
                prev.get('confirmationTokenAttempt', '') &&
-             data.confirmationToken == prev.confirmationToken &&
+             data.get('confirmationToken', null) ==
+               prev.get('confirmationToken', null) &&
              data.confirmedAt is timestamp && data.confirmedAt == request.time &&
              data.updatedAt is timestamp && data.updatedAt == request.time &&
              data.diff(prev).affectedKeys().hasOnly(
@@ -282,7 +312,8 @@ service cloud.firestore {
       return prev.status in ['subscribed', 'pending'] &&
              data.status == 'unsubscribed' &&
              hasNewsletterProof(data, prev) &&
-             data.unsubscribeToken == prev.unsubscribeToken &&
+             data.get('unsubscribeToken', null) ==
+               prev.get('unsubscribeToken', null) &&
              data.updatedAt is timestamp && data.updatedAt == request.time &&
              data.diff(prev).affectedKeys().hasOnly(
                ['status', 'updatedAt', 'unsubscribeTokenAttempt']);
@@ -348,10 +379,10 @@ service cloud.firestore {
                (data.textScale is number &&
                 data.textScale >= 0.8 && data.textScale <= 1.5)) &&
              (!('interests' in data) ||
-               (data.interests is list && data.interests.size() <= 9 &&
+               (data.interests is list && data.interests.size() <= 10 &&
                 data.interests.hasOnly(['all', 'ai', 'models', 'tools',
                                         'hardware', 'security', 'wonder',
-                                        'research']))) &&
+                                        'research', 'computers', 'coding']))) &&
              (!('followCompanies' in data) ||
                isValidFollowCompanies(data.followCompanies)) &&
              (!('followKeywords' in data) ||
@@ -412,6 +443,7 @@ service cloud.firestore {
                          isValidId(commentId) &&
                          incoming().keys().hasAll(['articleId', 'authorUid', 'authorName', 'text', 'createdAt']) &&
                          incoming().keys().hasOnly(['articleId', 'authorUid', 'authorName', 'authorPhotoUrl', 'text', 'createdAt']) &&
+                         incoming().createdAt == request.time &&
                          isValidComment(incoming(), articleId);
         allow update: if false;
         allow delete: if isSignedIn() &&
@@ -433,6 +465,7 @@ service cloud.firestore {
                        incoming().keys().hasOnly(['articleId', 'articleTitle', 'reason', 'details', 'reporterUid', 'status', 'createdAt']) &&
                        incoming().reporterUid == request.auth.uid &&
                        incoming().status == 'open' &&
+                       incoming().createdAt == request.time &&
                        isValidArticleReportShape(incoming()) &&
                        exists(/databases/$(database)/documents/articles/$(incoming().articleId));
       allow update: if isAdmin() &&
@@ -496,10 +529,18 @@ service cloud.firestore {
              (!('approved' in data) || data.approved is bool) &&
              (!('actionType' in data) || (data.actionType is string && data.actionType in ['delete_article', 'delete_comment', 'pause_notifications', 'check_server', 'trigger_scan'])) &&
              (
-               data.type == 'question' ||
                (
+                 data.type == 'question' &&
+                 !('approved' in data) && !('actionType' in data) &&
+                 !('actionLabel' in data) && !('commentId' in data)
+               ) ||
+               (
+                 data.type == 'action' &&
                  ('approved' in data && data.approved == true) &&
-                 ('actionType' in data && data.actionType in ['delete_article', 'delete_comment', 'pause_notifications', 'check_server', 'trigger_scan'])
+                 ('actionType' in data && data.actionType in ['delete_article', 'delete_comment', 'pause_notifications', 'check_server', 'trigger_scan']) &&
+                 !('chatId' in data) && !('messageId' in data) &&
+                 !('articleContext' in data) &&
+                 data.question.size() <= 160
                )
              );
     }
@@ -559,7 +600,8 @@ service cloud.firestore {
 
     match /adminAiRequests/{requestId} {
       allow list: if ownsAdminAiRequest(existing());
-      allow get: if isValidId(requestId) && ownsAdminAiRequest(existing());
+      allow get: if isAdmin() && isValidId(requestId) &&
+                       (resource == null || ownsAdminAiRequest(existing()));
       allow create: if isAdmin() &&
                        isValidId(requestId) &&
                        (isValidAdminAiRequestCreate(incoming()) || isValidLegacyAdminAiRequestCreate(incoming()));
@@ -599,7 +641,8 @@ service cloud.firestore {
 
     match /adminAiChats/{chatId} {
       allow list: if isAdmin() && existing().adminUid == request.auth.uid;
-      allow get: if ownsAdminAiChat(chatId) && isValidId(chatId);
+      allow get: if isAdmin() && isValidId(chatId) &&
+                       (resource == null || ownsAdminAiChat(chatId));
       allow create: if isAdmin() &&
                        isValidId(chatId) &&
                        incoming().keys().hasAll(['adminUid', 'title', 'lastMessagePreview', 'createdAt', 'updatedAt']) &&
@@ -615,14 +658,18 @@ service cloud.firestore {
 
       match /messages/{messageId} {
         allow list: if ownsAdminAiChat(chatId);
-        allow get: if ownsAdminAiChat(chatId) && isValidId(messageId);
+        allow get: if isAdmin() && isValidId(chatId) && isValidId(messageId) &&
+                         (resource == null || ownsAdminAiChat(chatId));
         allow create: if ownsAdminAiChatAfter(chatId) &&
                          isValidId(chatId) &&
                          isValidId(messageId) &&
                          incoming().keys().hasAll(['role', 'content', 'status', 'errorMessage', 'requestId', 'createdAt', 'updatedAt']) &&
                          incoming().keys().hasOnly(['role', 'content', 'status', 'errorMessage', 'requestId', 'createdAt', 'updatedAt']) &&
                          incoming().role in ['user', 'assistant'] &&
-                         incoming().content is string && incoming().content.size() >= 1 && incoming().content.size() <= 60000 &&
+                         incoming().content is string && incoming().content.size() <= 60000 &&
+                         (incoming().content.size() >= 1 ||
+                           (incoming().role == 'assistant' &&
+                            incoming().status in ['error', 'stopped'])) &&
                          (incoming().role != 'user' || incoming().content.size() <= 30000) &&
                          incoming().status in ['pending', 'done', 'stopped', 'error'] &&
                          (incoming().role != 'assistant' ||
@@ -671,7 +718,7 @@ service cloud.firestore {
                        isValidId(userId) &&
                        isValidUserProfile(incoming(), userId) &&
                        incoming().uid == existing().uid &&
-                       incoming().firstSeen == existing().firstSeen &&
+                       incoming().get('firstSeen', null) == existing().get('firstSeen', null) &&
                        incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'email', 'photoUrl', 'lastSeen', 'deviceModel', 'appVersion']);
       allow delete: if false;
     }

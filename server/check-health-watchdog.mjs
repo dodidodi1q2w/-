@@ -5,7 +5,7 @@ const DATABASE_ID =
   process.env.FIREBASE_DATABASE_ID ||
   "ai-studio-android-aipulse-270afc62-1d29-4fbc-8d37-08b336efbfcc";
 const FIREBASE_SERVICE_ACCOUNT = process.env.FIREBASE_SERVICE_ACCOUNT || "";
-const STALE_THRESHOLD_MS = Number(process.env.STALE_THRESHOLD_MINUTES || "20") * 60 * 1000;
+const STALE_THRESHOLD_MS = (() => { const v = Number(process.env.STALE_THRESHOLD_MINUTES || "20"); return (Number.isFinite(v) && v > 0 ? v : 20) * 60 * 1000; })();
 
 let app;
 if (FIREBASE_SERVICE_ACCOUNT) {
@@ -39,6 +39,18 @@ async function main() {
 
 main().catch((err) => {
   console.error("Watchdog check failed:", err?.message || err);
+  const quotaExhausted =
+    err?.code === 8 ||
+    err?.code === "resource-exhausted" ||
+    /RESOURCE_EXHAUSTED|Quota limit exceeded/i.test(String(err?.message || err || ""));
+  if (quotaExhausted) {
+    // Dispatching a news run cannot help while the daily Firestore read
+    // quota is exhausted; it only burns Actions minutes and more failed
+    // Firestore attempts every 30 minutes until the Pacific reset.
+    console.log("Firestore quota exhausted; not dispatching a recovery run.");
+    process.stdout.write("SHOULD_TRIGGER=false\n");
+    return;
+  }
   // Fail open to let workflow decide safely rather than hiding stale state
   process.stdout.write("SHOULD_TRIGGER=true\n");
 });

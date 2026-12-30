@@ -49,13 +49,22 @@ import {
 // ---------------------------------------------------------------------------
 const GEMINI_API_KEY = process.env.GEMINI_API_KEY || "";
 const GROQ_API_KEY = (process.env.GROQ_API_KEY || "").trim();
+function numEnv(name, fallback, { min = 0, max = Number.MAX_SAFE_INTEGER } = {}) {
+  const raw = process.env[name];
+  if (raw == null || String(raw).trim() === "") return fallback;
+  const value = Number(raw);
+  // A typo'd env var must not become NaN timeouts/caps that silently
+  // abort every AI call or truncate the cycle to saved=0.
+  if (!Number.isFinite(value)) return fallback;
+  return Math.min(max, Math.max(min, value));
+}
 const GROQ_MODEL = (process.env.GROQ_MODEL || "openai/gpt-oss-120b").trim();
-const GROQ_TIMEOUT_MS = Number(process.env.GROQ_TIMEOUT_MS || "45000");
+const GROQ_TIMEOUT_MS = numEnv("GROQ_TIMEOUT_MS", 45000, { min: 1000, max: 120000 });
 const FIREBASE_SERVICE_ACCOUNT = process.env.FIREBASE_SERVICE_ACCOUNT || "";
 const DATABASE_ID =
   process.env.FIREBASE_DATABASE_ID ||
   "ai-studio-android-aipulse-270afc62-1d29-4fbc-8d37-08b336efbfcc";
-const DEFAULT_DAILY_PUSH_LIMIT = Number(process.env.DAILY_PUSH_LIMIT || "300");
+const DEFAULT_DAILY_PUSH_LIMIT = numEnv("DAILY_PUSH_LIMIT", 300, { min: 0, max: 10000 });
 // Ceiling per 5-minute cycle, never a target: only genuinely fresh, unique,
 // relevant stories are published. 6 (was 12): at 12 items in chunks of 2 plus
 // rewrites, a cycle could spend 6-12 Gemini calls; over 264 cycles/day that
@@ -63,20 +72,20 @@ const DEFAULT_DAILY_PUSH_LIMIT = Number(process.env.DAILY_PUSH_LIMIT || "300");
 // the feed went silent until the Pacific-midnight reset (diagnosed
 // 2026-12-30). 6/cycle is still a 72/hour ceiling, far above the genuinely
 // fresh flow, and quota pacing below spreads the budget into the evening.
-const MAX_NEW_PER_RUN = Number(process.env.MAX_NEW_PER_RUN || "6");
+const MAX_NEW_PER_RUN = Math.floor(numEnv("MAX_NEW_PER_RUN", 6, { min: 1, max: 12 }));
 // Self-imposed daily AI budgets (Pacific quota day). Gemini free tier is
 // roughly 500 requests/day on flash-lite (varies per project, not
 // guaranteed); 420 leaves headroom for the admin-AI workflow sharing the
 // same project. Groq free tokens/day (~100K) fits only ~15-20 of our
 // prompts, so Groq is an emergency lane for major stories only.
-const AI_DAILY_GEMINI_BUDGET = Number(process.env.AI_DAILY_GEMINI_BUDGET || "420");
-const AI_DAILY_GROQ_BUDGET = Number(process.env.AI_DAILY_GROQ_BUDGET || "18");
+const AI_DAILY_GEMINI_BUDGET = numEnv("AI_DAILY_GEMINI_BUDGET", 420, { min: 0, max: 100000 });
+const AI_DAILY_GROQ_BUDGET = numEnv("AI_DAILY_GROQ_BUDGET", 18, { min: 0, max: 10000 });
 const REWRITE_MAX_CHUNKS_PER_CYCLE = 2;
-const FEED_TIMEOUT_MS = Number(process.env.FEED_TIMEOUT_MS || "10000");
-const GEMINI_TIMEOUT_MS = Number(process.env.GEMINI_TIMEOUT_MS || "45000");
+const FEED_TIMEOUT_MS = numEnv("FEED_TIMEOUT_MS", 10000, { min: 1000, max: 60000 });
+const GEMINI_TIMEOUT_MS = numEnv("GEMINI_TIMEOUT_MS", 45000, { min: 1000, max: 120000 });
 const MAX_ARTICLE_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 const MAX_FUTURE_SKEW_MS = 15 * 60 * 1000;
-const IMAGE_CHECK_TIMEOUT_MS = Number(process.env.IMAGE_CHECK_TIMEOUT_MS || "5000");
+const IMAGE_CHECK_TIMEOUT_MS = numEnv("IMAGE_CHECK_TIMEOUT_MS", 5000, { min: 500, max: 30000 });
 const MAINTENANCE_INTERVAL_MS = 24 * 60 * 60 * 1000; // Daily (Spark read quota exhausted 2026-12-30)
 const MAINTENANCE_BATCH_LIMIT = 30;
 const MAINTENANCE_IMAGE_CHECKS_MAX = 12;
@@ -266,6 +275,33 @@ const parser = new Parser({
 // ---------------------------------------------------------------------------
 // Helpers (URL normalization & dedup utilities imported from ./dedup-utils.mjs)
 // ---------------------------------------------------------------------------
+// Read a response body with a hard byte cap. `(await res.text()).slice(N)`
+// downloads the WHOLE body first, so one huge/slow publisher page or feed
+// could OOM or stall the cycle despite the slice.
+async function readTextCapped(res, maxBytes) {
+  if (!res.body || typeof res.body.getReader !== "function") {
+    return (await res.text()).slice(0, maxBytes);
+  }
+  const reader = res.body.getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    while (total < maxBytes) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      const room = maxBytes - total;
+      chunks.push(value.length > room ? value.subarray(0, room) : value);
+      total += Math.min(value.length, room);
+    }
+  } finally {
+    try { await reader.cancel(); } catch { /* already closed */ }
+  }
+  return new TextDecoder("utf-8", { fatal: false }).decode(
+    Buffer.concat(chunks.map((c) => Buffer.from(c))),
+  );
+}
+
 async function resolveGoogleNewsRedirectIfNeeded(candidateUrl) {
   try {
     const parsed = new URL(candidateUrl);
@@ -337,7 +373,7 @@ async function fetchAndParseFeed(feed) {
     if (!res.ok) {
       throw new Error(`HTTP ${res.status}`);
     }
-    const rawText = await res.text();
+    const rawText = await readTextCapped(res, 2 * 1024 * 1024);
     const xml = cleanXmlPayload(rawText);
     return await parser.parseString(xml);
   } finally {
@@ -433,7 +469,7 @@ async function fetchImageCandidatesFromPage(pageUrl, timeoutMs = 6000, context =
     if (!res.ok) return [];
     const ct = res.headers.get("content-type") || "";
     if (!ct.includes("text/html")) return [];
-    const html = (await res.text()).slice(0, 350000);
+    const html = (await readTextCapped(res, 1024 * 1024)).slice(0, 350000);
     return extractRankedImageCandidatesFromHtml(html, res.url || pageUrl, context);
   } catch {
     return [];
@@ -496,7 +532,7 @@ async function fetchArticlePageMetadata(articleUrl, context = null) {
     }
 
     // Read bounded chunk to stay fast & light while capturing JSON-LD and body <img>/srcset
-    const html = (await res.text()).slice(0, 350000);
+    const html = (await readTextCapped(res, 1024 * 1024)).slice(0, 350000);
     const effectiveBase = finalUrl || articleUrl;
     const imageCandidates = extractRankedImageCandidatesFromHtml(html, effectiveBase, context);
     const sameSiteLinks = []; // Other-article images are never used for this story.
@@ -586,7 +622,7 @@ async function fetchOfficialYouTubeCatalog() {
           headers: { "User-Agent": "AI-Pulse-News-Fetcher/1.0" },
         });
         if (!res.ok) return;
-        const xml = await res.text();
+        const xml = await readTextCapped(res, 512 * 1024);
         const entries = parseYouTubeAtomEntries(xml, ch.name);
         for (const e of entries.slice(0, 10)) {
           catalog.push({ ...e, channelKeywords: ch.keywords });
@@ -1129,7 +1165,7 @@ async function runPeriodicMaintenance(db, cleanup, statsRef, nowMs, youtubeCatal
     let enriched = 0;
     // Never spend the Groq emergency lane (or retry an exhausted Gemini)
     // on enriching old articles; fresh news has priority for quota.
-    const shortDocs = (allGeminiExhausted() ? [] : kept)
+    const shortDocs = (allGeminiExhausted() || aiState.geminiCallsToday >= AI_DAILY_GEMINI_BUDGET ? [] : kept)
       .filter((k) => {
         const d = k.data;
         const thin =
@@ -1171,8 +1207,8 @@ async function runPeriodicMaintenance(db, cleanup, statsRef, nowMs, youtubeCatal
           consensus: null,
         };
         item.factCard = buildFactCard(item);
-        const out = await callGeminiBatch([item]);
-        const improved = await improveArticleQuality([item], out.results);
+        const out = await callGeminiBatch([item], { allowGroq: false });
+        const improved = await improveArticleQuality([item], out.results, { allowGroq: false });
         const ai = improved.find((entry) => entry.index === 0);
         const newBody = sanitizeReaderAddressing(String(ai?.bodyMarkdown || "").trim()).slice(0, 12000);
         const oldWords = countWords(String(doc.data.bodyMarkdown || ""));
@@ -1767,7 +1803,7 @@ async function callGroqBatch(items, prompt) {
   }
 }
 
-async function callAiBatchOnce(items, prompt, groqPrompt = null) {
+async function callAiBatchOnce(items, prompt, groqPrompt = null, { allowGroq = true } = {}) {
   let lastGeminiError = null;
 
   for (const model of GEMINI_MODELS) {
@@ -1855,9 +1891,12 @@ async function callAiBatchOnce(items, prompt, groqPrompt = null) {
     }
   }
 
-  // Optional backup provider: Groq (ONLY if GROQ_API_KEY secret is set).
-  // Uses the trimmed prompt when provided (Groq free TPM/TPD limits).
-  if (GROQ_API_KEY) {
+  // Groq is the EMERGENCY lane for Gemini daily-quota exhaustion only.
+  // Falling back on a transient 503/minute-429/model-404 burned the tiny
+  // Groq tokens/day budget in a few cycles (3 chunks + rewrites per cycle),
+  // leaving nothing for the evening; the next 5-minute cycle retries Gemini
+  // instead and articles stay fresh for 48h. Uses the trimmed prompt.
+  if (allowGroq && GROQ_API_KEY && allGeminiExhausted()) {
     console.warn("All Gemini models unavailable; falling back to Groq backup API...");
     return await callGroqBatch(items, groqPrompt || prompt);
   }
@@ -1869,33 +1908,52 @@ async function callAiBatchOnce(items, prompt, groqPrompt = null) {
  * Long-form articles do not fit 8-at-a-time: split into chunks of 2 (max 2 in
  * flight) so 450-1100-word bodies are not truncated, then remap indexes.
  */
-async function callGeminiBatch(items) {
+async function callGeminiBatch(items, { allowGroq = true } = {}) {
   const chunks = [];
   for (let i = 0; i < items.length; i += 2) {
     chunks.push({ offset: i, items: items.slice(i, i + 2) });
   }
   const results = [];
+  const chunkErrors = [];
   let modelUsed = "";
   let providerUsed = "gemini";
   let cursor = 0;
   async function worker() {
     while (cursor < chunks.length) {
       const chunk = chunks[cursor++];
-      const out = await callAiBatchOnce(
-        chunk.items,
-        buildEditorialPrompt(chunk.items),
-        buildEditorialPrompt(chunk.items, { sourceChars: 3500 }),
-      );
-      modelUsed = out.modelUsed || modelUsed;
-      providerUsed = out.providerUsed || providerUsed;
-      for (const entry of out.results || []) {
-        if (typeof entry?.index === "number") {
-          results.push({ ...entry, index: entry.index + chunk.offset });
+      try {
+        const out = await callAiBatchOnce(
+          chunk.items,
+          buildEditorialPrompt(chunk.items),
+          buildEditorialPrompt(chunk.items, { sourceChars: 3500 }),
+          { allowGroq },
+        );
+        modelUsed = out.modelUsed || modelUsed;
+        providerUsed = out.providerUsed || providerUsed;
+        for (const entry of out.results || []) {
+          // Reject out-of-range/duplicate indexes: a bad index used to
+          // silently overwrite another article in the byIndex map.
+          if (
+            Number.isInteger(entry?.index) &&
+            entry.index >= 0 &&
+            entry.index < chunk.items.length &&
+            !results.some((r) => r.index === entry.index + chunk.offset)
+          ) {
+            results.push({ ...entry, index: entry.index + chunk.offset });
+          }
         }
+      } catch (err) {
+        // One failed chunk must not discard the chunks that already
+        // succeeded (Promise.all rejection lost the whole cycle's articles
+        // after their AI quota was spent, and the sibling worker kept
+        // calling AI in the background after main() had returned).
+        chunkErrors.push(err);
+        console.warn(`AI chunk at offset ${chunk.offset} failed, keeping other chunks: ${sanitizeErrorMessage(err)}`);
       }
     }
   }
   await Promise.all([worker(), worker()]);
+  if (results.length === 0 && chunkErrors.length > 0) throw chunkErrors[0];
   return { results, modelUsed, providerUsed };
 }
 
@@ -1903,7 +1961,7 @@ async function callGeminiBatch(items) {
  * missing facts, too short for their material, generic, invented numbers).
  * Chunked by 2: a single 8192-token response cannot hold many long Hebrew
  * articles, which itself truncated rewrites into thin teasers. */
-async function improveArticleQuality(items, aiResults) {
+async function improveArticleQuality(items, aiResults, { allowGroq = true } = {}) {
   const byIndex = new Map();
   for (const entry of aiResults || []) {
     if (typeof entry?.index === "number") byIndex.set(entry.index, entry);
@@ -1932,6 +1990,7 @@ async function improveArticleQuality(items, aiResults) {
         chunk.map((w) => w.item),
         buildRewritePrompt(chunk),
         buildRewritePrompt(chunk, { sourceChars: 3500, draftChars: 2500 }),
+        { allowGroq },
       );
       for (const entry of rewritten.results || []) {
         if (typeof entry?.index !== "number") continue;
@@ -1981,8 +2040,10 @@ async function main() {
   }
 
   let prevMaintenanceAtMs = 0;
+  let prevHealthReadOk = false;
   try {
     const prevHealthSnap = await healthRef.get();
+    prevHealthReadOk = true;
     if (prevHealthSnap.exists) {
       prevMaintenanceAtMs = Number(prevHealthSnap.data()?.lastMaintenanceAtMs || 0);
     }
@@ -2058,7 +2119,11 @@ async function main() {
       health.fieldsRepaired += await cleanupPersonalReferencesOnce(db, cleanup);
     }
 
-    const shouldRunPeriodicMaint = runStartMs - prevMaintenanceAtMs >= MAINTENANCE_INTERVAL_MS;
+    // If meta/health could not be read, prevMaintenanceAtMs stays 0 and
+    // maintenance (60+30 article reads + enrichment AI calls) would re-run
+    // every 5-minute cycle. Skip it until the health read works again.
+    const shouldRunPeriodicMaint =
+      prevHealthReadOk && runStartMs - prevMaintenanceAtMs >= MAINTENANCE_INTERVAL_MS;
     const youtubeCatalogPromise = fetchOfficialYouTubeCatalog();
 
     const imageRegistry = createImageRegistry(db);
@@ -2685,18 +2750,26 @@ async function main() {
         ...savedForPush.map((a) => serializeFingerprintForIndex(a)),
         ...(cleanup.recentFingerprints || []).map((fp) => serializeFingerprintForIndex(fp)),
       ].slice(0, TITLE_INDEX_MAX_FINGERPRINTS);
-      await cleanup.indexRef.set(
-        {
-          cleanupDone: true,
-          dedupVersion: DEDUP_INDEX_VERSION,
-          titles: mergedTitles,
-          ids: mergedIds,
-          imageKeys: mergedImageKeys,
-          recentFingerprints: mergedFps,
-          updatedAtMs: Date.now(),
-        },
-        { merge: true }
-      );
+      try {
+        await cleanup.indexRef.set(
+          {
+            cleanupDone: true,
+            dedupVersion: DEDUP_INDEX_VERSION,
+            titles: mergedTitles,
+            ids: mergedIds,
+            imageKeys: mergedImageKeys,
+            recentFingerprints: mergedFps,
+            updatedAtMs: Date.now(),
+          },
+          { merge: true }
+        );
+      } catch (err) {
+        // Articles are already saved; a titleIndex failure must not abort
+        // the cycle before push (next cycle dedupes by article doc id).
+        health.status = "degraded";
+        pushError(`titleIndex: ${sanitizeErrorMessage(err)}`);
+        console.warn(`⚠ titleIndex update failed, continuing to push: ${sanitizeErrorMessage(err)}`);
+      }
     }
 
     // Push via FCM Topics (`news` and `wonder`) respecting Shabbat (Fri 16:00 -> Sat 20:30), admin pause, & daily cap (300)
@@ -2810,21 +2883,31 @@ async function main() {
           },
         });
 
+        // Count the push BEFORE persisting: if the notified/stats writes
+        // fail after FCM delivered, the old order left counters unmoved, so
+        // the run could exceed its push cap and later cycles re-read a
+        // stale sentToday/lastPushAtMs (daily cap + spacing bypass).
         pushedIdsInRun.add(article.id);
-        await db.collection("articles").doc(article.id).update({ notified: true });
         sentToday += 1;
         pushesSentThisRun += 1;
         lastPushAtMs = Date.now();
         health.sentToday = sentToday;
-        await statsRef.set(
-          {
-            sentCount: sentToday,
-            lastPushAtMs,
-            updatedAt: FieldValue.serverTimestamp(),
-          },
-          { merge: true }
-        );
         console.log(`✓ Sent FCM push to topic '${topic}' for: ${article.title}`);
+        try {
+          await db.collection("articles").doc(article.id).update({ notified: true });
+          await statsRef.set(
+            {
+              sentCount: sentToday,
+              lastPushAtMs,
+              updatedAt: FieldValue.serverTimestamp(),
+            },
+            { merge: true }
+          );
+        } catch (persistErr) {
+          health.status = "degraded";
+          pushError(`fcm_persist(${article.id}): ${sanitizeErrorMessage(persistErr)}`);
+          console.warn(`⚠ Push sent but notified/stats persist failed for ${article.id}: ${sanitizeErrorMessage(persistErr)}`);
+        }
       } catch (err) {
         health.status = "degraded";
         pushError(`fcm(${article.id}): ${sanitizeErrorMessage(err)}`);
@@ -2851,18 +2934,21 @@ async function main() {
     if (health.articlesSaved === 0 && !health.savedZeroReason) {
       health.savedZeroReason = health.recentErrors.length ? "degraded_see_errors" : "none_saved";
     }
-    if (firestoreQuotaExhausted) return; // writes would fail too; save attempts
-    await saveAiQuotaState(db);
-    try {
-      await healthRef.set(
-        {
-          ...health,
-          updatedAt: FieldValue.serverTimestamp(),
-        },
-        { merge: true }
-      );
-    } catch (healthErr) {
-      console.warn(`⚠ Failed writing meta/health: ${sanitizeErrorMessage(healthErr)}`);
+    // NOTE: no `return` in finally — it would swallow a fatal throw and
+    // report the cycle as success to the workflow loop.
+    if (!firestoreQuotaExhausted) {
+      await saveAiQuotaState(db);
+      try {
+        await healthRef.set(
+          {
+            ...health,
+            updatedAt: FieldValue.serverTimestamp(),
+          },
+          { merge: true }
+        );
+      } catch (healthErr) {
+        console.warn(`⚠ Failed writing meta/health: ${sanitizeErrorMessage(healthErr)}`);
+      }
     }
   }
 }

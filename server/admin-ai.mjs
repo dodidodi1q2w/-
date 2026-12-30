@@ -27,7 +27,7 @@ const GEMINI_MODELS = [
   "gemini-3.8-flash",
 ];
 const MAX_REQUESTS_PER_RUN = 20; // sequential queue so requests never mix; no artificial rate limit
-const REQUEST_TIMEOUT_MS = Number(process.env.ADMIN_AI_TIMEOUT_MS || "120000");
+const REQUEST_TIMEOUT_MS = (() => { const v = Number(process.env.ADMIN_AI_TIMEOUT_MS || "120000"); return Number.isFinite(v) && v >= 1000 ? Math.min(v, 180000) : 120000; })();
 const STALE_PROCESSING_MS = 10 * 60 * 1000;
 const VALID_ID_RE = /^[a-zA-Z0-9_-]{1,128}$/;
 const RUN_ID = process.env.GITHUB_RUN_ID || crypto.randomBytes(6).toString("hex");
@@ -81,10 +81,15 @@ if (FIREBASE_SERVICE_ACCOUNT) {
 const db = getFirestore(app, DATABASE_ID);
 
 async function gatherServerContext(articleId) {
-  const [healthSnap, recentArticlesSnap, usersSnap, reportsSnap, pushControlSnap] = await Promise.all([
+  // Firestore read quota: this ran per admin question and read up to 200
+  // user docs every time. Count aggregation (~1 read unit) gives the total;
+  // only users seen in the last 7 days are read for activity/version stats.
+  const sevenDaysAgo = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000);
+  const [healthSnap, recentArticlesSnap, usersSnap, usersCountSnap, reportsSnap, pushControlSnap] = await Promise.all([
     db.collection("meta").doc("health").get().catch(() => null),
     db.collection("articles").orderBy("publishedAtMs", "desc").limit(8).get().catch(() => null),
-    db.collection("users").limit(200).get().catch(() => null),
+    db.collection("users").where("lastSeen", ">=", sevenDaysAgo).select("lastSeen", "appVersion").limit(200).get().catch(() => null),
+    db.collection("users").count().get().catch(() => null),
     db.collection("article_reports").limit(10).get().catch(() => null),
     db.collection("meta").doc("pushControl").get().catch(() => null),
   ]);
@@ -130,6 +135,7 @@ async function gatherServerContext(articleId) {
   // Aggregated users summary ONLY — never leak personal emails or names into LLM prompts
   const nowIsrael = getIsraelDateParts(new Date()).dateKey;
   const userDocs = usersSnap?.docs || [];
+  const totalUsers = Number(usersCountSnap?.data()?.count ?? userDocs.length);
   let activeToday = 0;
   let active7d = 0;
   const appVersions = new Map();
@@ -157,7 +163,7 @@ async function gatherServerContext(articleId) {
     health,
     pushControl,
     usersSummary: {
-      totalUsers: userDocs.length,
+      totalUsers,
       activeToday,
       active7d,
       versions: [...appVersions.entries()].map(([v, count]) => `${v}: ${count}`).slice(0, 5),
@@ -763,7 +769,17 @@ async function main() {
     .slice(0, MAX_REQUESTS_PER_RUN);
 
   console.log(`Found ${pendingSnap.size} pending adminAiRequests; processing ${orderedDocs.length}...`);
+  const cycleStartMs = Date.now();
   for (const docSnap of orderedDocs) {
+    // The workflow cycle is 2 minutes; one request can take up to
+    // 2 Gemini models + Groq timeouts. Starting another request late in
+    // the cycle pushes the 27-cycle job past its 65-minute timeout and
+    // the run gets cancelled mid-request (stuck "processing"). Leave the
+    // rest pending for the next cycle instead.
+    if (Date.now() - cycleStartMs > 100_000) {
+      console.log("Admin AI cycle deadline reached; remaining requests stay pending for the next cycle.");
+      break;
+    }
     await processSingleRequest(docSnap);
   }
   console.log("Admin AI queue processing complete.");

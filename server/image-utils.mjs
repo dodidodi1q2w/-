@@ -1416,6 +1416,9 @@ export async function probeImageMetadata(url, { timeoutMs = 5000, fetchFn = fetc
     if (res.status === 405 || res.status === 403 || res.status === 501) {
       res = await doRequest("GET", { Range: "bytes=0-0" });
     }
+    // Never consume the body; cancel it so a server ignoring the Range
+    // header cannot keep downloading a full image in the background.
+    try { await res.body?.cancel?.(); } catch { /* ignore */ }
     if (!res.ok) return { ok: false, reason: `http_${res.status}` };
     const ct = String(res.headers?.get?.("content-type") || "").toLowerCase();
     // Android 11 (the target tablet) cannot decode AVIF/HEIC/JXL; accepting them
