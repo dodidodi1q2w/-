@@ -7,14 +7,23 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - name: Apply patch and push
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          file ai-pulse-firestore-quota-fix-2026-12-30.patch server/article-depth.mjs server/article-depth.test.mjs server/fetch-news.mjs server/admin-ai.mjs
-          git apply --ignore-whitespace --check ai-pulse-firestore-quota-fix-2026-12-30.patch
-          git apply --ignore-whitespace ai-pulse-firestore-quota-fix-2026-12-30.patch
+          if git apply --check ai-pulse-firestore-quota-fix-2026-12-30.patch; then
+            git apply ai-pulse-firestore-quota-fix-2026-12-30.patch
+          else
+            git apply --3way ai-pulse-firestore-quota-fix-2026-12-30.patch
+          fi
+          if grep -R -n -E '^(<<<<<<<|=======|>>>>>>>)' server/article-depth.mjs server/article-depth.test.mjs server/admin-ai.mjs server/fetch-news.mjs; then exit 1; fi
+          node --check server/article-depth.mjs
+          node --check server/admin-ai.mjs
+          node --check server/fetch-news.mjs
           rm ai-pulse-firestore-quota-fix-2026-12-30.patch
           git add -A
+          git diff --cached --stat
           git commit -m "Apply Firestore quota fix"
           git push
