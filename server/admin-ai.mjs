@@ -787,6 +787,15 @@ async function main() {
 
 main().catch((err) => {
   const errorType = err instanceof Error ? err.name : "UnknownError";
-  console.error(`Admin AI processor fatal error (${errorType}).`);
+  const safeMessage = sanitizeErrorMessage(err);
+  const code = String(err?.code || err?.status || "");
+  console.error(`Admin AI processor fatal error (${errorType}${code ? ` ${code}` : ""}): ${safeMessage}`);
+  // Firestore free daily quota exhausted is a known degraded state, not a
+  // code failure: exit cleanly so the hourly loop does not spam failure
+  // emails. The next cycle/hour retries after the quota resets.
+  if (code === "8" || /RESOURCE_EXHAUSTED|Free daily read units|Quota limit exceeded/i.test(safeMessage)) {
+    console.log("Firestore quota exhausted; admin AI queue will retry on a later cycle.");
+    process.exit(0);
+  }
   process.exit(1);
 });
