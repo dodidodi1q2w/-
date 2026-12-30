@@ -7,8 +7,6 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
       - name: Apply patch and push
         run: |
           git config user.name "github-actions[bot]"
@@ -16,12 +14,15 @@ jobs:
           if git apply --check ai-pulse-firestore-quota-fix-2026-12-30.patch; then
             git apply ai-pulse-firestore-quota-fix-2026-12-30.patch
           else
-            git apply --3way ai-pulse-firestore-quota-fix-2026-12-30.patch
+            patch -p1 --dry-run --fuzz=3 --ignore-whitespace < ai-pulse-firestore-quota-fix-2026-12-30.patch
+            patch -p1 --fuzz=3 --ignore-whitespace < ai-pulse-firestore-quota-fix-2026-12-30.patch
           fi
-          if grep -R -n -E '^(<<<<<<<|=======|>>>>>>>)' server/article-depth.mjs server/article-depth.test.mjs server/admin-ai.mjs server/fetch-news.mjs; then exit 1; fi
+          find server -name '*.rej' -o -name '*.orig' | tee /tmp/rejects.txt
+          test ! -s /tmp/rejects.txt
           node --check server/article-depth.mjs
           node --check server/admin-ai.mjs
           node --check server/fetch-news.mjs
+          node --test server/article-depth.test.mjs
           rm ai-pulse-firestore-quota-fix-2026-12-30.patch
           git add -A
           git diff --cached --stat
