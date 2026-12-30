@@ -11,8 +11,9 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git apply --check ai-pulse-firestore-quota-fix-2026-12-30.patch
-          git apply ai-pulse-firestore-quota-fix-2026-12-30.patch
+          file ai-pulse-firestore-quota-fix-2026-12-30.patch server/article-depth.mjs server/article-depth.test.mjs server/fetch-news.mjs server/admin-ai.mjs
+          git apply --ignore-whitespace --check ai-pulse-firestore-quota-fix-2026-12-30.patch
+          git apply --ignore-whitespace ai-pulse-firestore-quota-fix-2026-12-30.patch
           rm ai-pulse-firestore-quota-fix-2026-12-30.patch
           git add -A
           git commit -m "Apply Firestore quota fix"
