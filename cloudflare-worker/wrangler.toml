@@ -1,0 +1,19 @@
+# AI Pulse — Admin AI Worker (immediate streaming chat, admin-only).
+# No secrets in this file. GEMINI_ADMIN_API_KEY is set only via:
+#   npx wrangler secret put GEMINI_ADMIN_API_KEY
+# (paste the key only into that prompt — never into code, chat, or git.)
+
+name = "ai-pulse-admin-ai"
+main = "worker.js"
+compatibility_date = "2025-01-01"
+
+# Non-secret configuration only.
+[vars]
+ALLOWED_ORIGIN = "https://gen-lang-client-0655823956.web.app"
+GEMINI_MODEL = "gemini-3.5-flash-lite"
+GROQ_MODEL = "openai/gpt-oss-120b"
+FIREBASE_PROJECT_ID = "gen-lang-client-0655823956"
+ADMIN_EMAIL = "d0527102665@gmail.com"
+
+# Optional, only if a custom domain is attached later (not required):
+# routes = [{ pattern = "admin-ai.example.com", custom_domain = true }]
