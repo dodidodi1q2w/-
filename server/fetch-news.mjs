@@ -77,12 +77,12 @@ const GEMINI_TIMEOUT_MS = Number(process.env.GEMINI_TIMEOUT_MS || "45000");
 const MAX_ARTICLE_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 const MAX_FUTURE_SKEW_MS = 15 * 60 * 1000;
 const IMAGE_CHECK_TIMEOUT_MS = Number(process.env.IMAGE_CHECK_TIMEOUT_MS || "5000");
-const MAINTENANCE_INTERVAL_MS = 6 * 60 * 60 * 1000; // Every 6 hours (Spark low-quota)
-const MAINTENANCE_BATCH_LIMIT = 60;
+const MAINTENANCE_INTERVAL_MS = 24 * 60 * 60 * 1000; // Daily (Spark read quota exhausted 2026-12-30)
+const MAINTENANCE_BATCH_LIMIT = 30;
 const MAINTENANCE_IMAGE_CHECKS_MAX = 12;
 const MAINTENANCE_VIDEO_BACKFILL_MAX = 8;
-const IMAGE_AUDIT_SCAN_LIMIT = 300;
-const IMAGE_AUDIT_MAX_REPLACEMENTS_PER_RUN = 20;
+const IMAGE_AUDIT_SCAN_LIMIT = 60;
+const IMAGE_AUDIT_MAX_REPLACEMENTS_PER_RUN = 8;
 const IMAGE_AUDIT_MAX_PROBES_PER_RUN = 16;
 const TITLE_INDEX_MAX_TITLES = 500;
 const TITLE_INDEX_MAX_IDS = 1000;
@@ -130,6 +130,12 @@ const aiState = {
   lastQuotaReason: "",
 };
 
+function isFirestoreQuotaError(err) {
+  return err?.code === 8 || err?.code === "resource-exhausted" ||
+    /RESOURCE_EXHAUSTED|Quota limit exceeded/i.test(String(err?.message || err || ""));
+}
+let firestoreQuotaExhausted = false;
+
 async function loadAiQuotaState(db) {
   aiState.pacificDayKey = pacificDayKey();
   try {
@@ -147,6 +153,7 @@ async function loadAiQuotaState(db) {
       }
     }
   } catch (err) {
+    if (isFirestoreQuotaError(err)) firestoreQuotaExhausted = true;
     console.warn(`⚠ Could not read meta/aiQuota: ${sanitizeErrorMessage(err)}`);
   }
   aiState.loaded = true;
@@ -1966,6 +1973,12 @@ async function main() {
   const healthRef = db.collection("meta").doc("health");
   const statsRef = db.collection("meta").doc(`notif_stats_${runDateKey}`);
   await loadAiQuotaState(db);
+  if (firestoreQuotaExhausted) {
+    // Daily free read units gone until Pacific midnight (10:00 Israel).
+    // Stop here: every extra read/write attempt only fails again.
+    console.warn("saved=0 reason=firestore_read_quota_exhausted; skipping cycle until Pacific reset, no further Firestore calls.");
+    return;
+  }
 
   let prevMaintenanceAtMs = 0;
   try {
@@ -1974,6 +1987,7 @@ async function main() {
       prevMaintenanceAtMs = Number(prevHealthSnap.data()?.lastMaintenanceAtMs || 0);
     }
   } catch (err) {
+    if (isFirestoreQuotaError(err)) firestoreQuotaExhausted = true;
     console.warn(`⚠ Could not read meta/health: ${sanitizeErrorMessage(err)}`);
   }
 
@@ -2029,6 +2043,10 @@ async function main() {
       // Firestore quota/permission failure here used to fail every cycle in
       // the hour loop. Degrade clearly and let the next cycle retry.
       health.status = "degraded";
+      if (isFirestoreQuotaError(err)) {
+        firestoreQuotaExhausted = true;
+        health.savedZeroReason = "firestore_read_quota_exhausted";
+      }
       pushError(`cleanup: ${sanitizeErrorMessage(err)}`);
       console.warn(`⚠ Cleanup failed, skipping this cycle: ${sanitizeErrorMessage(err)}`);
       return;
@@ -2285,6 +2303,12 @@ async function main() {
       newItems.length = quotaCap.cap;
     }
 
+    if (newItems.length === 0) {
+      health.savedZeroReason = "no_fresh_unique";
+      console.log("saved=0 reason=no_fresh_unique (no genuinely fresh unique articles; no padding). Done.");
+      return;
+    }
+
     // Read current daily push counter for health reporting
     const statsSnapInitial = await statsRef.get().catch((err) => {
       health.status = "degraded";
@@ -2297,11 +2321,6 @@ async function main() {
     if (!Number.isFinite(lastPushAtMs) || lastPushAtMs < 0) lastPushAtMs = 0;
     health.sentToday = sentToday;
 
-    if (newItems.length === 0) {
-      health.savedZeroReason = "no_fresh_unique";
-      console.log("saved=0 reason=no_fresh_unique (no genuinely fresh unique articles; no padding). Done.");
-      return;
-    }
 
     // Fetch page metadata (og:image + canonical redirect URL + embedded YouTube), consensus, and YouTube catalog in parallel
     const youtubeCatalog = await youtubeCatalogPromise;
@@ -2832,6 +2851,7 @@ async function main() {
     if (health.articlesSaved === 0 && !health.savedZeroReason) {
       health.savedZeroReason = health.recentErrors.length ? "degraded_see_errors" : "none_saved";
     }
+    if (firestoreQuotaExhausted) return; // writes would fail too; save attempts
     await saveAiQuotaState(db);
     try {
       await healthRef.set(

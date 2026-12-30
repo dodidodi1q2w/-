@@ -547,7 +547,7 @@ async function recoverStuckProcessingDocs() {
   const procSnap = await db
     .collection("adminAiRequests")
     .where("status", "==", "processing")
-    .limit(50)
+    .limit(5)
     .get();
   if (procSnap.empty) return;
 
@@ -750,7 +750,7 @@ async function main() {
   const pendingSnap = await db
     .collection("adminAiRequests")
     .where("status", "==", "pending")
-    .limit(50)
+    .limit(20)
     .get();
 
   if (pendingSnap.empty) {
