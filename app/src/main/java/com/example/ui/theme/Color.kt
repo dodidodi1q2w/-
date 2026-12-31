@@ -40,12 +40,25 @@ val AiPulseMastheadViolet = Color(0xFF6D28D9)
 val AiPulseMastheadPink = Color(0xFFBE185D)
 val AiPulseMastheadCoral = Color(0xFFC2410C)
 
-// One restrained muted slate accent for small category/section labels only (no rainbow, no red).
-@Suppress("UNUSED_PARAMETER")
-fun categoryAccentColor(category: NewsCategory, darkTheme: Boolean): Color =
-    if (darkTheme) EditorialAccentDark else EditorialAccentLight
+/**
+ * One consistent, muted color per category — used only for the small kicker
+ * label/dot, the selected category underline, the reading-progress bar and
+ * image-placeholder gradients. Everything else stays clean white/gray
+ * (Kan 11 style); there is no red ticker and no rainbow card background.
+ * Light values are deep enough for text on white; dark values are light
+ * enough for text on the dark background.
+ */
+fun categoryAccentColor(category: NewsCategory, darkTheme: Boolean): Color = when (category) {
+    NewsCategory.ALL -> if (darkTheme) EditorialAccentDark else EditorialAccentLight
+    NewsCategory.AI -> if (darkTheme) Color(0xFFC4B5FD) else Color(0xFF6D28D9)
+    NewsCategory.MODELS -> if (darkTheme) Color(0xFF7DD3E8) else Color(0xFF0E7490)
+    NewsCategory.TOOLS -> if (darkTheme) Color(0xFF86EFAC) else Color(0xFF15803D)
+    NewsCategory.HARDWARE -> if (darkTheme) Color(0xFF93C5FD) else Color(0xFF1D4ED8)
+    NewsCategory.SECURITY -> if (darkTheme) Color(0xFFFCD34D) else Color(0xFFB45309)
+    NewsCategory.WONDER -> if (darkTheme) Color(0xFFF9A8D4) else Color(0xFFBE185D)
+}
 
-// Clean uniform surface — no colorful or tinted card backgrounds.
-@Suppress("UNUSED_PARAMETER")
+// Very light tint of the category color for quiet surfaces (placeholder /
+// selected chips); never a saturated card background.
 fun categoryTintSurface(category: NewsCategory, darkTheme: Boolean): Color =
-    if (darkTheme) DarkSurface else LightSurface
+    categoryAccentColor(category, darkTheme).copy(alpha = if (darkTheme) 0.16f else 0.08f)

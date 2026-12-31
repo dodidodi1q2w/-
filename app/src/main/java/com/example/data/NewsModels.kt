@@ -124,13 +124,28 @@ data class NewsArticle(
     val imageThumbnailUrl: String = "",
     val imageIdentity: String = "",
     val imageOrigin: String = "",
+    val imageKind: String = "",
     val imageCredit: String = "",
     val imageLicense: String = "",
+    val imageAlt: String = "",
+    val imageCaption: String = "",
+    val imageSourceKind: String = "",
+    val imageRelevanceScore: Int = 0,
+    val imageRelevanceReason: String = "",
+    val imageNeedsRepair: Boolean = false,
     val fallbackImageUrl: String = "",
     val fallbackImageThumbnailUrl: String = "",
     val fallbackImageIdentity: String = "",
+    val fallbackImageOrigin: String = "",
+    val fallbackImageKind: String = "",
     val fallbackImageCredit: String = "",
     val fallbackImageLicense: String = "",
+    val fallbackImageAlt: String = "",
+    val fallbackImageCaption: String = "",
+    val fallbackImageSourceKind: String = "",
+    val fallbackImageRelevanceScore: Int = 0,
+    val fallbackImageRelevanceReason: String = "",
+    val fallbackImageNeedsRepair: Boolean = false,
     val readTimeMinutes: Int = 2,
     val publishedAtMs: Long = 0L,
     val publishedDateLabel: String = "",
@@ -143,6 +158,25 @@ data class NewsArticle(
 
     val hasValidSourceUrl: Boolean
         get() = sourceUrl.startsWith("https://", ignoreCase = true)
+
+    /** Clean source label for readers: never a raw tracking/RSS URL. */
+    val displaySourceName: String
+        get() {
+            val name = sourceName.trim()
+            if (name.isNotBlank() && !name.contains("://") &&
+                !name.startsWith("www.", ignoreCase = true)
+            ) return name
+            val host = try {
+                java.net.URI(sourceUrl).host?.removePrefix("www.").orEmpty()
+            } catch (_: Exception) {
+                ""
+            }
+            return when {
+                host.equals("news.google.com", ignoreCase = true) -> "Google News"
+                host.isNotBlank() -> host
+                else -> "מקור חיצוני"
+            }
+        }
 
     val hasValidImageUrl: Boolean
         get() = imageUrl.startsWith("https://", ignoreCase = true)
@@ -235,7 +269,7 @@ data class NewsArticle(
         appendLine(ReaderTextSanitizer.clean(summary))
         if (hasValidSourceUrl) {
             appendLine()
-            appendLine("מקור ($sourceName): $sourceUrl")
+            appendLine("מקור ($displaySourceName): $sourceUrl")
         }
         appendLine()
         append("— מתוך AI Pulse")

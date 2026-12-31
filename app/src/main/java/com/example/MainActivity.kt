@@ -77,7 +77,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.auth.signOutUser
-import com.example.data.ADMIN_EMAIL
+import com.example.data.isVerifiedAdmin
 import com.example.data.ThemeMode
 import com.example.notifications.EXTRA_TARGET_ARTICLE_ID
 import com.example.notifications.sendTestNotification
@@ -98,7 +98,10 @@ import com.example.ui.theme.AiPulseTheme
 import com.example.ui.theme.EditorialDialogCorner
 import com.example.ui.theme.EditorialPillCorner
 import com.example.viewmodel.AiPulseViewModel
+import com.example.viewmodel.DataState
 import com.google.firebase.Firebase
+import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.auth.FirebaseUser
 import com.google.firebase.auth.auth
 import kotlinx.coroutines.launch
 
@@ -186,6 +189,20 @@ private fun AiPulseRoot(
     val credentialManager = remember(context) { CredentialManager.create(context) }
 
     var isSignedIn by remember { mutableStateOf(Firebase.auth.currentUser != null) }
+    var currentUser by remember { mutableStateOf<FirebaseUser?>(Firebase.auth.currentUser) }
+    // Session can end outside the UI (revoked/expired/deleted account):
+    // without this the app keeps showing signed-in/admin UI on a dead session.
+    DisposableEffect(Unit) {
+        val listener = FirebaseAuth.AuthStateListener { auth ->
+            currentUser = auth.currentUser
+            isSignedIn = auth.currentUser != null
+        }
+        Firebase.auth.addAuthStateListener(listener)
+        onDispose { Firebase.auth.removeAuthStateListener(listener) }
+    }
+    // Sign-in is optional (guest mode reads everything); the Auth screen is
+    // only shown when the reader explicitly asks for it.
+    var showAuthScreen by remember { mutableStateOf(false) }
     var activeTab by rememberSaveable { mutableStateOf(AppTab.READ) }
     var overlayScreen by rememberSaveable { mutableStateOf(OverlayScreen.NONE) }
     var showPermissionDialog by remember { mutableStateOf(false) }
@@ -198,6 +215,7 @@ private fun AiPulseRoot(
     val onboardingDone by viewModel.onboardingDone.collectAsStateWithLifecycle()
     val readingProgress by viewModel.readingProgress.collectAsStateWithLifecycle()
     val notificationSettings by viewModel.notificationSettings.collectAsStateWithLifecycle()
+    val readerSettings by viewModel.readerSettings.collectAsStateWithLifecycle()
     val articlesState by viewModel.articlesState.collectAsStateWithLifecycle()
     val filteredArticles by viewModel.filteredArticles.collectAsStateWithLifecycle()
     val newSinceLastVisitArticles by viewModel.newSinceLastVisitArticles.collectAsStateWithLifecycle()
@@ -216,6 +234,14 @@ private fun AiPulseRoot(
     val searchSuggestions by viewModel.searchSuggestions.collectAsStateWithLifecycle()
     val recentSearches by viewModel.recentSearches.collectAsStateWithLifecycle()
     val selectedArticle by viewModel.selectedArticle.collectAsStateWithLifecycle()
+    val selectedArticleStartsFromTop by viewModel.selectedArticleStartsFromTop.collectAsStateWithLifecycle()
+    val newsletterState by viewModel.newsletterState.collectAsStateWithLifecycle()
+    val newsletterProfile by viewModel.newsletterProfile.collectAsStateWithLifecycle()
+    val newsletterDraftTopics by viewModel.newsletterDraftTopics.collectAsStateWithLifecycle()
+    val newsletterDraftDigest by viewModel.newsletterDraftDigest.collectAsStateWithLifecycle()
+    val followPreferences by viewModel.followPreferences.collectAsStateWithLifecycle()
+    val followedArticles by viewModel.followedArticles.collectAsStateWithLifecycle()
+    val followedArticleIds by viewModel.followedArticleIds.collectAsStateWithLifecycle()
     val favoritesState by viewModel.favoritesState.collectAsStateWithLifecycle()
     val adminUsersState by viewModel.adminUsersState.collectAsStateWithLifecycle()
     val serverHealthState by viewModel.serverHealthState.collectAsStateWithLifecycle()
@@ -227,6 +253,8 @@ private fun AiPulseRoot(
     val selectedAdminAiChatId by viewModel.selectedAdminAiChatId.collectAsStateWithLifecycle()
     val adminAiSubmissionError by viewModel.adminAiSubmissionError.collectAsStateWithLifecycle()
     val isSubmittingAdminAi by viewModel.isSubmittingAdminAi.collectAsStateWithLifecycle()
+    val adminAiStreamState by viewModel.adminAiStreamState.collectAsStateWithLifecycle()
+    val adminAiQueueOffer by viewModel.adminAiQueueOffer.collectAsStateWithLifecycle()
     val adminAiMemory by viewModel.adminAiMemory.collectAsStateWithLifecycle()
     val commentsState by viewModel.commentsState.collectAsStateWithLifecycle()
     val commentsCount by viewModel.commentsCount.collectAsStateWithLifecycle()
@@ -240,6 +268,8 @@ private fun AiPulseRoot(
     val isLoadingMore by viewModel.isLoadingMore.collectAsStateWithLifecycle()
     val hasMoreArticles by viewModel.hasMoreArticles.collectAsStateWithLifecycle()
     val statusBanner by viewModel.statusBanner.collectAsStateWithLifecycle()
+    val notificationPermissionPromptNeeded by
+        viewModel.notificationPermissionPromptNeeded.collectAsStateWithLifecycle()
     val lastHiddenArticleId by viewModel.lastHiddenArticleId.collectAsStateWithLifecycle()
 
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -257,11 +287,21 @@ private fun AiPulseRoot(
         }
     }
 
-    val currentUser = Firebase.auth.currentUser
-    val isAdminUser = currentUser?.email?.equals(ADMIN_EMAIL, ignoreCase = true) == true
+    val isAdminUser = currentUser.isVerifiedAdmin()
     val visibleTabs = AppTab.entries.filter { it != AppTab.AI || isAdminUser }
+    var restoredTab by rememberSaveable { mutableStateOf(false) }
+    LaunchedEffect(readerSettings.openLastScreen, readerSettings.lastTabRoute) {
+        if (!restoredTab && readerSettings.openLastScreen) {
+            AppTab.entries.firstOrNull { it.route == readerSettings.lastTabRoute }?.let { activeTab = it }
+        }
+        restoredTab = true
+    }
+    LaunchedEffect(activeTab) { viewModel.setLastTabRoute(activeTab.route) }
     LaunchedEffect(isAdminUser, activeTab) {
         if (activeTab == AppTab.AI && !isAdminUser) activeTab = AppTab.READ
+        if (!isAdminUser && overlayScreen == OverlayScreen.ADMIN_USERS) {
+            overlayScreen = OverlayScreen.NONE
+        }
     }
 
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
@@ -282,24 +322,30 @@ private fun AiPulseRoot(
 
     LaunchedEffect(isSignedIn) {
         if (isSignedIn) {
+            showAuthScreen = false
             viewModel.attachUserSession()
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                val hasPerm = ContextCompat.checkSelfPermission(
-                    context,
-                    Manifest.permission.POST_NOTIFICATIONS
-                ) == PackageManager.PERMISSION_GRANTED
-                if (!hasPerm && !notificationSettings.permissionPromptShown) {
-                    showPermissionDialog = true
-                }
-            }
         } else {
-            overlayScreen = OverlayScreen.NONE
-            viewModel.detachUserSession()
+            // Guest mode (first launch or after sign-out): keep reading,
+            // keep the current article/settings; only admin overlay closes.
+            if (overlayScreen == OverlayScreen.ADMIN_USERS) {
+                overlayScreen = OverlayScreen.NONE
+            }
+            viewModel.enterGuestMode()
         }
     }
 
-    LaunchedEffect(pendingArticleId, isSignedIn) {
-        if (isSignedIn && !pendingArticleId.isNullOrBlank()) {
+    LaunchedEffect(notificationPermissionPromptNeeded) {
+        if (notificationPermissionPromptNeeded) showPermissionDialog = true
+    }
+
+    LaunchedEffect(overlayScreen) {
+        if (overlayScreen == OverlayScreen.SETTINGS) {
+            viewModel.refreshNewsletterProfile()
+        }
+    }
+
+    LaunchedEffect(pendingArticleId) {
+        if (!pendingArticleId.isNullOrBlank()) {
             overlayScreen = OverlayScreen.NONE
             viewModel.openArticleById(pendingArticleId)
             onConsumePendingArticle()
@@ -327,15 +373,21 @@ private fun AiPulseRoot(
         }
     }
 
-    if (!isSignedIn) {
-        AuthScreen(onAuthSuccess = { isSignedIn = true })
-        return
-    }
-
     val doSignOut: () -> Unit = {
         signOutUser(credentialManager, scope) {
             isSignedIn = false
         }
+    }
+
+    if (showAuthScreen && !isSignedIn) {
+        AuthScreen(
+            onAuthSuccess = {
+                isSignedIn = true
+                showAuthScreen = false
+            },
+            onContinueAsGuest = { showAuthScreen = false },
+        )
+        return
     }
 
     Surface(
@@ -346,7 +398,13 @@ private fun AiPulseRoot(
     when {
         selectedArticle != null -> {
             val article = selectedArticle!!
-            val savedScroll = readingProgress.scrollFractionById[article.id] ?: 0f
+            // Related-article openings always start at the top; only a
+            // regular feed/resume opening restores the saved position.
+            val savedScroll = if (selectedArticleStartsFromTop) {
+                0f
+            } else {
+                readingProgress.scrollFractionById[article.id] ?: 0f
+            }
             Scaffold(
                 snackbarHost = { SnackbarHost(snackbarHostState) },
                 containerColor = MaterialTheme.colorScheme.background,
@@ -377,16 +435,28 @@ private fun AiPulseRoot(
                         onAskAdminAi = { question, contextArticle ->
                             viewModel.askAdminAi(question, contextArticle)
                         },
+                        adminAiInstantConfigured = viewModel.adminAiInstantConfigured,
+                        adminAiStreamState = adminAiStreamState,
+                        adminAiQueueOffer = adminAiQueueOffer,
+                        onConfirmAdminAiQueue = viewModel::confirmAdminAiQueueFallback,
+                        onDismissAdminAiQueue = viewModel::dismissAdminAiQueueOffer,
+                        onStopAdminAiStream = viewModel::stopAdminAiStream,
                         onConfirmAdminAction = viewModel::executeConfirmedAdminAction,
-                        onOpenRelatedArticle = viewModel::openArticle,
+                        onOpenRelatedArticle = viewModel::openRelatedArticle,
                         onSubmitMistakeReport = { reason, details, onSubmitted ->
                             viewModel.submitArticleReport(article, reason, details, onSubmitted)
                         },
                         onPostComment = { text, onPosted -> viewModel.postComment(article.id, text, onPosted) },
                         onDeleteComment = { commentId -> viewModel.deleteComment(article.id, commentId) },
+                        onReportComment = { comment -> viewModel.reportComment(article, comment) },
+                        onToggleCommentHidden = { comment -> viewModel.toggleCommentHidden(article.id, comment) },
+                        onToggleAuthorBlocked = { comment -> viewModel.blockCommentAuthor(comment) },
                         onLoadMoreComments = viewModel::loadMoreComments,
                         onRetryComments = viewModel::refreshComments,
-                        onSaveScrollFraction = { frac -> viewModel.saveScrollProgress(article.id, frac) },
+                        onSaveScrollFraction = { articleId, frac ->
+                            viewModel.saveScrollProgress(articleId, frac)
+                        },
+                        onSignInClick = { showAuthScreen = true },
                         textScaleLabel = textScale.labelHebrew,
                         onCycleTextScale = {
                             val all = com.example.data.TextScaleOption.entries
@@ -423,6 +493,12 @@ private fun AiPulseRoot(
                         onNewAdminAiChat = { viewModel.selectAdminAiChat(null) },
                         onDeleteAdminAiChat = viewModel::deleteAdminAiChat,
                         onRetryAdminAiMessage = viewModel::retryAdminAiMessage,
+                        adminAiInstantConfigured = viewModel.adminAiInstantConfigured,
+                        adminAiStreamState = adminAiStreamState,
+                        adminAiQueueOffer = adminAiQueueOffer,
+                        onConfirmAdminAiQueue = viewModel::confirmAdminAiQueueFallback,
+                        onDismissAdminAiQueue = viewModel::dismissAdminAiQueueOffer,
+                        onStopAdminAiStream = viewModel::stopAdminAiStream,
                         onConfirmAdminAction = viewModel::executeConfirmedAdminAction,
                         onUpdateReportStatus = viewModel::updateReportStatusForAdmin,
                         onDeleteReport = viewModel::deleteReportForAdmin,
@@ -481,6 +557,39 @@ private fun AiPulseRoot(
                         },
                         onSignOut = doSignOut,
                         onBack = { overlayScreen = OverlayScreen.NONE },
+                        newsletterState = newsletterState,
+                        newsletterProfile = newsletterProfile,
+                        newsletterDraftTopics = newsletterDraftTopics,
+                        newsletterDraftDigest = newsletterDraftDigest,
+                        onSubscribeNewsletter = { email, consent, topics, digest ->
+                            viewModel.subscribeNewsletter(email, consent, topics, digest)
+                        },
+                        onResetNewsletterState = viewModel::resetNewsletterState,
+                        onNewsletterDraftChange = viewModel::setNewsletterDraft,
+                        onSaveNewsletterPreferences = viewModel::saveNewsletterPreferences,
+                        onUnsubscribeNewsletter = viewModel::unsubscribeNewsletter,
+                        onResubscribeNewsletter = viewModel::resubscribeNewsletter,
+                        onResendNewsletterConfirmation =
+                            viewModel::resendNewsletterConfirmation,
+                        followPreferences = followPreferences,
+                        onToggleFollowCompany = viewModel::toggleFollowCompany,
+                        onAddFollowKeyword = viewModel::addFollowKeyword,
+                        onRemoveFollowKeyword = viewModel::removeFollowKeyword,
+                        onSetFollowOnlyNotifications =
+                            viewModel::setFollowOnlyNotifications,
+                        onSignIn = { showAuthScreen = true },
+                        readerSettings = readerSettings,
+                        onSetCardDensity = viewModel::setCardDensity,
+                        onSetShowImages = viewModel::setShowImages,
+                        onSetOpenLastScreen = viewModel::setOpenLastScreen,
+                        onToggleHiddenCategory = viewModel::toggleHiddenCategory,
+                        onSetBlockedWords = viewModel::setBlockedWords,
+                        onSetImportantOnlyReading = viewModel::setImportantOnlyReading,
+                        onSetPrefetchWifiOnly = viewModel::setPrefetchWifiOnly,
+                        onSetDataSaver = viewModel::setDataSaver,
+                        onClearCache = viewModel::clearAllDeviceArticles,
+                        onResetPreferences = viewModel::resetReaderPreferences,
+                        favoritesExportText = (favoritesState as? DataState.Success)?.data.orEmpty().joinToString("\n\n") { it.title + "\n" + it.sources.joinToString("\n") },
                     )
                 }
             }
@@ -589,6 +698,9 @@ private fun AiPulseRoot(
                                     longReadArticles = longReadArticles,
                                     duplicateImageArticleIds = duplicateImageArticleIds,
                                     suppressedImageArticleIds = suppressedImageArticleIds,
+                                    followedArticles = followedArticles,
+                                    followedArticleIds = followedArticleIds,
+                                    hasFollowPreferences = followPreferences.hasAny,
                                     glossaryTerms = glossaryTerms,
                                     selectedCategory = selectedCategory,
                                     searchQuery = searchQuery,
@@ -626,12 +738,15 @@ private fun AiPulseRoot(
                                     onClearDeviceCache = viewModel::clearAllDeviceArticles,
                                     onOpenAdminUsers = { overlayScreen = OverlayScreen.ADMIN_USERS },
                                     onSignOut = doSignOut,
+                                    onSignIn = { showAuthScreen = true },
                                     listState = feedListState,
+                                    readerSettings = readerSettings,
                                 )
                                 AppTab.SAVED -> FavoritesScreen(
                                     favoritesState = favoritesState,
                                     onDeleteFavorite = viewModel::deleteFavorite,
                                     onBack = { activeTab = AppTab.READ },
+                                    isGuest = !isSignedIn,
                                 )
                                 AppTab.AI -> if (isAdminUser) {
                                     AdminAiChatScreen(
@@ -649,6 +764,12 @@ private fun AiPulseRoot(
                                         onNewAdminAiChat = { viewModel.selectAdminAiChat(null) },
                                         onDeleteAdminAiChat = viewModel::deleteAdminAiChat,
                                         onRetryAdminAiMessage = viewModel::retryAdminAiMessage,
+                                        adminAiInstantConfigured = viewModel.adminAiInstantConfigured,
+                                        adminAiStreamState = adminAiStreamState,
+                                        adminAiQueueOffer = adminAiQueueOffer,
+                                        onConfirmAdminAiQueue = viewModel::confirmAdminAiQueueFallback,
+                                        onDismissAdminAiQueue = viewModel::dismissAdminAiQueueOffer,
+                                        onStopAdminAiStream = viewModel::stopAdminAiStream,
                                         onConfirmAdminAction = viewModel::executeConfirmedAdminAction,
                                         onDeleteAdminAiMemory = viewModel::deleteAdminAiMemory,
                                     )

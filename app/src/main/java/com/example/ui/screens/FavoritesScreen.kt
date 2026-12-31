@@ -52,6 +52,7 @@ fun FavoritesScreen(
     favoritesState: DataState<List<FavoriteItem>>,
     onDeleteFavorite: (String) -> Unit,
     onBack: () -> Unit,
+    isGuest: Boolean = false,
 ) {
     BackHandler(onBack = onBack)
 
@@ -96,7 +97,11 @@ fun FavoritesScreen(
                                 color = MaterialTheme.colorScheme.onBackground,
                             )
                             Text(
-                                text = "${items.size} כתבות ברשימת הקריאה",
+                                text = if (isGuest) {
+                                    "${items.size} כתבות ברשימת הקריאה · נשמר במכשיר זה בלבד"
+                                } else {
+                                    "${items.size} כתבות ברשימת הקריאה"
+                                },
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )

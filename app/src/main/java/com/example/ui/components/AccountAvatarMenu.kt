@@ -54,7 +54,7 @@ import coil.request.CachePolicy
 import coil.request.ImageRequest
 import coil.size.Precision
 import com.example.BuildConfig
-import com.example.data.ADMIN_EMAIL
+import com.example.data.isVerifiedAdmin
 import com.example.ui.theme.EditorialDialogCorner
 import com.example.ui.theme.EditorialPanelCorner
 import com.example.ui.theme.HeeboFontFamily
@@ -136,6 +136,7 @@ fun UserAvatarCircle(
 @Composable
 fun AccountAvatarMenu(
     user: FirebaseUser?,
+    onSignIn: () -> Unit = {},
     onOpenSettings: () -> Unit,
     onOpenNotifications: () -> Unit,
     onClearDeviceCache: () -> Unit,
@@ -146,8 +147,8 @@ fun AccountAvatarMenu(
     var showAccountDialog by remember { mutableStateOf(false) }
     var showClearCacheConfirm by remember { mutableStateOf(false) }
 
-    val isAdmin = remember(user?.email) {
-        user?.email?.equals(ADMIN_EMAIL, ignoreCase = true) == true
+    val isAdmin = remember(user?.email, user?.isEmailVerified) {
+        user.isVerifiedAdmin()
     }
 
     Box(contentAlignment = Alignment.Center) {
@@ -165,7 +166,7 @@ fun AccountAvatarMenu(
             contentAlignment = Alignment.Center,
         ) {
             UserAvatarCircle(
-                displayName = user?.displayName,
+                displayName = user?.displayName ?: if (user == null) "אורח" else null,
                 email = user?.email,
                 photoUrl = user?.photoUrl?.toString(),
                 size = 34.dp,
@@ -186,7 +187,7 @@ fun AccountAvatarMenu(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 UserAvatarCircle(
-                    displayName = user?.displayName,
+                    displayName = user?.displayName ?: if (user == null) "אורח" else null,
                     email = user?.email,
                     photoUrl = user?.photoUrl?.toString(),
                     size = 38.dp,
@@ -194,14 +195,16 @@ fun AccountAvatarMenu(
                 Spacer(Modifier.width(12.dp))
                 Column(modifier = Modifier.width(176.dp)) {
                     Text(
-                        text = user?.displayName?.takeIf { it.isNotBlank() } ?: "קורא AI Pulse",
+                        text = user?.displayName?.takeIf { it.isNotBlank() }
+                            ?: if (user == null) "אורח" else "קורא AI Pulse",
                         style = MaterialTheme.typography.titleSmall,
                         color = MaterialTheme.colorScheme.onBackground,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
                     Text(
-                        text = user?.email.orEmpty(),
+                        text = user?.email?.takeIf { it.isNotBlank() }
+                            ?: "קורא בלי חשבון — אפשר להתחבר בכל עת",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
@@ -276,15 +279,27 @@ fun AccountAvatarMenu(
             }
 
             HairlineRule(modifier = Modifier.padding(vertical = 4.dp))
-            DropdownMenuItem(
-                text = { Text("התנתקות", style = MaterialTheme.typography.bodyMedium) },
-                leadingIcon = { Icon(Icons.AutoMirrored.Rounded.Logout, contentDescription = null, modifier = Modifier.size(20.dp)) },
-                onClick = {
-                    expanded = false
-                    onSignOut()
-                },
-                modifier = Modifier.testTag("menu_sign_out"),
-            )
+            if (user == null) {
+                DropdownMenuItem(
+                    text = { Text("כניסה עם Google", style = MaterialTheme.typography.bodyMedium) },
+                    leadingIcon = { Icon(Icons.Outlined.Person, contentDescription = null, modifier = Modifier.size(20.dp)) },
+                    onClick = {
+                        expanded = false
+                        onSignIn()
+                    },
+                    modifier = Modifier.testTag("menu_sign_in"),
+                )
+            } else {
+                DropdownMenuItem(
+                    text = { Text("התנתקות", style = MaterialTheme.typography.bodyMedium) },
+                    leadingIcon = { Icon(Icons.AutoMirrored.Rounded.Logout, contentDescription = null, modifier = Modifier.size(20.dp)) },
+                    onClick = {
+                        expanded = false
+                        onSignOut()
+                    },
+                    modifier = Modifier.testTag("menu_sign_out"),
+                )
+            }
         }
     }
 
@@ -298,7 +313,7 @@ fun AccountAvatarMenu(
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         UserAvatarCircle(
-                            displayName = user?.displayName,
+                            displayName = user?.displayName ?: if (user == null) "אורח" else null,
                             email = user?.email,
                             photoUrl = user?.photoUrl?.toString(),
                             size = 48.dp,
@@ -306,12 +321,14 @@ fun AccountAvatarMenu(
                         Spacer(Modifier.width(12.dp))
                         Column {
                             Text(
-                                text = user?.displayName?.takeIf { it.isNotBlank() } ?: "קורא AI Pulse",
+                                text = user?.displayName?.takeIf { it.isNotBlank() }
+                                    ?: if (user == null) "אורח" else "קורא AI Pulse",
                                 style = MaterialTheme.typography.titleSmall,
                                 color = MaterialTheme.colorScheme.onBackground,
                             )
                             Text(
-                                text = user?.email.orEmpty(),
+                                text = user?.email?.takeIf { it.isNotBlank() }
+                                    ?: "קורא בלי חשבון. הכתבות השמורות נשמרות במכשיר זה בלבד.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -323,6 +340,13 @@ fun AccountAvatarMenu(
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
+                    if (user == null) {
+                        Text(
+                            text = "כניסה עם Google מאפשרת לכתוב תגובות ולסנכרן כתבות שמורות בין מכשירים. הקריאה עצמה חופשית בלי חשבון.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
                     if (isAdmin) {
                         Text(
                             text = "הרשאה: מנהל מערכת",
@@ -333,9 +357,30 @@ fun AccountAvatarMenu(
                 }
             },
             confirmButton = {
-                TextButton(onClick = { showAccountDialog = false }) {
-                    Text("סגירה", color = MaterialTheme.colorScheme.onBackground)
+                if (user == null) {
+                    TextButton(
+                        onClick = {
+                            showAccountDialog = false
+                            onSignIn()
+                        },
+                        modifier = Modifier.testTag("account_dialog_sign_in_button"),
+                    ) {
+                        Text("כניסה עם Google", color = MaterialTheme.colorScheme.onBackground)
+                    }
+                } else {
+                    TextButton(onClick = { showAccountDialog = false }) {
+                        Text("סגירה", color = MaterialTheme.colorScheme.onBackground)
+                    }
                 }
+            },
+            dismissButton = if (user == null) {
+                {
+                    TextButton(onClick = { showAccountDialog = false }) {
+                        Text("סגירה", color = MaterialTheme.colorScheme.onBackground)
+                    }
+                }
+            } else {
+                null
             },
         )
     }

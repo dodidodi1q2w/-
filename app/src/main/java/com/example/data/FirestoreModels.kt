@@ -41,6 +41,9 @@ data class ArticleComment(
     val authorPhotoUrl: String = "",
     val text: String = "",
     val createdAt: Timestamp? = null,
+    // visible | hidden; missing in old docs = visible.
+    val status: String = "visible",
+    val moderatedAt: Timestamp? = null,
 )
 
 @Keep
@@ -166,6 +169,11 @@ data class AdminAiChat(
     val adminUid: String = "",
     val title: String = "",
     val lastMessagePreview: String = "",
+    /** Article this chat is about, if it was started from an article. */
+    val articleId: String = "",
+    val articleTitle: String = "",
+    /** Saved article context, resent with every question in this chat. */
+    val articleContext: String = "",
     val createdAt: Timestamp? = null,
     val updatedAt: Timestamp? = null,
 )
@@ -176,10 +184,23 @@ data class AdminAiChatMessage(
     @DocumentId val id: String = "",
     val role: String = "user",
     val content: String = "",
+    /** pending | done | stopped | error */
     val status: String = "done",
     val errorMessage: String = "",
     val requestId: String = "",
     val createdAt: Timestamp? = null,
+    val updatedAt: Timestamp? = null,
+)
+
+/** Result of preparing one instant (streaming) admin-AI question in Firestore. */
+data class AdminAiStreamPreparation(
+    val chatId: String,
+    val userMessageId: String,
+    val requestId: String,
+    /** Chat history including the new user message (last), oldest first. */
+    val history: List<AdminAiChatMessage>,
+    val articleId: String = "",
+    val articleContext: String = "",
 )
 
 @Keep

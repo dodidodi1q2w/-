@@ -597,3 +597,87 @@ test("(יא) existing-image audit marks legacy generic fallback and only propose
   assert.equal(noSafePlan.action, "keep_and_mark_needs_repair_no_safe_replacement");
   assert.equal(noSafePlan.proposedImageUrl, "");
 });
+
+test("(יב) allocation tier order: official photo beats licensed/generated; generated only after quality gate", async () => {
+  const context = {
+    title: "OpenAI launches a new coding model",
+    translatedTitle: "OpenAI משיקה מודל קוד חדש",
+    summary: "The model improves software engineering benchmarks.",
+    category: "models",
+    sourceName: "OpenAI",
+    sourceUrl: "https://openai.com/news/coding-model",
+  };
+  const probeOk = async (url) => ({ ok: true, finalUrl: url });
+  const noLicensed = async () => null;
+  const goodSignals = {
+    hasText: false, hasLogo: false, identifiableFace: false,
+    deformedHands: false, mergedObjects: false, plasticLook: false,
+    aiGlow: false, excessiveSymmetry: false, naturalLight: true,
+    editorialComposition: true, looksAiScore: 0.1,
+    width: 1280, height: 720, mime: "image/jpeg",
+  };
+
+  // Official candidate wins when there is no source-article photo.
+  const officialAlloc = await allocateArticleImages({
+    articleId: "official_tier",
+    ...context,
+    sourceCandidates: [],
+    officialCandidates: [{
+      url: "https://cdn.openai.com/coding-model-official.jpg",
+      source: "og:image", alt: "OpenAI coding model presentation",
+      width: 1200, height: 675,
+    }],
+    generatedCandidates: [{ url: "https://example.com/gen.jpg", attempt: 1, qualitySignals: goodSignals }],
+    registry: createImageRegistry(null, { inMemoryStore: new Map() }),
+    usedIdentitiesInRun: new Set(), usedKeysInRun: new Set(),
+    probeFn: probeOk, fetchFallbackFn: noLicensed,
+  });
+  assert.equal(officialAlloc.imageOrigin, "official");
+  assert.equal(officialAlloc.imageKind, "photo");
+  assert.match(officialAlloc.imageCredit, /תמונה רשמית/);
+
+  // Generated candidate that looks AI (text/plastic) is rejected and the
+  // labelled placeholder illustration is used instead — never published.
+  const rejectedAlloc = await allocateArticleImages({
+    articleId: "generated_rejected",
+    ...context,
+    sourceCandidates: [], officialCandidates: [],
+    generatedCandidates: [{
+      url: "https://example.com/gen-bad.jpg", attempt: 2,
+      qualitySignals: { ...goodSignals, hasText: true, plasticLook: true, looksAiScore: 0.9 },
+    }],
+    registry: createImageRegistry(null, { inMemoryStore: new Map() }),
+    usedIdentitiesInRun: new Set(), usedKeysInRun: new Set(),
+    probeFn: probeOk, fetchFallbackFn: noLicensed,
+  });
+  assert.equal(rejectedAlloc.imageKind, "illustration");
+  assert.equal(rejectedAlloc.imageUrl, "");
+  assert.equal(rejectedAlloc.imageLabel, "איור AI Pulse");
+  assert.equal(rejectedAlloc.imageCredit, "איור AI Pulse");
+  assert.match(rejectedAlloc.imageAlt, /איור AI Pulse/);
+  assert.equal(rejectedAlloc.imageNeedsRepair, true);
+  assert.equal(rejectedAlloc.generatedRejections.length, 1);
+
+  // Quality-accepted generated illustration: labelled, needs repair,
+  // never presented as a photo.
+  const acceptedAlloc = await allocateArticleImages({
+    articleId: "generated_accepted",
+    ...context,
+    sourceCandidates: [], officialCandidates: [],
+    generatedCandidates: [{
+      url: "https://example.com/gen-good.jpg", attempt: 1,
+      qualitySignals: goodSignals, model: "test-model",
+    }],
+    registry: createImageRegistry(null, { inMemoryStore: new Map() }),
+    usedIdentitiesInRun: new Set(), usedKeysInRun: new Set(),
+    probeFn: probeOk, fetchFallbackFn: noLicensed,
+  });
+  assert.equal(acceptedAlloc.imageKind, "generated_illustration");
+  assert.equal(acceptedAlloc.imageOrigin, "generated_illustration");
+  assert.equal(acceptedAlloc.imageLabel, "איור AI Pulse");
+  assert.equal(acceptedAlloc.imageCredit, "איור AI Pulse");
+  assert.match(acceptedAlloc.imageAlt, /איור AI Pulse/);
+  assert.equal(acceptedAlloc.imageIsGenerated, true);
+  assert.equal(acceptedAlloc.imageNeedsRepair, true);
+  assert.equal(acceptedAlloc.imageQualityGate.accepted, true);
+});

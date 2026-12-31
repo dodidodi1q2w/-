@@ -85,6 +85,7 @@ fun syncFcmTopics(newsEnabled: Boolean, wonderEnabled: Boolean) {
             .addOnFailureListener { Log.w("AiPulseFCM", "Failed subscribing to ${FcmTopics.NEWS}", it) }
     } else {
         messaging.unsubscribeFromTopic(FcmTopics.NEWS)
+            .addOnFailureListener { Log.w("AiPulseFCM", "Failed unsubscribing from ${FcmTopics.NEWS}", it) }
     }
 
     if (wonderEnabled) {
@@ -93,6 +94,7 @@ fun syncFcmTopics(newsEnabled: Boolean, wonderEnabled: Boolean) {
             .addOnFailureListener { Log.w("AiPulseFCM", "Failed subscribing to ${FcmTopics.WONDER}", it) }
     } else {
         messaging.unsubscribeFromTopic(FcmTopics.WONDER)
+            .addOnFailureListener { Log.w("AiPulseFCM", "Failed unsubscribing from ${FcmTopics.WONDER}", it) }
     }
 }
 
@@ -257,8 +259,8 @@ fun downloadNotificationBitmap(imageUrl: String): Bitmap? {
     if (!imageUrl.startsWith("https://", ignoreCase = true)) return null
     return try {
         val conn = (URL(imageUrl).openConnection() as HttpURLConnection).apply {
-            connectTimeout = 5000
-            readTimeout = 5000
+            connectTimeout = 3000
+            readTimeout = 3000
             doInput = true
             instanceFollowRedirects = true
         }
@@ -267,9 +269,30 @@ fun downloadNotificationBitmap(imageUrl: String): Bitmap? {
             conn.disconnect()
             return null
         }
-        val bitmap = conn.inputStream.use { BitmapFactory.decodeStream(it) }
+        // Bounded read + sampled decode: a huge publisher image must not
+        // OOM the FCM service or outlive its delivery window.
+        val bytes = conn.inputStream.use { input ->
+            val buffer = ByteArray(8192)
+            val out = java.io.ByteArrayOutputStream()
+            var total = 0
+            while (true) {
+                val read = input.read(buffer)
+                if (read < 0) break
+                total += read
+                if (total > 5 * 1024 * 1024) return null
+                out.write(buffer, 0, read)
+            }
+            out.toByteArray()
+        }
         conn.disconnect()
-        bitmap
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        var sample = 1
+        while (bounds.outWidth / sample > 1080 || bounds.outHeight / sample > 1080) {
+            sample *= 2
+        }
+        val options = BitmapFactory.Options().apply { inSampleSize = sample }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
     } catch (_: Exception) {
         null
     }

@@ -94,13 +94,28 @@ class LocalArticleCache(context: Context) {
                     imageThumbnailUrl = obj.optString("imageThumbnailUrl"),
                     imageIdentity = obj.optString("imageIdentity"),
                     imageOrigin = obj.optString("imageOrigin"),
+                    imageKind = obj.optString("imageKind"),
                     imageCredit = obj.optString("imageCredit"),
                     imageLicense = obj.optString("imageLicense"),
+                    imageAlt = obj.optString("imageAlt"),
+                    imageCaption = obj.optString("imageCaption"),
+                    imageSourceKind = obj.optString("imageSourceKind"),
+                    imageRelevanceScore = obj.optInt("imageRelevanceScore", 0),
+                    imageRelevanceReason = obj.optString("imageRelevanceReason"),
+                    imageNeedsRepair = obj.optBoolean("imageNeedsRepair", false),
                     fallbackImageUrl = obj.optString("fallbackImageUrl"),
                     fallbackImageThumbnailUrl = obj.optString("fallbackImageThumbnailUrl"),
                     fallbackImageIdentity = obj.optString("fallbackImageIdentity"),
+                    fallbackImageOrigin = obj.optString("fallbackImageOrigin"),
+                    fallbackImageKind = obj.optString("fallbackImageKind"),
                     fallbackImageCredit = obj.optString("fallbackImageCredit"),
                     fallbackImageLicense = obj.optString("fallbackImageLicense"),
+                    fallbackImageAlt = obj.optString("fallbackImageAlt"),
+                    fallbackImageCaption = obj.optString("fallbackImageCaption"),
+                    fallbackImageSourceKind = obj.optString("fallbackImageSourceKind"),
+                    fallbackImageRelevanceScore = obj.optInt("fallbackImageRelevanceScore", 0),
+                    fallbackImageRelevanceReason = obj.optString("fallbackImageRelevanceReason"),
+                    fallbackImageNeedsRepair = obj.optBoolean("fallbackImageNeedsRepair", false),
                     readTimeMinutes = obj.optInt("readTimeMinutes", 2),
                     publishedAtMs = obj.optLong("publishedAtMs", 0L),
                     publishedDateLabel = obj.optString("publishedDateLabel"),
@@ -205,13 +220,28 @@ class LocalArticleCache(context: Context) {
                     put("imageThumbnailUrl", a.imageThumbnailUrl)
                     put("imageIdentity", a.imageIdentity)
                     put("imageOrigin", a.imageOrigin)
+                    put("imageKind", a.imageKind)
                     put("imageCredit", a.imageCredit)
                     put("imageLicense", a.imageLicense)
+                    put("imageAlt", a.imageAlt)
+                    put("imageCaption", a.imageCaption)
+                    put("imageSourceKind", a.imageSourceKind)
+                    put("imageRelevanceScore", a.imageRelevanceScore)
+                    put("imageRelevanceReason", a.imageRelevanceReason)
+                    put("imageNeedsRepair", a.imageNeedsRepair)
                     put("fallbackImageUrl", a.fallbackImageUrl)
                     put("fallbackImageThumbnailUrl", a.fallbackImageThumbnailUrl)
                     put("fallbackImageIdentity", a.fallbackImageIdentity)
+                    put("fallbackImageOrigin", a.fallbackImageOrigin)
+                    put("fallbackImageKind", a.fallbackImageKind)
                     put("fallbackImageCredit", a.fallbackImageCredit)
                     put("fallbackImageLicense", a.fallbackImageLicense)
+                    put("fallbackImageAlt", a.fallbackImageAlt)
+                    put("fallbackImageCaption", a.fallbackImageCaption)
+                    put("fallbackImageSourceKind", a.fallbackImageSourceKind)
+                    put("fallbackImageRelevanceScore", a.fallbackImageRelevanceScore)
+                    put("fallbackImageRelevanceReason", a.fallbackImageRelevanceReason)
+                    put("fallbackImageNeedsRepair", a.fallbackImageNeedsRepair)
                     put("readTimeMinutes", a.readTimeMinutes)
                     put("publishedAtMs", a.publishedAtMs)
                     put("publishedDateLabel", a.publishedDateLabel)

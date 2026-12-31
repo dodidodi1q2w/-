@@ -1,4 +1,8 @@
 import crypto from "node:crypto";
+import {
+  assessGeneratedImageQuality,
+  GENERATED_IMAGE_LABEL,
+} from "./policy-utils.mjs";
 
 export const IMAGE_REGISTRY_VERSION = 1;
 
@@ -918,7 +922,12 @@ export function assessExistingArticleImage(data = {}) {
   const url = String(data.imageUrl || "");
   const storedScore = Number(data.imageRelevanceScore);
   const hasStoredScore = Number.isFinite(storedScore) && data.imageRelevanceScore !== undefined && data.imageRelevanceScore !== null && data.imageRelevanceScore !== "";
-  if (kind === "illustration" || origin === "illustration") {
+  if (
+    kind === "illustration" || origin === "illustration" ||
+    kind === "generated_illustration" || origin === "generated_illustration"
+  ) {
+    // Labelled illustration (incl. quality-gated generated): valid slot,
+    // never a real photo, always waiting for a relevant real photo.
     return {
       suspect: false,
       needsRepair: true,
@@ -1969,8 +1978,16 @@ export async function fetchLicensedFallbackImage({
 
 /**
  * Allocates BOTH:
- *  - a globally unique primary image (source image preferred -> same-site -> CC fallback)
+ *  - a globally unique primary image in fixed tier order: source photo ->
+ *    official photo -> licensed (Wikimedia/Openverse) photo -> generated
+ *    illustration ONLY if the strict quality gate accepts it -> clearly
+ *    labelled «איור AI Pulse» illustration placeholder.
  *  - a distinct globally unique `fallbackImageUrl` (for runtime network failure on device)
+ *
+ * No generated-image provider/key is connected here: `generatedCandidates`
+ * defaults to empty and may only be fed by a future free-without-card
+ * provider (planned: Cloudflare Workers AI Free; never a Gemini key for
+ * images — Gemini image generation is not free-tier and can bill).
  */
 export async function allocateArticleImages({
   articleId = "",
@@ -1981,6 +1998,8 @@ export async function allocateArticleImages({
   sourceName = "",
   sourceUrl = "",
   sourceCandidates = [],
+  officialCandidates = [],
+  generatedCandidates = [],
   registry,
   usedIdentitiesInRun = new Set(),
   usedKeysInRun = new Set(),
@@ -2002,7 +2021,7 @@ export async function allocateArticleImages({
     sourceUrl,
   });
 
-  const tryReserveSourceCandidates = async (candidates) => {
+  const tryReserveSourceCandidates = async (candidates, origin = "source") => {
     const ranked = rankImageCandidatesForArticle(candidates, context)
       .filter((candidate) => candidate.relevanceAccepted);
     for (const cand of ranked) {
@@ -2031,15 +2050,17 @@ export async function allocateArticleImages({
 
       const credit = cand?.credit
         ? String(cand.credit).slice(0, 160)
-        : sourceName
-          ? `תמונה: ${sourceName}`
-          : "תמונת מקור";
+        : origin === "official"
+          ? `תמונה רשמית: ${sourceName || "החברה"}`
+          : sourceName
+            ? `תמונה: ${sourceName}`
+            : "תמונת מקור";
 
       if (registry) {
         const reserved = await registry.reserve(finalIdentity, {
           key: finalKey,
           url: finalUrl,
-          origin: "source",
+          origin,
           provider: sourceName || "source",
           articleId,
           credit,
@@ -2052,7 +2073,7 @@ export async function allocateArticleImages({
           const fpReserved = await registry.reserve(fpIdentity, {
             key: probe.contentFingerprint,
             url: finalUrl,
-            origin: "source",
+            origin,
             provider: sourceName || "source",
             articleId,
             credit,
@@ -2073,7 +2094,7 @@ export async function allocateArticleImages({
         url: finalUrl,
         key: finalKey,
         identity: finalIdentity,
-        origin: "source",
+        origin,
         kind: "photo",
         credit,
         license: "",
@@ -2137,12 +2158,91 @@ export async function allocateArticleImages({
     };
   };
 
+  // Generated illustration: last resort before the labelled placeholder,
+  // and only when the strict quality gate accepts the inspected result.
+  // A rejected/unverified candidate is never published; the caller may
+  // retry generation at most once (attempt 2) and then must stop.
+  const generatedRejections = [];
+  const tryReserveGeneratedCandidates = async (candidates) => {
+    for (const cand of Array.isArray(candidates) ? candidates : []) {
+      const quality = assessGeneratedImageQuality({
+        attempt: cand?.attempt || 1,
+        signals: cand?.qualitySignals || null,
+      });
+      if (!quality.accepted) {
+        generatedRejections.push({ attempt: quality.attempt, reasons: quality.reasons });
+        continue;
+      }
+      const url = unwrapProxyOrRedirectUrl(cand?.url || "");
+      if (!url || isBlockedImageCandidate(url, cand)) continue;
+      const key = normalizeImageUrlKey(url);
+      if (!key) continue;
+      const identity = imageIdentityForKey(key);
+      if (usedIdentitiesInRun.has(identity) || usedKeysInRun.has(key)) continue;
+      if (registry && await registry.isReserved(identity)) continue;
+      const probe = await probeFn(url, { timeoutMs, fetchFn });
+      if (!probe?.ok) continue;
+      const finalUrl = probe.finalUrl || url;
+      const finalKey = normalizeImageUrlKey(finalUrl) || key;
+      const finalIdentity = imageIdentityForKey(finalKey);
+      if (usedIdentitiesInRun.has(finalIdentity) || usedKeysInRun.has(finalKey)) continue;
+      if (registry && finalIdentity !== identity && await registry.isReserved(finalIdentity)) continue;
+      if (registry) {
+        const reserved = await registry.reserve(finalIdentity, {
+          key: finalKey,
+          url: finalUrl,
+          origin: "generated_illustration",
+          provider: String(cand.provider || "generated"),
+          articleId,
+          credit: GENERATED_IMAGE_LABEL,
+          license: "",
+          relevanceScore: 0,
+          relevanceReason: "generated_illustration_quality_gate_accepted",
+        });
+        if (!reserved) continue;
+      }
+      usedIdentitiesInRun.add(identity);
+      usedIdentitiesInRun.add(finalIdentity);
+      usedKeysInRun.add(key);
+      usedKeysInRun.add(finalKey);
+      return {
+        url: finalUrl,
+        key: finalKey,
+        identity: finalIdentity,
+        origin: "generated_illustration",
+        kind: "generated_illustration",
+        credit: GENERATED_IMAGE_LABEL,
+        label: GENERATED_IMAGE_LABEL,
+        license: "",
+        alt: `${GENERATED_IMAGE_LABEL} בנושא הכתבה`,
+        caption: GENERATED_IMAGE_LABEL,
+        sourceKind: "generated_illustration",
+        relevanceScore: 0,
+        relevanceReason: "generated_illustration_quality_gate_accepted",
+        needsRepair: true,
+        isGenerated: true,
+        model: String(cand.model || ""),
+        qualityGate: {
+          version: 1,
+          accepted: true,
+          attempts: quality.attempt,
+          reasons: [],
+        },
+      };
+    }
+    return null;
+  };
+
   // Priority 1: a relevant photo from the exact source article.
-  // Priority 2: a relevant licensed photo matching entities/exact topic.
-  // Priority 3: a clearly labelled unique category illustration.  A generic
+  // Priority 2: a relevant official photo (company/organization source).
+  // Priority 3: a relevant licensed photo matching entities/exact topic.
+  // Priority 4: a quality-gated generated illustration, labelled.
+  // Priority 5: a clearly labelled unique category illustration.  A generic
   // category photograph is never promoted to look like the article photo.
-  let primary = await tryReserveSourceCandidates(sourceCandidates);
+  let primary = await tryReserveSourceCandidates(sourceCandidates, "source");
+  if (!primary) primary = await tryReserveSourceCandidates(officialCandidates, "official");
   if (!primary) primary = await relevantProviderImage("wikimedia");
+  if (!primary) primary = await tryReserveGeneratedCandidates(generatedCandidates);
   if (!primary) primary = await reserveIllustration("primary");
 
   // Distinct runtime fallback: another relevant photo if one exists,
@@ -2164,6 +2264,13 @@ export async function allocateArticleImages({
     [`${prefix}RelevanceScore`]: Number(image?.relevanceScore || 0),
     [`${prefix}RelevanceReason`]: image?.relevanceReason || "",
     [`${prefix}NeedsRepair`]: Boolean(image?.needsRepair),
+    [`${prefix}Label`]:
+      image?.label ||
+      (image?.kind === "illustration" || image?.kind === "generated_illustration"
+        ? GENERATED_IMAGE_LABEL
+        : ""),
+    [`${prefix}IsGenerated`]: Boolean(image?.isGenerated),
+    [`${prefix}QualityGate`]: image?.qualityGate || null,
   });
 
   return {
@@ -2171,6 +2278,7 @@ export async function allocateArticleImages({
     ...describe(fallback, "fallbackImage"),
     // Compatibility aliases used by older callers/tests.
     imageNeedsRepair: Boolean(primary?.needsRepair),
+    generatedRejections,
   };
 }
 
@@ -2206,7 +2314,7 @@ export async function reserveCategoryIllustration({
         origin: "illustration",
         provider: "ai-pulse",
         articleId,
-        credit: "איור AI Pulse",
+        credit: GENERATED_IMAGE_LABEL,
         license: "",
         relevanceScore: 0,
         relevanceReason: "category_illustration_no_relevant_photo",
@@ -2220,10 +2328,11 @@ export async function reserveCategoryIllustration({
       identity,
       origin: "illustration",
       kind: "illustration",
-      credit: "איור AI Pulse",
+      credit: GENERATED_IMAGE_LABEL,
+      label: GENERATED_IMAGE_LABEL,
       license: "",
-      alt: "",
-      caption: "",
+      alt: `${GENERATED_IMAGE_LABEL} בנושא הכתבה`,
+      caption: GENERATED_IMAGE_LABEL,
       sourceKind: "category_illustration",
       relevanceScore: 0,
       relevanceReason: "category_illustration_no_relevant_photo",
@@ -2281,6 +2390,9 @@ export async function remediateExistingArticlesImages({
     [`${prefix}RelevanceScore`]: Number(allocated[`${prefix}RelevanceScore`] || 0),
     [`${prefix}RelevanceReason`]: allocated[`${prefix}RelevanceReason`] || "",
     [`${prefix}NeedsRepair`]: Boolean(allocated[`${prefix}NeedsRepair`]),
+    [`${prefix}Label`]: allocated[`${prefix}Label`] || "",
+    [`${prefix}IsGenerated`]: Boolean(allocated[`${prefix}IsGenerated`]),
+    [`${prefix}QualityGate`]: allocated[`${prefix}QualityGate`] || null,
   });
 
   for (const item of articles) {
@@ -2305,7 +2417,9 @@ export async function remediateExistingArticlesImages({
       imageRelevanceReason: data.fallbackImageRelevanceReason || "",
     });
 
-    const isIllustration = data.imageKind === "illustration" || data.imageOrigin === "illustration";
+    const isIllustration =
+      data.imageKind === "illustration" || data.imageOrigin === "illustration" ||
+      data.imageKind === "generated_illustration" || data.imageOrigin === "generated_illustration";
     const isLegacy = !isIllustration && (!curUrl || isLegacyGenericImage(curUrl) || isBlockedImageCandidate(curUrl));
     const isDup = Boolean(curIdentity && usedIdentities.has(curIdentity));
     let isBroken = false;

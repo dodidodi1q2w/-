@@ -171,6 +171,43 @@ private fun buildInlineAnnotated(
                     idx++
                 }
             }
+            text[idx] == '[' -> {
+                val close = text.indexOf("](", idx + 1)
+                val end = if (close > idx) text.indexOf(')', close + 2) else -1
+                if (close > idx + 1 && end > close + 2 &&
+                    text.substring(close + 2, end).startsWith("https://", ignoreCase = true)
+                ) {
+                    pushStyle(SpanStyle(color = accentColor, textDecoration = TextDecoration.Underline))
+                    append(text.substring(idx + 1, close))
+                    pop()
+                    idx = end + 1
+                } else {
+                    append(text[idx])
+                    idx++
+                }
+            }
+            text.startsWith("https://", idx, ignoreCase = true) ||
+                text.startsWith("http://", idx, ignoreCase = true) -> {
+                var end = idx
+                while (end < text.length && !text[end].isWhitespace() && text[end] !in ")]}>\"") end++
+                val url = text.substring(idx, end).trimEnd('.', ',', ';', ':')
+                val host = try {
+                    URI(url).host?.removePrefix("www.").orEmpty()
+                } catch (_: Exception) {
+                    ""
+                }
+                pushStyle(SpanStyle(color = accentColor, textDecoration = TextDecoration.Underline))
+                append(
+                    when {
+                        host.equals("news.google.com", ignoreCase = true) -> "Google News"
+                        host.isNotBlank() -> host
+                        else -> "קישור"
+                    },
+                )
+                pop()
+                // Keep any trailing punctuation that was trimmed from the URL.
+                idx += url.length
+            }
             else -> {
                 append(text[idx])
                 idx++
@@ -372,7 +409,7 @@ fun SourceLinksRow(
             safeSources.forEach { url ->
                 val hostLabel = remember(url) {
                     try {
-                        URI(url).host?.removePrefix("www.") ?: url
+                        URI(url).host?.removePrefix("www.")?.let { if (it.equals("news.google.com", ignoreCase = true)) "Google News" else it } ?: "למקור"
                     } catch (_: Exception) {
                         url.take(32)
                     }

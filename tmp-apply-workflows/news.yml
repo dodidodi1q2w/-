@@ -1,0 +1,96 @@
+name: AI Pulse News Fetcher
+
+on:
+  schedule:
+    # Once an hour; the job itself loops 11 cycles x 5 minutes (~55 min).
+    # A */5 cron on top of a 55-minute job only queues runs that GitHub then
+    # cancels ("higher priority waiting request"), as in run #242.
+    - cron: "7 * * * *"
+  workflow_dispatch:
+    # Lets you run it manually with one tap from the GitHub Actions tab
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: ai-pulse-news-fetch
+  cancel-in-progress: false
+
+jobs:
+  fetch-and-publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 65
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Authenticate to Google Cloud (Workload Identity Federation)
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: projects/443905862511/locations/global/workloadIdentityPools/github-ai-pulse/providers/github
+          service_account: firebase-adminsdk-fbsvc@gen-lang-client-0655823956.iam.gserviceaccount.com
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install server dependencies
+        working-directory: server
+        run: npm install --omit=dev --no-audit --no-fund
+
+      - name: Fetch RSS, process with Gemini, save to Firestore & send FCM (11 cycles, every 300 seconds)
+        working-directory: server
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+        run: |
+          successes=0
+          failures=0
+          monitor_failures=0
+          last_cycle_monitor_failed=0
+          for cycle in $(seq 1 11); do
+            cycle_start=$(date +%s)
+            echo "===== Cycle $cycle/11 started at $(date -u '+%Y-%m-%dT%H:%M:%SZ') UTC ====="
+            set +e
+            node fetch-news.mjs 2>&1 | tee cycle.log
+            cycle_status=${PIPESTATUS[0]}
+            set -e
+            # A green cycle that repeatedly saves 0 for a failure reason is
+            # a monitor FAILURE (fetch-news prints MONITOR_VERDICT=failed),
+            # not a success.
+            if grep -q "MONITOR_VERDICT=failed" cycle.log; then
+              monitor_failures=$((monitor_failures + 1))
+              last_cycle_monitor_failed=1
+              echo "::error::Cycle $cycle monitor verdict FAILED (repeated saved=0 or health error). See MONITOR_VERDICT line above."
+            else
+              last_cycle_monitor_failed=0
+            fi
+            if [ "$cycle_status" -eq 0 ]; then
+              successes=$((successes + 1))
+              echo "Cycle $cycle succeeded. Successes: $successes, failures: $failures, monitor failures: $monitor_failures"
+            else
+              failures=$((failures + 1))
+              echo "Cycle $cycle failed. Successes: $successes, failures: $failures, monitor failures: $monitor_failures"
+            fi
+            if [ "$cycle" -lt 11 ]; then
+              elapsed=$(( $(date +%s) - cycle_start ))
+              wait_seconds=$((300 - elapsed))
+              if [ "$wait_seconds" -gt 0 ]; then
+                echo "Waiting ${wait_seconds}s so the next cycle starts 300s after this cycle started."
+                sleep "$wait_seconds"
+              fi
+            fi
+          done
+          echo "===== Finished at $(date -u '+%Y-%m-%dT%H:%M:%SZ') UTC: $successes successes, $failures failures, $monitor_failures monitor failures out of 11 cycles ====="
+          if [ "$successes" -eq 0 ]; then
+            echo "All 11 cycles failed."
+            exit 1
+          fi
+          if [ "$last_cycle_monitor_failed" -eq 1 ]; then
+            echo "::error::Run ended in monitor FAILED state (repeated saved=0 / health error), even though some cycles exited 0."
+            exit 1
+          fi
+          exit 0

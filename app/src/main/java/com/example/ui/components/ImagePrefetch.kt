@@ -1,6 +1,7 @@
 package com.example.ui.components
 
 import android.content.Context
+import android.net.ConnectivityManager
 import androidx.work.BackoffPolicy
 import androidx.work.Constraints
 import androidx.work.CoroutineWorker
@@ -180,15 +181,50 @@ private object PrefetchMarks {
     }
 }
 
+/** WorkManager network constraint for the "prefetch only on Wi-Fi" toggle. */
+internal fun prefetchNetworkType(wifiOnly: Boolean): NetworkType =
+    if (wifiOnly) NetworkType.UNMETERED else NetworkType.CONNECTED
+
+internal fun prefetchConstraints(wifiOnly: Boolean): Constraints = Constraints.Builder()
+    .setRequiredNetworkType(prefetchNetworkType(wifiOnly))
+    .setRequiresBatteryNotLow(true)
+    .setRequiresStorageNotLow(true)
+    .build()
+
 object ImagePrefetchManager {
     private const val BATCH_SIZE = 5
     private const val MAX_ARTICLES = 30
+    private const val TAG = "image_prefetch"
+    private const val PERIODIC_NAME = "image-prefetch-periodic"
+    // Synchronous mirror of the DataStore toggle: WorkManager enqueue calls
+    // (FCM service, MainActivity) cannot suspend to read DataStore, and the
+    // constraint must be right at enqueue time, not after a later fix-up.
+    private const val SETTINGS_PREFS = "image_prefetch_settings"
+    private const val KEY_WIFI_ONLY = "prefetch_wifi_only"
 
-    private fun constraints(): Constraints = Constraints.Builder()
-        .setRequiredNetworkType(NetworkType.CONNECTED)
-        .setRequiresBatteryNotLow(true)
-        .setRequiresStorageNotLow(true)
-        .build()
+    /** Last toggle value applied to WorkManager; default matches ReaderSettings. */
+    fun wifiOnlySetting(context: Context): Boolean =
+        context.applicationContext
+            .getSharedPreferences(SETTINGS_PREFS, Context.MODE_PRIVATE)
+            .getBoolean(KEY_WIFI_ONLY, true)
+
+    private fun storedWifiOnlySetting(context: Context): Boolean? {
+        val prefs = context.applicationContext
+            .getSharedPreferences(SETTINGS_PREFS, Context.MODE_PRIVATE)
+        return if (prefs.contains(KEY_WIFI_ONLY)) {
+            prefs.getBoolean(KEY_WIFI_ONLY, true)
+        } else {
+            null
+        }
+    }
+
+    private fun rememberWifiOnlySetting(context: Context, wifiOnly: Boolean) {
+        context.applicationContext
+            .getSharedPreferences(SETTINGS_PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_WIFI_ONLY, wifiOnly)
+            .apply()
+    }
 
     private fun inputData(items: List<ImagePrefetchItem>): Data = workDataOf(
         ImagePrefetchWorker.KEY_IDS to items.map { it.articleId }.toTypedArray(),
@@ -216,7 +252,12 @@ object ImagePrefetchManager {
      * pagination). Downloads home (720px) then reader (1080px) variants in
      * priority order, in small unique batches, without blocking the UI.
      */
-    fun enqueueArticles(context: Context, articles: List<NewsArticle>) {
+    fun enqueueArticles(
+        context: Context,
+        articles: List<NewsArticle>,
+        wifiOnly: Boolean = wifiOnlySetting(context),
+        replaceExisting: Boolean = false,
+    ) {
         val appCtx = context.applicationContext
         AiPulseImageLoader.ensure(appCtx)
         val items = articles
@@ -226,24 +267,25 @@ object ImagePrefetchManager {
         if (items.isEmpty()) return
 
         val workManager = WorkManager.getInstance(appCtx)
-        var chain: androidx.work.WorkContinuation? = null
+        // Each batch is its own unique work. Chaining with then() appended a
+        // fresh copy of batches 2..n to the existing chain on every feed
+        // refresh, so duplicate downloads accumulated in WorkManager.
         items.chunked(BATCH_SIZE).forEach { batch ->
             val uniqueName = "image-prefetch-" + batch.joinToString("-") {
                 "${it.articleId}:${it.baseKey}"
             }.hashCode()
             val request = OneTimeWorkRequestBuilder<ImagePrefetchWorker>()
                 .setInputData(inputData(batch))
-                .setConstraints(constraints())
+                .setConstraints(prefetchConstraints(wifiOnly))
                 .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS)
-                .addTag("image_prefetch")
+                .addTag(TAG)
                 .build()
-            chain = if (chain == null) {
-                workManager.beginUniqueWork(uniqueName, ExistingWorkPolicy.KEEP, request)
-            } else {
-                chain!!.then(request)
-            }
+            workManager.enqueueUniqueWork(
+                uniqueName,
+                if (replaceExisting) ExistingWorkPolicy.REPLACE else ExistingWorkPolicy.KEEP,
+                request,
+            )
         }
-        chain?.enqueue()
     }
 
     /** FCM path: start as soon as Android delivers the message, even if UI is closed. */
@@ -256,6 +298,7 @@ object ImagePrefetchManager {
         fallbackImageUrl: String = "",
         fallbackThumbnailUrl: String = "",
         sourceUrl: String = "",
+        wifiOnly: Boolean = wifiOnlySetting(context),
     ) {
         val appCtx = context.applicationContext
         AiPulseImageLoader.ensure(appCtx)
@@ -271,10 +314,10 @@ object ImagePrefetchManager {
         if (!needsDownload(appCtx, item)) return
         val request = OneTimeWorkRequestBuilder<ImagePrefetchWorker>()
             .setInputData(inputData(listOf(item)))
-            .setConstraints(constraints())
+            .setConstraints(prefetchConstraints(wifiOnly))
             .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS)
             .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
-            .addTag("image_prefetch")
+            .addTag(TAG)
             .addTag("image_prefetch_fcm")
             .build()
         WorkManager.getInstance(appCtx).enqueueUniqueWork(
@@ -285,20 +328,60 @@ object ImagePrefetchManager {
     }
 
     /** Safety net: every 12h, fill any missing images for the latest cached 30. */
-    fun schedulePeriodic(context: Context) {
+    fun schedulePeriodic(
+        context: Context,
+        wifiOnly: Boolean = wifiOnlySetting(context),
+        replaceExisting: Boolean = false,
+    ) {
         val appCtx = context.applicationContext
         AiPulseImageLoader.ensure(appCtx)
         val request = PeriodicWorkRequestBuilder<ImagePrefetchWorker>(12, TimeUnit.HOURS)
-            .setConstraints(constraints())
+            .setConstraints(prefetchConstraints(wifiOnly))
             .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS)
-            .addTag("image_prefetch")
+            .addTag(TAG)
             .addTag("image_prefetch_periodic")
             .build()
         WorkManager.getInstance(appCtx).enqueueUniquePeriodicWork(
-            "image-prefetch-periodic",
-            ExistingPeriodicWorkPolicy.KEEP,
+            PERIODIC_NAME,
+            if (replaceExisting) {
+                ExistingPeriodicWorkPolicy.UPDATE
+            } else {
+                ExistingPeriodicWorkPolicy.KEEP
+            },
             request,
         )
+    }
+
+    /**
+     * Applies a toggle change to WorkManager, not just to preferences:
+     * cancels every pending prefetch (one-time batches, FCM singles and the
+     * periodic job, which may carry the old network constraint), then
+     * re-schedules the periodic job and the currently visible articles with
+     * the new constraint. A no-op when the value is unchanged, except on the
+     * first run after upgrade (no stored value), where pre-existing work may
+     * still carry the old always-CONNECTED constraint and must be replaced.
+     */
+    fun applyWifiOnlySetting(
+        context: Context,
+        wifiOnly: Boolean,
+        articlesToReschedule: List<NewsArticle> = emptyList(),
+    ) {
+        val appCtx = context.applicationContext
+        val previous = storedWifiOnlySetting(appCtx)
+        rememberWifiOnlySetting(appCtx, wifiOnly)
+        if (previous == wifiOnly) return
+        WorkManager.getInstance(appCtx).cancelAllWorkByTag(TAG)
+        // REPLACE/UPDATE (not KEEP) so a not-yet-processed cancellation can
+        // never leave the old-constraint work in place under the same name.
+        schedulePeriodic(appCtx, wifiOnly = wifiOnly, replaceExisting = true)
+        if (articlesToReschedule.isNotEmpty()) {
+            enqueueArticles(
+                appCtx,
+                articlesToReschedule,
+                wifiOnly = wifiOnly,
+                replaceExisting = true,
+            )
+        }
     }
 }
 
@@ -308,6 +391,14 @@ class ImagePrefetchWorker(
 ) : CoroutineWorker(appContext, params) {
 
     override suspend fun doWork(): Result {
+        // Belt and braces: the UNMETERED constraint should already prevent
+        // this, but work enqueued before a toggle flip (or by an older app
+        // version) must not download on a metered connection either.
+        if (ImagePrefetchManager.wifiOnlySetting(applicationContext)) {
+            val cm = applicationContext
+                .getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            if (cm?.isActiveNetworkMetered == true) return Result.retry()
+        }
         AiPulseImageLoader.ensure(applicationContext)
         val items = itemsFromInput().ifEmpty {
             // Periodic run: latest cached articles only, no Firestore read.

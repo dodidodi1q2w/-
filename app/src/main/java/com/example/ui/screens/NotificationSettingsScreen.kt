@@ -1,6 +1,7 @@
 package com.example.ui.screens
 
 import android.app.TimePickerDialog
+import android.content.Intent
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -58,8 +59,12 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -72,12 +77,20 @@ import androidx.compose.ui.unit.dp
 import com.example.data.MAX_DAILY_NOTIFICATION_LIMIT
 import com.example.data.MIN_DAILY_NOTIFICATION_LIMIT
 import com.example.data.NotificationPauseMode
+import com.example.data.FollowPreferences
 import com.example.data.NotificationSettings
 import com.example.data.ReaderInterest
 import com.example.data.TextScaleOption
 import com.example.data.ThemeMode
+import com.example.data.ReaderSettings
+import com.example.data.CardDensity
+import com.example.data.NewsCategory
 import com.example.notifications.describeNotificationStatus
 import com.example.ui.components.HairlineRule
+import com.example.ui.components.FollowPreferencesSection
+import com.example.ui.components.NewsletterProfileSection
+import com.example.viewmodel.NewsletterProfileUiState
+import com.example.viewmodel.NewsletterUiState
 import com.example.ui.theme.EditorialCorner
 import com.example.ui.theme.EditorialPanelCorner
 import com.example.ui.theme.EditorialPillCorner
@@ -111,6 +124,42 @@ fun NotificationSettingsScreen(
     onSendTestNotification: () -> Unit,
     onSignOut: () -> Unit,
     onBack: () -> Unit,
+    newsletterState: NewsletterUiState = NewsletterUiState.Idle,
+    newsletterProfile: NewsletterProfileUiState = NewsletterProfileUiState(),
+    newsletterDraftTopics: List<String> = listOf("all"),
+    newsletterDraftDigest: String = "short",
+    onSubscribeNewsletter: (
+        email: String,
+        consent: Boolean,
+        topics: List<String>,
+        digestLength: String,
+    ) -> Unit = { _, _, _, _ -> },
+    onResetNewsletterState: () -> Unit = {},
+    onNewsletterDraftChange: (topics: List<String>, digestLength: String) -> Unit =
+        { _, _ -> },
+    onSaveNewsletterPreferences: (topics: List<String>, digestLength: String) -> Unit =
+        { _, _ -> },
+    onUnsubscribeNewsletter: () -> Unit = {},
+    onResubscribeNewsletter: (consent: Boolean) -> Unit = {},
+    onResendNewsletterConfirmation: () -> Unit = {},
+    followPreferences: FollowPreferences = FollowPreferences(),
+    onToggleFollowCompany: (String) -> Unit = {},
+    onAddFollowKeyword: (String) -> Unit = {},
+    onRemoveFollowKeyword: (String) -> Unit = {},
+    onSetFollowOnlyNotifications: (Boolean) -> Unit = {},
+    onSignIn: () -> Unit = {},
+    readerSettings: ReaderSettings = ReaderSettings(),
+    onSetCardDensity: (CardDensity) -> Unit = {},
+    onSetShowImages: (Boolean) -> Unit = {},
+    onSetOpenLastScreen: (Boolean) -> Unit = {},
+    onToggleHiddenCategory: (String) -> Unit = {},
+    onSetBlockedWords: (List<String>) -> Unit = {},
+    onSetImportantOnlyReading: (Boolean) -> Unit = {},
+    onSetPrefetchWifiOnly: (Boolean) -> Unit = {},
+    onSetDataSaver: (Boolean) -> Unit = {},
+    onClearCache: () -> Unit = {},
+    onResetPreferences: () -> Unit = {},
+    favoritesExportText: String = "",
 ) {
     BackHandler(onBack = onBack)
     val context = LocalContext.current
@@ -324,6 +373,25 @@ fun NotificationSettingsScreen(
                     }
                 }
 
+                // 2ב. המעקב שלי — חברות ומילות מפתח
+                item(key = "follow_preferences") {
+                    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        HairlineRule()
+                        SettingsSectionHeader(
+                            icon = Icons.Outlined.StarOutline,
+                            title = "המעקב שלי",
+                            subtitle = "חברות ומילות מפתח",
+                        )
+                        FollowPreferencesSection(
+                            follows = followPreferences,
+                            isSignedIn = !userEmail.isNullOrBlank(),
+                            onToggleCompany = onToggleFollowCompany,
+                            onAddKeyword = onAddFollowKeyword,
+                            onRemoveKeyword = onRemoveFollowKeyword,
+                        )
+                    }
+                }
+
                 // 3. בקרת התראות מהירה — משטח טונאלי נקי ללא מסגרת חדה
                 item(key = "notification_pause_controls") {
                     val (isPausedNow, statusLine) = remember(settings) {
@@ -474,6 +542,18 @@ fun NotificationSettingsScreen(
                             checked = settings.importantOnlyNotifications,
                             onCheckedChange = onSetImportantOnly,
                             testTag = "toggle_important_only",
+                        )
+                        SettingsToggleRow(
+                            icon = Icons.Outlined.NotificationsActive,
+                            title = "התראות רק למעקב שלי",
+                            subtitle = if (followPreferences.hasAny) {
+                                "התראה רק כשכותרת הכתבה או התקציר שלה מתאימים לחברות או למילות המפתח שבמעקב"
+                            } else {
+                                "עדיין אין חברות או מילות מפתח במעקב; אם מפעילים עכשיו, התראות כתבות לא יוצגו עד שתוסיפו מעקב"
+                            },
+                            checked = settings.followOnlyNotifications,
+                            onCheckedChange = onSetFollowOnlyNotifications,
+                            testTag = "toggle_follow_only_notifications",
                         )
                     }
                 }
@@ -654,6 +734,56 @@ fun NotificationSettingsScreen(
                     }
                 }
 
+
+                item(key = "reader_content") {
+                    var blockedText by remember(readerSettings.blockedWords) {
+                        mutableStateOf(readerSettings.blockedWords.joinToString(", "))
+                    }
+                    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        HairlineRule()
+                        SettingsSectionHeader(icon = Icons.Outlined.Interests, title = "קריאה ותוכן", subtitle = "שליטה במה שרואים")
+                        Text("צפיפות כרטיסים", style = MaterialTheme.typography.labelLarge)
+                        Surface(color = MaterialTheme.colorScheme.surface, shape = EditorialCorner, border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline), modifier = Modifier.fillMaxWidth()) {
+                            Row(Modifier.fillMaxWidth().padding(4.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                CardDensity.entries.forEach { d ->
+                                    EditorialSegmentOption(label=d.labelHebrew, selected=d==readerSettings.cardDensity, onClick={onSetCardDensity(d)}, modifier=Modifier.weight(1f))
+                                }
+                            }
+                        }
+                        SettingsToggleRow(Icons.Outlined.Palette,"הצגת תמונות","כבו לקריאה נקייה ומהירה בלי תמונות בפיד",readerSettings.showImages,onSetShowImages,"toggle_show_images")
+                        SettingsToggleRow(Icons.Outlined.StarOutline,"רק חשובים","בפיד יופיעו רק כתבות בחשיבות גבוהה",readerSettings.importantOnlyReading,onSetImportantOnlyReading,"toggle_important_reading")
+                        SettingsToggleRow(Icons.Outlined.PlayCircleOutline,"פתיחה במסך האחרון","במקום תמיד לפתוח במסך החדשות",readerSettings.openLastScreen,onSetOpenLastScreen,"toggle_open_last")
+                        Text("הסתר קטגוריות מהפיד", style = MaterialTheme.typography.labelLarge)
+                        FlowRow(horizontalArrangement=Arrangement.spacedBy(8.dp), verticalArrangement=Arrangement.spacedBy(8.dp)) {
+                            NewsCategory.entries.filter{it!=NewsCategory.ALL}.forEach { cat ->
+                                val hidden = cat.id in readerSettings.hiddenCategories
+                                Surface(color=if(hidden) MaterialTheme.colorScheme.onBackground else MaterialTheme.colorScheme.surface, shape=EditorialPillCorner, border=if(hidden) null else BorderStroke(1.dp,MaterialTheme.colorScheme.outline), modifier=Modifier.heightIn(min=48.dp).clip(EditorialPillCorner).clickable{onToggleHiddenCategory(cat.id)}) {
+                                    Text((if(hidden) "מוסתר: " else "")+cat.labelHebrew, Modifier.padding(horizontal=14.dp,vertical=12.dp), color=if(hidden) MaterialTheme.colorScheme.background else MaterialTheme.colorScheme.onSurface)
+                                }
+                            }
+                        }
+                        Text("מילים חסומות", style = MaterialTheme.typography.labelLarge)
+                        Text("כתבות עם המילים האלה בכותרת או בתקציר לא יופיעו. הפרידו בפסיק.", style=MaterialTheme.typography.bodySmall, color=MaterialTheme.colorScheme.onSurfaceVariant)
+                        OutlinedTextField(value=blockedText,onValueChange={blockedText=it},modifier=Modifier.fillMaxWidth(),placeholder={Text("למשל: קריפטו, ספורט")},singleLine=false)
+                        FilledTonalButton(onClick={onSetBlockedWords(blockedText.split(",","\n").map{it.trim()})},shape=EditorialPillCorner,modifier=Modifier.heightIn(min=48.dp)){Text("שמור מילים חסומות")}
+                    }
+                }
+                item(key = "data_privacy") {
+                    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        HairlineRule()
+                        SettingsSectionHeader(icon = Icons.Outlined.CloudQueue, title = "נתונים ופרטיות", subtitle = "חיסכון ושליטה")
+                        SettingsToggleRow(Icons.Outlined.CloudQueue,"הורדת תמונות מראש רק ב-Wi-Fi","דלוק: רק Wi-Fi. כבוי: גם ברשת סלולרית",readerSettings.prefetchWifiOnly,onSetPrefetchWifiOnly,"toggle_prefetch_wifi")
+                        SettingsToggleRow(Icons.Outlined.Bolt,"חיסכון בנתונים","מסתיר תמונות בפיד ומפחית הורדות",readerSettings.dataSaver,onSetDataSaver,"toggle_data_saver")
+                        Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(8.dp)){
+                            FilledTonalButton(onClick=onClearCache,shape=EditorialPillCorner,modifier=Modifier.weight(1f).heightIn(min=48.dp)){Text("נקה מטמון")}
+                            FilledTonalButton(onClick={
+                                val send=Intent(Intent.ACTION_SEND).apply{type="text/plain";putExtra(Intent.EXTRA_SUBJECT,"השמורים שלי ב-AI Pulse");putExtra(Intent.EXTRA_TEXT,favoritesExportText.ifBlank{"אין עדיין כתבות שמורות."})}
+                                context.startActivity(Intent.createChooser(send,"ייצוא שמורים"))
+                            },shape=EditorialPillCorner,modifier=Modifier.weight(1f).heightIn(min=48.dp)){Text("ייצא שמורים")}
+                        }
+                        FilledTonalButton(onClick=onResetPreferences,shape=EditorialPillCorner,modifier=Modifier.fillMaxWidth().heightIn(min=48.dp)){Text("איפוס העדפות קריאה ומראה")}
+                    }
+                }
                 // 5. שירות ותשתית
                 item(key = "infrastructure") {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -670,7 +800,32 @@ fun NotificationSettingsScreen(
                     }
                 }
 
-                // 6. חשבון
+                // 6. תמצית חדשות במייל (יום חמישי) — פתוח גם לאורחים
+                item(key = "newsletter") {
+                    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        HairlineRule()
+                        SettingsSectionHeader(
+                            icon = Icons.AutoMirrored.Rounded.Send,
+                            title = "תמצית במייל",
+                        )
+                        NewsletterProfileSection(
+                            profile = newsletterProfile,
+                            signupState = newsletterState,
+                            accountEmail = userEmail,
+                            draftTopics = newsletterDraftTopics,
+                            draftDigestLength = newsletterDraftDigest,
+                            onSubscribe = onSubscribeNewsletter,
+                            onResetSignupState = onResetNewsletterState,
+                            onDraftChange = onNewsletterDraftChange,
+                            onSavePreferences = onSaveNewsletterPreferences,
+                            onUnsubscribe = onUnsubscribeNewsletter,
+                            onResubscribe = onResubscribeNewsletter,
+                            onResendConfirmation = onResendNewsletterConfirmation,
+                        )
+                    }
+                }
+
+                // 7. חשבון
                 item(key = "account") {
                     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                         HairlineRule()
@@ -692,7 +847,8 @@ fun NotificationSettingsScreen(
                                     color = MaterialTheme.colorScheme.onBackground,
                                 )
                                 Text(
-                                    text = userEmail ?: "—",
+                                    text = userEmail?.takeIf { it.isNotBlank() }
+                                        ?: "אורח — קורא בלי חשבון. שמורים נשמרים במכשיר זה בלבד.",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     maxLines = 1,
@@ -700,20 +856,38 @@ fun NotificationSettingsScreen(
                                 )
                             }
                             Spacer(Modifier.width(12.dp))
-                            FilledTonalButton(
-                                onClick = onSignOut,
-                                shape = EditorialPillCorner,
-                                modifier = Modifier
-                                    .heightIn(min = 48.dp)
-                                    .testTag("sign_out_button"),
-                            ) {
-                                Icon(
-                                    imageVector = Icons.AutoMirrored.Rounded.Logout,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(18.dp),
-                                )
-                                Spacer(Modifier.width(6.dp))
-                                Text("התנתקות", style = MaterialTheme.typography.labelLarge)
+                            if (userEmail.isNullOrBlank()) {
+                                FilledTonalButton(
+                                    onClick = onSignIn,
+                                    shape = EditorialPillCorner,
+                                    modifier = Modifier
+                                        .heightIn(min = 48.dp)
+                                        .testTag("settings_sign_in_button"),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Outlined.PersonOutline,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("כניסה עם Google", style = MaterialTheme.typography.labelLarge)
+                                }
+                            } else {
+                                FilledTonalButton(
+                                    onClick = onSignOut,
+                                    shape = EditorialPillCorner,
+                                    modifier = Modifier
+                                        .heightIn(min = 48.dp)
+                                        .testTag("sign_out_button"),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Rounded.Logout,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("התנתקות", style = MaterialTheme.typography.labelLarge)
+                                }
                             }
                         }
                     }

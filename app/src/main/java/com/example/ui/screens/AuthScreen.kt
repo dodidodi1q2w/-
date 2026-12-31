@@ -23,8 +23,8 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -38,7 +38,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.credentials.CredentialManager
-import com.example.auth.attemptAutoSignIn
 import com.example.auth.onGoogleSignInClicked
 import com.example.ui.components.HairlineRule
 import com.example.ui.components.KickerLabel
@@ -51,6 +50,7 @@ import com.example.ui.theme.FrankRuhlLibreFontFamily
 @Composable
 fun AuthScreen(
     onAuthSuccess: () -> Unit,
+    onContinueAsGuest: (() -> Unit)? = null,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -60,15 +60,10 @@ fun AuthScreen(
     var isLoading by remember { mutableStateOf(false) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
 
-    LaunchedEffect(Unit) {
-        attemptAutoSignIn(
-            context = context,
-            credentialManager = credentialManager,
-            onAuthSuccess = onAuthSuccess,
-            onUnauthenticated = {},
-            scope = scope,
-        )
-    }
+    // No auto sign-in here: after an explicit sign-out (e.g. to switch
+    // between the admin and a regular account) opening this screen must
+    // not silently sign the previous account back in. The button below
+    // shows the Google account chooser.
 
     Box(
         modifier = Modifier
@@ -207,9 +202,26 @@ fun AuthScreen(
                 }
             }
 
+            if (onContinueAsGuest != null) {
+                Spacer(Modifier.height(8.dp))
+                TextButton(
+                    onClick = onContinueAsGuest,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .testTag("continue_as_guest_button"),
+                ) {
+                    Text(
+                        text = "המשך כאורח בלי חשבון",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.onBackground,
+                    )
+                }
+            }
+
             Spacer(Modifier.height(12.dp))
             Text(
-                text = "הכניסה נדרשת כדי לשמור את הכתבות וההעדפות שלך.",
+                text = "אפשר לקרוא את כל הכתבות והתגובות בלי חשבון. הכניסה עם Google נדרשת רק כדי לכתוב תגובות ולסנכרן כתבות שמורות בין מכשירים.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 textAlign = TextAlign.Center,

@@ -12,6 +12,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -23,11 +24,12 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -41,6 +43,7 @@ import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Done
 import androidx.compose.material.icons.rounded.Flag
 import androidx.compose.material.icons.rounded.FormatSize
+import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Psychology
 import androidx.compose.material.icons.rounded.Share
@@ -76,6 +79,7 @@ import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import kotlinx.coroutines.launch
@@ -109,6 +113,8 @@ import com.example.ui.theme.EditorialImageCorner
 import com.example.ui.theme.EditorialPanelCorner
 import com.example.ui.theme.EditorialPillCorner
 import com.example.ui.theme.categoryAccentColor
+import com.example.viewmodel.AdminAiQueueOffer
+import com.example.viewmodel.AdminAiStreamUiState
 import com.example.viewmodel.DataState
 import java.net.URLEncoder
 
@@ -131,14 +137,24 @@ fun ArticleReaderScreen(
     adminAiRequests: List<AdminAiRequest>,
     isSubmittingAdminAi: Boolean,
     onAskAdminAi: (String, NewsArticle?) -> Unit,
+    adminAiInstantConfigured: Boolean = false,
+    adminAiStreamState: AdminAiStreamUiState = AdminAiStreamUiState(),
+    adminAiQueueOffer: AdminAiQueueOffer? = null,
+    onConfirmAdminAiQueue: () -> Unit = {},
+    onDismissAdminAiQueue: () -> Unit = {},
+    onStopAdminAiStream: () -> Unit = {},
     onConfirmAdminAction: (String, String?, String?, String?) -> Unit,
     onOpenRelatedArticle: (NewsArticle) -> Unit,
     onSubmitMistakeReport: (ArticleReportReason, String, () -> Unit) -> Unit,
     onPostComment: (String, () -> Unit) -> Unit,
     onDeleteComment: (String) -> Unit,
+    onReportComment: (ArticleComment) -> Unit = {},
+    onToggleCommentHidden: (ArticleComment) -> Unit = {},
+    onToggleAuthorBlocked: (ArticleComment) -> Unit = {},
     onLoadMoreComments: () -> Unit,
     onRetryComments: () -> Unit,
-    onSaveScrollFraction: (Float) -> Unit,
+    onSaveScrollFraction: (articleId: String, fraction: Float) -> Unit,
+    onSignInClick: () -> Unit = {},
     textScaleLabel: String,
     onCycleTextScale: () -> Unit,
     onBack: () -> Unit,
@@ -148,7 +164,10 @@ fun ArticleReaderScreen(
 
     val context = LocalContext.current
     val uriHandler = LocalUriHandler.current
-    val scrollState = rememberScrollState()
+    // Keyed by article id: opening a related article gets a brand-new
+    // ScrollState at 0 instead of inheriting the previous article's
+    // bottom position (the old unkeyed rememberScrollState kept it).
+    val scrollState = remember(article.id) { ScrollState(0) }
     val coroutineScope = rememberCoroutineScope()
     val displayArticle = remember(article) { article.sanitizedDisplayCopy() }
     val accent = categoryAccentColor(displayArticle.categoryEnum, darkMode)
@@ -183,26 +202,37 @@ fun ArticleReaderScreen(
         context.startActivity(Intent.createChooser(sendIntent, "שיתוף"))
     }
 
-    val readingProgress by remember {
+    val readingProgress by remember(scrollState) {
         derivedStateOf {
             if (scrollState.maxValue <= 0) 0f
             else (scrollState.value.toFloat() / scrollState.maxValue.toFloat()).coerceIn(0f, 1f)
         }
     }
 
-    // Restore reading position once content has measured
-    LaunchedEffect(article.id, scrollState.maxValue) {
-        if (initialScrollFraction in 0.05f..0.95f && scrollState.value == 0 && scrollState.maxValue > 0) {
-            scrollState.scrollTo((scrollState.maxValue * initialScrollFraction).toInt())
+    // Restore the saved reading position at most once per opening, and only
+    // when the caller passed one. Related-article openings pass 0 (always
+    // from the top); feed/resume openings may pass the saved fraction.
+    var scrollRestored by remember(article.id) { mutableStateOf(false) }
+    LaunchedEffect(article.id, scrollState, scrollState.maxValue) {
+        if (!scrollRestored && scrollState.maxValue > 0) {
+            scrollRestored = true
+            if (initialScrollFraction in 0.05f..0.95f && scrollState.value == 0) {
+                scrollState.scrollTo((scrollState.maxValue * initialScrollFraction).toInt())
+            }
         }
     }
 
+    // Save under the id of the article that was actually scrolled, captured
+    // with its own ScrollState, so switching to a related article can never
+    // overwrite the previous article's position (or vice versa).
     DisposableEffect(article.id) {
+        val scrolledArticleId = article.id
+        val scrolledState = scrollState
         onDispose {
-            val frac = if (scrollState.maxValue > 0) {
-                (scrollState.value.toFloat() / scrollState.maxValue.toFloat()).coerceIn(0f, 1f)
+            val frac = if (scrolledState.maxValue > 0) {
+                (scrolledState.value.toFloat() / scrolledState.maxValue.toFloat()).coerceIn(0f, 1f)
             } else 0f
-            onSaveScrollFraction(frac)
+            onSaveScrollFraction(scrolledArticleId, frac)
         }
     }
 
@@ -276,12 +306,16 @@ fun ArticleReaderScreen(
             }
         }
 
-        // Thin reading progress bar pinned at top of article
+        // Thin reading-progress bar pinned at top of the article.
         Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(3.dp)
-                .background(MaterialTheme.colorScheme.outline),
+                .background(MaterialTheme.colorScheme.outline)
+                .semantics {
+                    contentDescription =
+                        "התקדמות קריאה ${(readingProgress * 100).toInt()} אחוז"
+                },
         ) {
             Box(
                 modifier = Modifier
@@ -291,6 +325,7 @@ fun ArticleReaderScreen(
             )
         }
 
+        Box(modifier = Modifier.fillMaxSize()) {
         Box(
             modifier = Modifier
                 .fillMaxSize()
@@ -349,7 +384,7 @@ fun ArticleReaderScreen(
                         verticalArrangement = Arrangement.spacedBy(2.dp),
                     ) {
                         Text(
-                            text = "מערכת AI Pulse  ·  מקור: ${displayArticle.sourceName.ifBlank { "מקור חיצוני" }}",
+                            text = "מערכת AI Pulse  ·  מקור: ${displayArticle.displaySourceName}",
                             style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.onBackground,
                         )
@@ -418,6 +453,8 @@ fun ArticleReaderScreen(
                     maxHeightPx = 608,
                     cacheKey = articleImageCacheKey(displayArticle, reader = true),
                     sourceUrl = displayArticle.sourceUrl,
+                    category = displayArticle.categoryEnum,
+                    darkMode = darkMode,
                 )
 
                 // Section 1: מה קרה (factual summary)
@@ -580,7 +617,7 @@ fun ArticleReaderScreen(
                             contentAlignment = Alignment.CenterStart,
                         ) {
                             Text(
-                                text = "לקריאת הדיווח המלא במקור (${displayArticle.sourceName.ifBlank { "מקור חיצוני" }})",
+                                text = "למקור · ${displayArticle.displaySourceName}",
                                 style = MaterialTheme.typography.bodyMedium.copy(
                                     textDecoration = TextDecoration.Underline,
                                 ),
@@ -589,13 +626,6 @@ fun ArticleReaderScreen(
                                 overflow = TextOverflow.Ellipsis,
                             )
                         }
-                        Text(
-                            text = displayArticle.sourceUrl,
-                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Normal),
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
                     }
                 }
 
@@ -766,13 +796,105 @@ fun ArticleReaderScreen(
                     currentUserUid = currentUserUid,
                     isAdmin = isAdmin,
                     onPostComment = onPostComment,
+                    onSignInClick = onSignInClick,
                     onDeleteComment = onDeleteComment,
+                    onReportComment = onReportComment,
+                    onToggleCommentHidden = onToggleCommentHidden,
+                    onToggleAuthorBlocked = onToggleAuthorBlocked,
                     onLoadMore = onLoadMoreComments,
                     onRetry = onRetryComments,
                 )
 
-                Spacer(Modifier.height(28.dp))
+                // Room for the floating action pill: it never covers the
+                // last lines, comments or related articles.
+                Spacer(Modifier.height(104.dp))
             }
+        }
+
+        // Floating reader actions: save / share / text size / back to top.
+        // Every target is 48dp with a Hebrew accessibility label; the saved
+        // state reflects [isSaved] immediately.
+        Surface(
+            color = MaterialTheme.colorScheme.surface,
+            shape = EditorialPillCorner,
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+            shadowElevation = 6.dp,
+            tonalElevation = 0.dp,
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .navigationBarsPadding()
+                .padding(bottom = 14.dp)
+                .testTag("reader_floating_actions"),
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                IconButton(
+                    onClick = onSave,
+                    modifier = Modifier
+                        .size(48.dp)
+                        .semantics {
+                            stateDescription =
+                                if (isSaved) "הכתבה שמורה" else "הכתבה לא שמורה"
+                        }
+                        .testTag("reader_floating_save_button"),
+                ) {
+                    Icon(
+                        imageVector = if (isSaved) {
+                            Icons.Rounded.Bookmark
+                        } else {
+                            Icons.Rounded.BookmarkBorder
+                        },
+                        contentDescription = if (isSaved) "הסרת הכתבה מהשמורים" else "שמירת הכתבה",
+                        tint = if (isSaved) accent else MaterialTheme.colorScheme.onBackground,
+                        modifier = Modifier.size(22.dp),
+                    )
+                }
+                IconButton(
+                    onClick = shareArticle,
+                    modifier = Modifier
+                        .size(48.dp)
+                        .testTag("reader_floating_share_button"),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Share,
+                        contentDescription = "שיתוף הכתבה",
+                        tint = MaterialTheme.colorScheme.onBackground,
+                        modifier = Modifier.size(21.dp),
+                    )
+                }
+                IconButton(
+                    onClick = onCycleTextScale,
+                    modifier = Modifier
+                        .size(48.dp)
+                        .testTag("reader_floating_text_size_button"),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.FormatSize,
+                        contentDescription = "שינוי גודל טקסט ($textScaleLabel)",
+                        tint = MaterialTheme.colorScheme.onBackground,
+                        modifier = Modifier.size(22.dp),
+                    )
+                }
+                IconButton(
+                    onClick = {
+                        coroutineScope.launch { scrollState.animateScrollTo(0) }
+                    },
+                    modifier = Modifier
+                        .size(48.dp)
+                        .testTag("reader_floating_top_button"),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.KeyboardArrowUp,
+                        contentDescription = "חזרה לראש הכתבה",
+                        tint = MaterialTheme.colorScheme.onBackground,
+                        modifier = Modifier.size(24.dp),
+                    )
+                }
+            }
+        }
         }
     }
     }
@@ -809,84 +931,255 @@ fun ArticleReaderScreen(
         val articleRequests = remember(adminAiRequests, displayArticle.id) {
             adminAiRequests.filter { it.articleId == displayArticle.id }.take(4)
         }
+        val queueOffer = if (adminAiInstantConfigured) null else adminAiQueueOffer
         AlertDialog(
-            onDismissRequest = { showAdminAiDialog = false },
+            onDismissRequest = {
+                if (queueOffer != null) onDismissAdminAiQueue()
+                showAdminAiDialog = false
+            },
             shape = EditorialDialogCorner,
             title = { Text("עוזר AI למנהל · על כתבה זו") },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Column(
+                    modifier = Modifier
+                        .heightIn(max = 520.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
                     Text(
-                        text = "השאלה נשמרת בתור Firestore ומעובדת אוטומטית על ידי שרת GitHub Actions (עד כ-5 דקות).",
+                        text = if (adminAiInstantConfigured) {
+                            "התשובה תופיע כאן מיד, מילה אחר מילה. אפשר לשאול שוב ושוב " +
+                                "באותה שיחה; הקשר הכתבה נשמר ונשלח עם כל שאלה."
+                        } else {
+                            "התשובה המיידית עוד לא חוברה. אפשר לשלוח דרך התור הקיים; " +
+                                "התשובה עלולה לקחת כמה דקות."
+                        },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
-                    OutlinedTextField(
-                        value = adminQuestion,
-                        onValueChange = { adminQuestion = it },
-                        placeholder = { Text("למשל: סכם בפשטות או בדוק אמינות…") },
-                        singleLine = false,
-                        maxLines = 3,
-                        shape = EditorialCorner,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    if (isSubmittingAdminAi) {
-                        CircularProgressIndicator(modifier = Modifier.size(22.dp), strokeWidth = 2.dp)
-                    }
-                    articleRequests.forEach { req ->
+                    if (queueOffer != null) {
+                        // Confirmation state only: question, honest wait, one send, cancel.
+                        // The question field and the normal send button are hidden here so
+                        // there are never two competing send actions on screen.
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .border(1.dp, MaterialTheme.colorScheme.outline, EditorialCorner)
                                 .background(MaterialTheme.colorScheme.surface, EditorialCorner)
-                                .padding(10.dp),
-                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                                .padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
                             Text(
-                                text = "שאלה: ${req.question}",
-                                style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Bold),
-                                color = MaterialTheme.colorScheme.onBackground,
+                                "השאלה שלך",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
-                            when (req.status) {
-                                "pending", "processing" -> {
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                    ) {
-                                        CircularProgressIndicator(
-                                            color = MaterialTheme.colorScheme.primary,
-                                            strokeWidth = 2.dp,
-                                            modifier = Modifier.size(14.dp),
-                                        )
-                                        Text(
-                                            text = "ה-AI חושב… התשובה תופיע כאן אוטומטית.",
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = MaterialTheme.colorScheme.primary,
-                                        )
-                                    }
-                                }
-                                "error" -> {
+                            Text(
+                                "״${queueOffer.question}״",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurface,
+                            )
+                            Text(
+                                "זמן משוער: כמה דקות. זו לא תשובה מיידית.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Button(
+                            onClick = onConfirmAdminAiQueue,
+                            shape = EditorialPillCorner,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .testTag("admin_ai_article_queue_confirm_button"),
+                        ) {
+                            Text("שלח דרך התור")
+                        }
+                        OutlinedButton(
+                            onClick = onDismissAdminAiQueue,
+                            shape = EditorialPillCorner,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp),
+                        ) { Text("ביטול") }
+                    } else {
+                        if (adminAiStreamState.isStreaming ||
+                            adminAiStreamState.partialText.isNotBlank() ||
+                            adminAiStreamState.errorMessage != null ||
+                            adminAiStreamState.stopped ||
+                            adminAiStreamState.suggestion != null
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .border(1.dp, MaterialTheme.colorScheme.outline, EditorialCorner)
+                                    .background(MaterialTheme.colorScheme.surface, EditorialCorner)
+                                    .padding(10.dp)
+                                    .testTag("admin_ai_article_stream_surface"),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                if (adminAiStreamState.pendingQuestion.isNotBlank()) {
                                     Text(
-                                        text = req.errorMessage.ifBlank { "שגיאה בעיבוד הבקשה בשרת." },
+                                        "אתה: ${adminAiStreamState.pendingQuestion}",
                                         style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.primary,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
                                 }
-                                else -> {
-                                    if (req.answer.isNotBlank()) {
+                                if (adminAiStreamState.partialText.isNotBlank()) {
+                                    Text(
+                                        adminAiStreamState.partialText,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                    )
+                                }
+                                when {
+                                    adminAiStreamState.isStreaming -> Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        CircularProgressIndicator(
+                                            modifier = Modifier.size(16.dp),
+                                            strokeWidth = 2.dp,
+                                        )
                                         Text(
-                                            text = req.answer,
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = MaterialTheme.colorScheme.onSurface,
+                                            if (adminAiStreamState.partialText.isBlank()) {
+                                                "ה-AI מקליד…"
+                                            } else {
+                                                "ה-AI ממשיך לכתוב…"
+                                            },
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                        Spacer(Modifier.weight(1f))
+                                        OutlinedButton(
+                                            onClick = onStopAdminAiStream,
+                                            shape = EditorialPillCorner,
+                                            modifier = Modifier
+                                                .heightIn(min = 48.dp)
+                                                .testTag("admin_ai_article_stop_button"),
+                                        ) { Text("עצור") }
+                                    }
+                                    adminAiStreamState.stopped -> Text(
+                                        if (adminAiStreamState.partialText.isBlank()) "התשובה נעצרה. החלק שהתקבל נשמר בשיחה." else "התשובה נעצרה, אך לא נשמרה בהיסטוריה.",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                    adminAiStreamState.errorMessage != null -> Text(
+                                        adminAiStreamState.errorMessage,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.error,
+                                    )
+                                }
+                                val streamSuggestion = adminAiStreamState.suggestion
+                                if (streamSuggestion != null && !adminAiStreamState.isStreaming) {
+                                    OutlinedButton(
+                                        onClick = { pendingSuggestedAction = streamSuggestion },
+                                        shape = EditorialPillCorner,
+                                        modifier = Modifier.heightIn(min = 48.dp),
+                                    ) {
+                                        Text(
+                                            "פעולה מוצעת: ${streamSuggestion.label} (דורש אישור)",
+                                            style = MaterialTheme.typography.labelMedium,
                                         )
                                     }
-                                    val sug = req.suggestedAction
-                                    if (sug != null) {
-                                        OutlinedButton(
-                                            onClick = { pendingSuggestedAction = sug },
-                                            shape = EditorialPillCorner,
-                                            modifier = Modifier.heightIn(min = 48.dp),
+                                }
+                            }
+                        }
+                        OutlinedTextField(
+                            value = adminQuestion,
+                            onValueChange = { adminQuestion = it },
+                            placeholder = { Text("למשל: סכם בפשטות או בדוק אמינות…") },
+                            singleLine = false,
+                            maxLines = 3,
+                            shape = EditorialCorner,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        Button(
+                            onClick = {
+                                val q = adminQuestion.trim()
+                                if (q.isNotEmpty()) {
+                                    onAskAdminAi(q, displayArticle)
+                                    adminQuestion = ""
+                                }
+                            },
+                            enabled = adminQuestion.isNotBlank() && !isSubmittingAdminAi,
+                            shape = EditorialPillCorner,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .testTag("admin_ai_article_send_button"),
+                        ) {
+                            Text(
+                                when {
+                                    isSubmittingAdminAi -> "שולח…"
+                                    adminAiInstantConfigured -> "שלח שאלה"
+                                    else -> "המשך לשליחה דרך התור"
+                                },
+                            )
+                        }
+                        if (adminQuestion.isBlank() && !isSubmittingAdminAi) {
+                            Text(
+                                "כתבו שאלה כדי לשלוח.",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        articleRequests.forEach { req ->
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .border(1.dp, MaterialTheme.colorScheme.outline, EditorialCorner)
+                                    .background(MaterialTheme.colorScheme.surface, EditorialCorner)
+                                    .padding(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                Text(
+                                    text = "שאלה: ${req.question}",
+                                    style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Bold),
+                                    color = MaterialTheme.colorScheme.onBackground,
+                                )
+                                when (req.status) {
+                                    "pending", "processing" -> {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
                                         ) {
-                                            Text(sug.label, style = MaterialTheme.typography.labelMedium)
+                                            CircularProgressIndicator(
+                                                color = MaterialTheme.colorScheme.primary,
+                                                strokeWidth = 2.dp,
+                                                modifier = Modifier.size(14.dp),
+                                            )
+                                            Text(
+                                                text = "ה-AI חושב… התשובה תופיע כאן אוטומטית.",
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.primary,
+                                            )
+                                        }
+                                    }
+                                    "error" -> {
+                                        Text(
+                                            text = req.errorMessage.ifBlank { "שגיאה בעיבוד הבקשה בשרת." },
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.primary,
+                                        )
+                                    }
+                                    else -> {
+                                        if (req.answer.isNotBlank()) {
+                                            Text(
+                                                text = req.answer,
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onSurface,
+                                            )
+                                        }
+                                        val sug = req.suggestedAction
+                                        if (sug != null) {
+                                            OutlinedButton(
+                                                onClick = { pendingSuggestedAction = sug },
+                                                shape = EditorialPillCorner,
+                                                modifier = Modifier.heightIn(min = 48.dp),
+                                            ) {
+                                                Text(sug.label, style = MaterialTheme.typography.labelMedium)
+                                            }
                                         }
                                     }
                                 }
@@ -895,23 +1188,17 @@ fun ArticleReaderScreen(
                     }
                 }
             },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        val q = adminQuestion.trim()
-                        if (q.isNotEmpty()) {
-                            onAskAdminAi(q, displayArticle)
-                            adminQuestion = ""
-                        }
-                    },
-                    enabled = adminQuestion.isNotBlank() && !isSubmittingAdminAi,
-                    shape = EditorialPillCorner,
-                ) {
-                    Text("שלח שאלה")
-                }
-            },
+            // The single primary action lives inside the dialog body, directly
+            // under the question field (or under the queued question). No second
+            // disabled send button in the dialog footer.
+            confirmButton = {},
             dismissButton = {
-                TextButton(onClick = { showAdminAiDialog = false }) {
+                TextButton(
+                    onClick = {
+                        if (queueOffer != null) onDismissAdminAiQueue()
+                        showAdminAiDialog = false
+                    },
+                ) {
                     Text("סגירה")
                 }
             },
@@ -1035,7 +1322,7 @@ private fun RelatedArticlesSection(
                             fontWeight = if (isRead) FontWeight.Normal else FontWeight.Bold,
                         ),
                         color = if (isRead) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onBackground,
-                        maxLines = 2,
+                        maxLines = 3,
                         overflow = TextOverflow.Ellipsis,
                     )
                     Row(
@@ -1044,7 +1331,7 @@ private fun RelatedArticlesSection(
                     ) {
                         Text(
                             text = buildString {
-                                if (rel.sourceName.isNotBlank()) append(rel.sourceName)
+                                append(rel.displaySourceName)
                                 val time = rel.publishedTimeLabel.ifBlank { rel.publishedDateLabel }
                                 if (time.isNotBlank()) {
                                     if (isNotEmpty()) append("  ·  ")
@@ -1090,6 +1377,8 @@ private fun RelatedArticlesSection(
                     maxHeightPx = 540,
                     cacheKey = articleImageCacheKey(rel, reader = false),
                     sourceUrl = rel.sourceUrl,
+                    category = rel.categoryEnum,
+                    darkMode = darkMode,
                     modifier = Modifier.width(128.dp),
                 )
             }

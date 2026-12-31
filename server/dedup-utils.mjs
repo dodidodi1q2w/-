@@ -308,6 +308,12 @@ export function buildStoryFingerprint(item) {
   const rawImg = item?.imageUrl || item?.rssImageUrl || "";
   return {
     id: String(item?.id || ""),
+    // Carry bounded raw text so policy storySimilarity can compare a fresh
+    // candidate against recent fingerprints (and so re-serializing a
+    // fingerprint into meta/titleIndex does not erase its title/summary).
+    title: title.slice(0, 300),
+    sourceTitle: sourceTitle.slice(0, 300),
+    summary: summary.slice(0, 600),
     urlKey: normalizeUrl(item?.sourceUrl || "") || "",
     imageKey: normalizeImageKey(rawImg),
     isLegacyImage: isLegacyGenericImage(rawImg),

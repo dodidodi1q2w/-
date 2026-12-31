@@ -131,7 +131,7 @@ service cloud.firestore {
              data.authorUid == request.auth.uid &&
              data.authorName is string && data.authorName.size() >= 1 && data.authorName.size() <= 120 &&
              (!('authorPhotoUrl' in data) || (data.authorPhotoUrl is string && data.authorPhotoUrl.size() <= 1000)) &&
-             data.text is string && data.text.size() >= 1 && data.text.size() <= 1000 &&
+             data.text is string && data.text.size() >= 1 && data.text.size() <= 2000 &&
              isValidTimestamp(data.createdAt);
     }
 
@@ -142,6 +142,27 @@ service cloud.firestore {
              (!('details' in data) || (data.details is string && data.details.size() <= 500)) &&
              data.reporterUid is string && isValidId(data.reporterUid) &&
              data.status is string && data.status in ['open', 'resolved'] &&
+             isValidTimestamp(data.createdAt);
+    }
+
+    // Website legal/content reports (adminReports): anyone may file a
+    // bounded report (guests included, for privacy/copyright/accessibility);
+    // only verified admin reads or updates. Rules cannot rate-limit, so
+    // shape, length caps, status='reported' and createdAt==request.time
+    // are the abuse bounds available here.
+    function isValidAdminReportShape(data) {
+      return data.type is string &&
+             data.type in ['article', 'comment', 'privacy', 'copyright', 'accessibility', 'other'] &&
+             data.url is string && data.url.size() >= 1 && data.url.size() <= 1000 &&
+             data.details is string && data.details.size() >= 1 && data.details.size() <= 3000 &&
+             data.requested is string && data.requested.size() >= 1 && data.requested.size() <= 60 &&
+             (!('contact' in data) || (data.contact is string && data.contact.size() <= 200)) &&
+             (!('articleId' in data) || data.articleId == null || isValidId(data.articleId)) &&
+             (!('commentId' in data) || data.commentId == null || isValidId(data.commentId)) &&
+             (!('reporterUid' in data) || data.reporterUid == null ||
+               (isSignedIn() && data.reporterUid == request.auth.uid)) &&
+             data.status is string &&
+             data.status in ['reported', 'reviewing', 'resolved', 'rejected'] &&
              isValidTimestamp(data.createdAt);
     }
 
@@ -426,26 +447,39 @@ service cloud.firestore {
     // Anyone (including guests) can read articles; clients can never create or edit.
     // Only verified admin can delete an article after explicit confirmation.
     match /articles/{articleId} {
-      allow list: if true;
+      // List cap: known clients page at 12 (app) / 60 (website) max.
+      // Unbounded list would let anyone drain the free read quota.
+      allow list: if request.query.limit != null && request.query.limit <= 60;
       allow get: if isValidId(articleId);
       allow create, update: if false;
       allow delete: if isAdmin() && isValidId(articleId);
 
       // Open article comments: anyone can read; only signed-in users can post.
       // NO profanity/spam/link filtering, NO pre-approval.
-      // Strict anti-spoofing, bounded length (1..1000), author or verified admin can delete.
+      // Strict anti-spoofing, bounded length (1..2000), author or verified admin can delete.
+      // Blocked authors (blockedUsers/{uid}, admin-managed) cannot post.
       match /comments/{commentId} {
-        allow list: if isValidId(articleId);
+        allow list: if isValidId(articleId) &&
+                       request.query.limit != null && request.query.limit <= 100;
         allow get: if isValidId(articleId) && isValidId(commentId);
         allow create: if isSignedIn() &&
                          isValidId(articleId) &&
                          exists(/databases/$(database)/documents/articles/$(articleId)) &&
                          isValidId(commentId) &&
                          incoming().keys().hasAll(['articleId', 'authorUid', 'authorName', 'text', 'createdAt']) &&
-                         incoming().keys().hasOnly(['articleId', 'authorUid', 'authorName', 'authorPhotoUrl', 'text', 'createdAt']) &&
+                         incoming().keys().hasOnly(['articleId', 'authorUid', 'authorName', 'authorPhotoUrl', 'text', 'createdAt', 'status']) &&
+                         (!('status' in incoming()) || incoming().status == 'visible') &&
                          incoming().createdAt == request.time &&
+                         !exists(/databases/$(database)/documents/blockedUsers/$(request.auth.uid)) &&
                          isValidComment(incoming(), articleId);
-        allow update: if false;
+        // Admin moderation only: hide/restore via status (+ moderatedAt).
+        // Existing comments without status are treated as visible by clients.
+        allow update: if isAdmin() &&
+                         isValidId(articleId) &&
+                         isValidId(commentId) &&
+                         incoming().status in ['visible', 'hidden'] &&
+                         (!('moderatedAt' in incoming()) || incoming().moderatedAt == request.time) &&
+                         incoming().diff(existing()).affectedKeys().hasOnly(['status', 'moderatedAt']);
         allow delete: if isSignedIn() &&
                          isValidId(articleId) &&
                          isValidId(commentId) &&
@@ -478,6 +512,42 @@ service cloud.firestore {
                        incoming().createdAt == existing().createdAt &&
                        incoming().diff(existing()).affectedKeys().hasOnly(['status']);
       allow delete: if isAdmin() && isValidId(reportId);
+    }
+
+    // Website report queue: bounded public create, admin-only read/update.
+    match /adminReports/{reportId} {
+      allow get: if isAdmin() && isValidId(reportId);
+      allow list: if isAdmin() &&
+                     request.query.limit != null && request.query.limit <= 100;
+      allow create: if isValidId(reportId) &&
+                       incoming().keys().hasAll(['type', 'url', 'details', 'requested', 'status', 'createdAt']) &&
+                       incoming().keys().hasOnly(['type', 'url', 'details', 'requested', 'contact',
+                                                  'articleId', 'commentId', 'reporterUid',
+                                                  'status', 'createdAt']) &&
+                       incoming().status == 'reported' &&
+                       incoming().createdAt == request.time &&
+                       isValidAdminReportShape(incoming());
+      allow update: if isAdmin() &&
+                       isValidId(reportId) &&
+                       isValidAdminReportShape(incoming()) &&
+                       incoming().type == existing().type &&
+                       incoming().url == existing().url &&
+                       incoming().details == existing().details &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().diff(existing()).affectedKeys().hasOnly(['status']);
+      allow delete: if isAdmin() && isValidId(reportId);
+    }
+
+    // Blocked comment authors: admin-managed only, never public.
+    match /blockedUsers/{blockedUid} {
+      allow get, list: if isAdmin();
+      allow create, update: if isAdmin() && isValidId(blockedUid) &&
+                               incoming().keys().hasOnly(['reason', 'createdAt']) &&
+                               (!('reason' in incoming()) ||
+                                 (incoming().reason is string && incoming().reason.size() <= 200)) &&
+                               (!('createdAt' in incoming()) ||
+                                 incoming().createdAt == request.time);
+      allow delete: if isAdmin() && isValidId(blockedUid);
     }
 
     // Newsletter subscribers: NO public list and no public read of other

@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Flag
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -55,8 +56,10 @@ import java.util.TimeZone
 /**
  * Open comments section for every article:
  * - NO profanity/spam/link filtering and NO pre-approval.
- * - Technical limits only: 1..1000 chars, incremental 20-item pagination.
+ * - Technical limits only: 1..2000 chars, incremental 20-item pagination.
  * - Delete button shown strictly to comment author or verified admin.
+ * - Signed-in readers can report someone else's comment to the admin queue;
+ *   reporting never hides the comment by itself.
  */
 @Composable
 fun CommentsSection(
@@ -68,13 +71,18 @@ fun CommentsSection(
     currentUserUid: String?,
     isAdmin: Boolean,
     onPostComment: (String, () -> Unit) -> Unit,
+    onSignInClick: () -> Unit = {},
     onDeleteComment: (String) -> Unit,
+    onReportComment: (ArticleComment) -> Unit = {},
+    onToggleCommentHidden: (ArticleComment) -> Unit = {},
+    onToggleAuthorBlocked: (ArticleComment) -> Unit = {},
     onLoadMore: () -> Unit,
     onRetry: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     var draft by remember { mutableStateOf("") }
     var commentToDelete by remember { mutableStateOf<ArticleComment?>(null) }
+    var commentToReport by remember { mutableStateOf<ArticleComment?>(null) }
 
     val dateFmt = remember {
         SimpleDateFormat("dd/MM/yyyy · HH:mm", Locale("he", "IL")).apply {
@@ -94,7 +102,41 @@ fun CommentsSection(
             subtitle = if (commentsCount > 0) "$commentsCount תגובות" else "פתוח לכולם",
         )
 
-        // Composer — open to any signed-in user (no content filtering)
+        // Composer — open to any signed-in user (no content filtering).
+        // Guests can read every comment; writing needs a Google sign-in.
+        if (currentUserUid.isNullOrBlank()) {
+            Surface(
+                color = MaterialTheme.colorScheme.surface,
+                shape = EditorialPanelCorner,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                tonalElevation = 0.dp,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Text(
+                        text = "אפשר לקרוא את כל התגובות בלי חשבון. כדי לכתוב תגובה צריך להתחבר עם Google.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Button(
+                        onClick = onSignInClick,
+                        shape = EditorialPillCorner,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = MaterialTheme.colorScheme.onBackground,
+                            contentColor = MaterialTheme.colorScheme.background,
+                        ),
+                        modifier = Modifier
+                            .height(48.dp)
+                            .testTag("comment_sign_in_button"),
+                    ) {
+                        Text("כניסה עם Google", style = MaterialTheme.typography.labelLarge)
+                    }
+                }
+            }
+        }
         if (!currentUserUid.isNullOrBlank()) {
             Surface(
                 color = MaterialTheme.colorScheme.surface,
@@ -214,7 +256,11 @@ fun CommentsSection(
                 val list = commentsState.data
                 if (list.isEmpty()) {
                     Text(
-                        text = "עדיין אין תגובות לכתבה זו. אפשר להגיב ראשונים.",
+                        text = if (currentUserUid.isNullOrBlank()) {
+                            "עדיין אין תגובות לכתבה זו."
+                        } else {
+                            "עדיין אין תגובות לכתבה זו. אפשר להגיב ראשונים."
+                        },
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.padding(vertical = 6.dp),
@@ -224,6 +270,8 @@ fun CommentsSection(
                         list.forEachIndexed { idx, comment ->
                             if (idx > 0) HairlineRule()
                             val canDelete = isAdmin || (currentUserUid != null && currentUserUid == comment.authorUid)
+                            val canReport = !isAdmin && !currentUserUid.isNullOrBlank() &&
+                                currentUserUid != comment.authorUid
                             val dateStr = comment.createdAt?.toDate()?.let { dateFmt.format(it) }.orEmpty()
 
                             Row(
@@ -264,6 +312,19 @@ fun CommentsSection(
                                                 )
                                             }
                                         }
+                                        if (canReport) {
+                                            IconButton(
+                                                onClick = { commentToReport = comment },
+                                                modifier = Modifier.testTag("comment_report_button_${comment.id}"),
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.Flag,
+                                                    contentDescription = "דיווח על תגובה למנהל",
+                                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    modifier = Modifier.size(20.dp),
+                                                )
+                                            }
+                                        }
                                         if (canDelete) {
                                             IconButton(
                                                 onClick = { commentToDelete = comment },
@@ -278,11 +339,24 @@ fun CommentsSection(
                                             }
                                         }
                                     }
+                                    if (isAdmin && comment.status == "hidden") {
+                                        Text("מוסתרת מהקוראים", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                                    }
                                     Text(
                                         text = comment.text,
                                         style = MaterialTheme.typography.bodyMedium,
                                         color = MaterialTheme.colorScheme.onSurface,
                                     )
+                                    if (isAdmin) {
+                                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                            TextButton(onClick = { onToggleCommentHidden(comment) }, modifier = Modifier.testTag("comment_hide_button_${comment.id}")) {
+                                                Text(if (comment.status == "hidden") "שחזר" else "הסתר")
+                                            }
+                                            TextButton(onClick = { onToggleAuthorBlocked(comment) }, modifier = Modifier.testTag("comment_block_button_${comment.id}")) {
+                                                Text("חסום מגיב")
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -340,6 +414,42 @@ fun CommentsSection(
             },
             dismissButton = {
                 TextButton(onClick = { commentToDelete = null }) {
+                    Text("ביטול")
+                }
+            },
+        )
+    }
+
+    if (commentToReport != null) {
+        val target = commentToReport!!
+        AlertDialog(
+            onDismissRequest = { commentToReport = null },
+            shape = EditorialDialogCorner,
+            title = { Text("דיווח על תגובה") },
+            text = {
+                Text(
+                    "הדיווח יישלח למנהל לבדיקה. התגובה לא תוסתר אוטומטית; " +
+                        "המנהל יחליט אם למחוק אותה."
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        commentToReport = null
+                        onReportComment(target)
+                    },
+                    shape = EditorialPillCorner,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.onBackground,
+                        contentColor = MaterialTheme.colorScheme.background,
+                    ),
+                    modifier = Modifier.testTag("confirm_report_comment_button"),
+                ) {
+                    Text("שלח דיווח")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { commentToReport = null }) {
                     Text("ביטול")
                 }
             },

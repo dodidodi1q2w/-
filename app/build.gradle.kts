@@ -16,8 +16,8 @@ android {
     applicationId = "com.aistudio.aipulse.krmxzt"
     minSdk = 24
     targetSdk = 37
-    versionCode = 6
-    versionName = "1.5"
+    versionCode = 11
+    versionName = "1.10"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }

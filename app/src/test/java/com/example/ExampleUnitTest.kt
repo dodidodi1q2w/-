@@ -525,5 +525,27 @@ class ExampleUnitTest {
     assertTrue("art_3" in dedupe.forceFallbackIds)
     assertTrue("art_3" in dedupe.suppressImageIds)
   }
-}
 
+  @Test
+  fun leadStorySelector_dayOldMajorDoesNotBeatNewerStory() {
+    val now = 1_760_000_000_000L
+    val dayOldMajor = NewsArticle(
+      id = "day-old-10",
+      title = "הכרזה גדולה מאתמול",
+      importance = 10,
+      isNewModel = true,
+      publishedAtMs = now - 26L * 3_600_000L,
+    )
+    val newerStory = NewsArticle(
+      id = "newer-6",
+      title = "ידיעה חדשה מהבוקר",
+      importance = 6,
+      publishedAtMs = now - 6L * 3_600_000L,
+    )
+    val selection = LeadStorySelector.selectLeadAndRest(
+      articles = listOf(dayOldMajor, newerStory),
+      nowMs = now,
+    )
+    assertEquals("newer-6", selection.lead?.id)
+  }
+}

@@ -63,6 +63,7 @@ import com.example.ui.theme.EditorialImageCorner
 import com.example.ui.theme.EditorialPanelCorner
 import com.example.ui.theme.EditorialPillCorner
 import com.example.ui.theme.HeeboFontFamily
+import com.example.ui.theme.categoryAccentColor
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -250,7 +251,8 @@ fun LatestHeadlineRow(
                     fontSize = 13.5.sp,
                 ),
                 color = MaterialTheme.colorScheme.onBackground,
-                maxLines = 1,
+                // Two lines so an important latest headline is not cut mid-thought.
+                maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
             )
@@ -298,6 +300,9 @@ fun ArticleImage(
     maxHeightPx: Int = 540,
     cacheKey: String = "",
     sourceUrl: String = "",
+    /** Drives the placeholder/fallback gradient tint; null keeps the brand gradient. */
+    category: NewsCategory? = null,
+    darkMode: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
@@ -382,14 +387,26 @@ fun ArticleImage(
 
         var candidateIndex by remember(candidates) { mutableStateOf(0) }
         val active = candidates.getOrNull(candidateIndex)
-        val placeholderBrush = remember {
-            Brush.linearGradient(
-                colors = listOf(
-                    AiPulseIconCyan.copy(alpha = 0.20f),
-                    AiPulseIconViolet.copy(alpha = 0.20f),
-                    AiPulseIconPink.copy(alpha = 0.18f),
-                ),
-            )
+        // Same aspect ratio as the loaded image (the Box below), so the
+        // skeleton/placeholder never shifts layout. Tint = category color.
+        val placeholderBrush = remember(category, darkMode) {
+            if (category != null) {
+                val accent = categoryAccentColor(category, darkMode)
+                Brush.linearGradient(
+                    colors = listOf(
+                        accent.copy(alpha = 0.30f),
+                        accent.copy(alpha = 0.12f),
+                    ),
+                )
+            } else {
+                Brush.linearGradient(
+                    colors = listOf(
+                        AiPulseIconCyan.copy(alpha = 0.20f),
+                        AiPulseIconViolet.copy(alpha = 0.20f),
+                        AiPulseIconPink.copy(alpha = 0.18f),
+                    ),
+                )
+            }
         }
 
         Column(modifier = Modifier.fillMaxWidth()) {
@@ -415,12 +432,25 @@ fun ArticleImage(
             ) {
                 // Colorful branded placeholder: visible while loading and if every
                 // candidate fails — never a blank white rectangle.
-                Image(
-                    painter = painterResource(R.drawable.ic_launcher_foreground),
-                    contentDescription = null,
-                    alpha = 0.55f,
-                    modifier = Modifier.size(56.dp),
-                )
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Center,
+                ) {
+                    Image(
+                        painter = painterResource(R.drawable.img_ai_pulse_logo),
+                        contentDescription = null,
+                        alpha = 0.55f,
+                        modifier = Modifier.size(56.dp),
+                    )
+                    if (active == null && origin == "illustration") {
+                        Spacer(Modifier.height(8.dp))
+                        Text(
+                            text = "איור AI Pulse" + (category?.let { " · ${it.labelHebrew}" } ?: ""),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
                 if (active != null) {
                     val request = remember(active.first, active.third, cacheKey, targetWidthPx, targetHeightPx, context) {
                         ImageRequest.Builder(context)
@@ -449,7 +479,10 @@ fun ArticleImage(
                     AsyncImage(
                         model = request,
                         contentDescription = contentDescription,
+                        // Crop (never stretch), anchored top-center so faces
+                        // and logos near the top of the source image survive.
                         contentScale = ContentScale.Crop,
+                        alignment = Alignment.TopCenter,
                         onError = {
                             if (candidateIndex < candidates.lastIndex) candidateIndex++
                         },

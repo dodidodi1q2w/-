@@ -37,6 +37,12 @@ import {
 } from "./article-depth.mjs";
 import { selectDiverseCandidates } from "./candidate-selection.mjs";
 import {
+  classifyQuote,
+  evaluateHealthVerdict,
+  generatedIllustrationsEnabled,
+  isPolicySameStory,
+} from "./policy-utils.mjs";
+import {
   pacificDayKey,
   nextPacificMidnightMs,
   cycleItemCap,
@@ -237,6 +243,25 @@ const ALLOWED_CATEGORIES = new Set([
   "hardware",
   "security",
   "wonder",
+  // Only reachable through the verified-quote gate in the save loop
+  // (verbatim quote + named speaker + source name + https link, all
+  // present in the fetched source text). Never assigned by AI alone.
+  "quotes",
+]);
+
+// Feeds published by the company/organization itself: their article images
+// are the "official" tier (after exact source-article photo, before
+// licensed stock). Aggregator items never count as official.
+const OFFICIAL_FEED_NAMES = new Set([
+  "OpenAI",
+  "Google AI",
+  "Google DeepMind",
+  "Hugging Face",
+  "NVIDIA",
+  "Apple Machine Learning",
+  "Amazon Science",
+  "Microsoft AI",
+  "AWS Machine Learning",
 ]);
 
 if (!GEMINI_API_KEY) {
@@ -776,7 +801,9 @@ function validateArticleData(docData, nowMs = Date.now()) {
   const category = String(docData.category || "").trim();
   const publishedAtMs = Number(docData.publishedAtMs || 0);
   const imageUrl = normalizeHttpsImage(docData.imageUrl);
-  const isIllustration = docData.imageKind === "illustration" || docData.imageOrigin === "illustration";
+  const isIllustration =
+    docData.imageKind === "illustration" || docData.imageOrigin === "illustration" ||
+    docData.imageKind === "generated_illustration" || docData.imageOrigin === "generated_illustration";
 
   if (title.length < 6 || title.length > 180 || !hasHebrew(title)) {
     return { ok: false, reason: "invalid_hebrew_title" };
@@ -789,6 +816,15 @@ function validateArticleData(docData, nowMs = Date.now()) {
   }
   if (!ALLOWED_CATEGORIES.has(category)) {
     return { ok: false, reason: "invalid_category" };
+  }
+  if (category === "quotes") {
+    // Defence in depth behind classifyQuote: no quote fields, no quotes.
+    const quoteOk =
+      String(docData.quoteText || "").trim().length >= 12 &&
+      String(docData.quoteSpeaker || "").trim().length >= 2 &&
+      String(docData.quoteSourceName || "").trim().length >= 1 &&
+      /^https:\/\/\S+$/.test(String(docData.quoteSourceUrl || "").trim());
+    if (!quoteOk) return { ok: false, reason: "invalid_quote_fields" };
   }
   if (!sourceUrl || !sourceUrl.startsWith("https://")) {
     return { ok: false, reason: "invalid_source_url" };
@@ -820,15 +856,18 @@ function validateArticleData(docData, nowMs = Date.now()) {
 
 function serializeFingerprintForIndex(item) {
   const fp = buildStoryFingerprint(item);
+  // `item` may already be a fingerprint (recentFingerprints re-serialized
+  // every run): fall back to its carried fields so title/summary/url/image
+  // are not erased from meta/titleIndex over successive cycles.
   return {
-    id: String(item.id || "").slice(0, 48),
-    title: sanitizeReaderAddressing(String(item.title || item.rawTitle || "")).slice(0, 180),
-    sourceTitle: String(item.sourceTitle || item.rawTitle || "").slice(0, 180),
-    summary: sanitizeReaderAddressing(String(item.summary || item.rawSnippet || "")).slice(0, 180),
-    sourceUrl: fp.urlKey.slice(0, 260),
-    imageKey: fp.imageKey.slice(0, 200),
-    storyKey: fp.storyKey.slice(0, 120),
-    publishedAtMs: Number(item.publishedAtMs || 0),
+    id: String(item.id || fp.id || "").slice(0, 48),
+    title: sanitizeReaderAddressing(String(item.title || item.rawTitle || fp.title || "")).slice(0, 180),
+    sourceTitle: String(item.sourceTitle || item.rawTitle || fp.sourceTitle || "").slice(0, 180),
+    summary: sanitizeReaderAddressing(String(item.summary || item.rawSnippet || fp.summary || "")).slice(0, 180),
+    sourceUrl: (fp.urlKey || item.urlKey || "").slice(0, 260),
+    imageKey: (fp.imageKey || item.imageKey || "").slice(0, 200),
+    storyKey: (fp.storyKey || item.storyKey || "").slice(0, 120),
+    publishedAtMs: Number(item.publishedAtMs || fp.publishedAtMs || 0),
   };
 }
 
@@ -1658,7 +1697,8 @@ function buildEditorialPrompt(items, { sourceChars = 12000 } = {}) {
 15. אל תסיים בפסקת סיכום גנרית. הסיום הוא הפרט האחרון החשוב: מגבלה, שאלה פתוחה, או הצעד הבא.
 
 סיווג:
-16. category אחת מתוך: "ai", "models", "tools", "hardware", "security", "wonder". "wonder" לסיפורי מדע, חלל, רובוטיקה ודברים יפים מעוררי השראה.
+16. category אחת מתוך: "ai", "models", "tools", "hardware", "security", "wonder", "quotes". "wonder" לסיפורי מדע, חלל, רובוטיקה ודברים יפים מעוררי השראה. "quotes" רק כשהכתבה עצמה היא ציטוט מרכזי של אדם מזוהה ויש quoteText ו-quoteSpeaker מאומתים לפי סעיף 22; אחרת קטגוריה רגילה.
+22. ציטוט: quoteText הוא הציטוט המדויק מילה במילה מתוך sourceText (בשפת המקור, בלי תרגום ובלי שינוי), ו-quoteSpeaker הוא שם הדובר המדויק כפי שמופיע ב-sourceText. אם אין ציטוט מדויק עם דובר מזוהה במקור — quoteText="" ו-quoteSpeaker="" ואסור להמציא ציטוט או דובר. השרת מאמת את שניהם מול טקסט המקור ודוחה ציטוט שלא מופיע בו.
 17. importance: 1-10. 8-10 רק לחדשות גדולות באמת (מודל משמעותי, כלי מרכזי, פריצת דרך מוכחת).
 18. isNewModel / isNewTool / isResearch / isBeautiful: בוליאני מדויק לפי הכתבה בלבד.
 19. terms: 2-4 מושגים טכניים מהכתבה עם הסבר פשוט מאפס בעברית: {"term": "...", "simple": "..."}.
@@ -1671,7 +1711,9 @@ function buildEditorialPrompt(items, { sourceChars = 12000 } = {}) {
   "title": string,
   "summary": string,
   "bodyMarkdown": string,
-  "category": "ai" | "models" | "tools" | "hardware" | "security" | "wonder",
+  "category": "ai" | "models" | "tools" | "hardware" | "security" | "wonder" | "quotes",
+  "quoteText": string,
+  "quoteSpeaker": string,
   "importance": number,
   "readTimeMinutes": number,
   "isNewModel": boolean,
@@ -1710,7 +1752,7 @@ function buildRewritePrompt(entries, { sourceChars = 12000, draftChars = 6000 } 
 אורך לפי targetLength. תקן במפורש כל בעיה ב-problems. אם factCard.promise=true ויש explicitAnswer, הפתיחה חייבת לומר מה התשובה עצמה, מי שאל/הכריז, איזה AI ענה, הנימוקים והציטוט; אסור "תשובה מעניינת" בלי התשובה. אם explicitAnswer ריק, כותרת צנועה וציון מפורש שהתשובה לא פורסמה. שמר מספרים/תאריכים/מחירים/שמות/ציטוטים מה-factCard. פתיחה חדה בלי כותרת משנה, אחריה 3-5 כותרות משנה (###) לפי הסיפור: מה הוכרז, הפרטים, למה זה חשוב, למי זה משנה, מה עדיין לא ידוע, מה הלאה.
 יחס למקור ("לפי החברה", "החוקרים כתבו"), הפרד עובדה מפרשנות, פסקאות קצרות, פעלים חזקים.
 אסור: "בעולם המתפתח", "חשוב לציין", "לסיכום", "בנוסף לכך", "ממשיכות לייצר כותרות", "מעלה מחדש את השאלות", "לשנות את פני הדברים", "פותח את הפתח", "רק הזמן יגיד", "נותר לראות", "מהפכני/פורץ דרך" בלי הוכחה, פנייה לקורא בשם, הסבר שהטקסט נוצר או סוכם, סיום גנרי, פתיחה שחוזרת על התקציר, וכותרות משנה מתבנית ("הפרטים", "מה הלאה", "למה זה חשוב") — כל כותרת משנה ספציפית לסיפור עם שם או מספר.
-החזר מערך JSON בלבד באותה סכמה: index, title, summary (עד 260 תווים), bodyMarkdown, category, importance, readTimeMinutes, isNewModel, isNewTool, isResearch, isBeautiful, opinionSummary, opinionSentiment, opinionSources, terms. שמור category/importance/דגלים מהטיוטה אם הם נכונים, ו-opinion ריק אם לא היה קונצנזוס.
+החזר מערך JSON בלבד באותה סכמה: index, title, summary (עד 260 תווים), bodyMarkdown, category, quoteText, quoteSpeaker, importance, readTimeMinutes, isNewModel, isNewTool, isResearch, isBeautiful, opinionSummary, opinionSentiment, opinionSources, terms. שמור category/importance/דגלים מהטיוטה אם הם נכונים, ו-opinion ריק אם לא היה קונצנזוס. quoteText/quoteSpeaker רק ציטוט מדויק ודובר מזוהה מתוך sourceText, אחרת ריק — אסור להמציא.
 
 הטיוטות והחומר:
 ${JSON.stringify(payload, null, 2)}`;
@@ -2041,11 +2083,15 @@ async function main() {
 
   let prevMaintenanceAtMs = 0;
   let prevHealthReadOk = false;
+  let prevConsecutiveSavedZero = 0;
   try {
     const prevHealthSnap = await healthRef.get();
     prevHealthReadOk = true;
     if (prevHealthSnap.exists) {
       prevMaintenanceAtMs = Number(prevHealthSnap.data()?.lastMaintenanceAtMs || 0);
+      prevConsecutiveSavedZero = Number(
+        prevHealthSnap.data()?.consecutiveSavedZeroCycles || 0,
+      );
     }
   } catch (err) {
     if (isFirestoreQuotaError(err)) firestoreQuotaExhausted = true;
@@ -2080,6 +2126,15 @@ async function main() {
     sentToday: 0,
     dailyPushLimit: DEFAULT_DAILY_PUSH_LIMIT,
     savedZeroReason: "",
+    candidatesFetched: 0,
+    freshUniqueCandidates: 0,
+    consecutiveSavedZeroCycles: 0,
+    monitorVerdict: "",
+    monitorReason: "",
+    // Generated illustrations stay OFF until a future Cloudflare Workers
+    // AI token is pasted by the owner into GitHub Secrets (deferred by
+    // his choice); no provider is connected and no key is read here.
+    generatedIllustrationsEnabled: generatedIllustrationsEnabled(process.env),
     aiQuotaMode: "",
     geminiCallsToday: aiState.geminiCallsToday,
     groqCallsToday: aiState.groqCallsToday,
@@ -2190,6 +2245,7 @@ async function main() {
             id: docIdForUrl(sourceUrl),
             sourceName,
             isAggregatorFeed: feed.name.startsWith("Google News") || feed.name === "Hacker News" || feed.name === "Show HN AI",
+            isOfficialFeed: OFFICIAL_FEED_NAMES.has(feed.name),
             defaultCategory: feed.defaultCategory,
             sourceUrl,
             rawTitle,
@@ -2245,6 +2301,7 @@ async function main() {
       health.status = "degraded";
     }
 
+    health.candidatesFetched = fetched.length;
     // Rank candidates: prefer direct primary outlets + newest timestamp so best source wins story clustering
     const sortedCandidates = [...fetched].sort((a, b) => {
       const aDirect = a.isAggregatorFeed ? 0 : 1;
@@ -2256,7 +2313,11 @@ async function main() {
     // Multi-signal same-story clustering BEFORE Gemini (do NOT drop unique stories just because a publisher reused a default og:image)
     const runUnique = [];
     for (const item of sortedCandidates) {
-      const dupInRun = runUnique.some((existing) => isSameStory(item.fp, existing.fp, { matchImage: false }));
+      const dupInRun = runUnique.some(
+        (existing) =>
+          isSameStory(item.fp, existing.fp, { matchImage: false }) ||
+          isPolicySameStory(item.fp, existing.fp),
+      );
       if (dupInRun) {
         health.duplicatesPrevented++;
         continue;
@@ -2264,7 +2325,11 @@ async function main() {
       const dupInDb =
         cleanup.knownIds.has(item.id) ||
         cleanup.keptTitles.some((t) => isSameStory(item.fp, buildStoryFingerprint({ title: t }), { matchImage: false })) ||
-        cleanup.recentFingerprints.some((knownFp) => isSameStory(item.fp, knownFp, { matchImage: false }));
+        cleanup.recentFingerprints.some(
+          (knownFp) =>
+            isSameStory(item.fp, knownFp, { matchImage: false }) ||
+            isPolicySameStory(item.fp, knownFp),
+        );
       if (dupInDb) {
         health.duplicatesPrevented++;
         continue;
@@ -2303,14 +2368,19 @@ async function main() {
     for (const item of candidateShortlist) {
       const dupKnown =
         cleanup.knownIds.has(item.id) ||
-        cleanup.recentFingerprints.some((knownFp) => isSameStory(item.fp, knownFp)) ||
-        eligibleItems.some((picked) => isSameStory(item.fp, picked.fp));
+        cleanup.recentFingerprints.some(
+          (knownFp) => isSameStory(item.fp, knownFp) || isPolicySameStory(item.fp, knownFp),
+        ) ||
+        eligibleItems.some(
+          (picked) => isSameStory(item.fp, picked.fp) || isPolicySameStory(item.fp, picked.fp),
+        );
       if (dupKnown) {
         health.duplicatesPrevented++;
         continue;
       }
       eligibleItems.push(item);
     }
+    health.freshUniqueCandidates = eligibleItems.length;
     const newItems = selectDiverseCandidates(eligibleItems, MAX_NEW_PER_RUN, 3);
 
     console.log(
@@ -2443,11 +2513,14 @@ async function main() {
     for (const item of newItems) {
       const collidesPostMeta =
         cleanup.knownIds.has(item.id) ||
-        cleanup.recentFingerprints.some((kfp) => isSameStory(item.fp, kfp, { matchImage: false })) ||
+        cleanup.recentFingerprints.some(
+          (kfp) => isSameStory(item.fp, kfp, { matchImage: false }) || isPolicySameStory(item.fp, kfp),
+        ) ||
         filteredForAi.some(
           (kept) =>
             kept.id === item.id ||
-            isSameStory(item.fp, kept.fp, { matchImage: false })
+            isSameStory(item.fp, kept.fp, { matchImage: false }) ||
+            isPolicySameStory(item.fp, kept.fp)
         );
       if (collidesPostMeta) {
         health.duplicatesPrevented++;
@@ -2456,8 +2529,10 @@ async function main() {
       filteredForAi.push(item);
     }
 
+    health.freshUniqueCandidates = filteredForAi.length;
     if (filteredForAi.length === 0) {
-      console.log("All shortlisted articles collapsed into duplicates after canonical URL/image resolution. Done.");
+      health.savedZeroReason = "no_fresh_unique";
+      console.log("saved=0 reason=no_fresh_unique (all shortlisted collapsed into duplicates after canonical URL/image resolution). Done.");
       return;
     }
 
@@ -2518,9 +2593,30 @@ async function main() {
         );
         continue;
       }
-      const category = ALLOWED_CATEGORIES.has(ai.category)
-        ? ai.category
-        : src.defaultCategory;
+      // Quotes gate: the AI may propose category "quotes" and quote
+      // fields, but entry requires a verbatim quote + named speaker +
+      // source name + https link, verified against the fetched source
+      // text. Unverified/invented quotes fall back to the normal
+      // category with no quote fields stored.
+      const quoteCheck = classifyQuote({
+        quoteText: ai.quoteText,
+        quoteSpeaker: ai.quoteSpeaker,
+        sourceName: src.sourceName,
+        sourceUrl: src.sourceUrl,
+        sourceText: `${src.rawTitle || ""}\n${src.rawSnippet || ""}\n${mergeSourceTexts(src.articleText, src.rawContentText)}`,
+        category: src.defaultCategory,
+      });
+      const category =
+        ai.category === "quotes" && quoteCheck.isQuote
+          ? "quotes"
+          : ALLOWED_CATEGORIES.has(ai.category) && ai.category !== "quotes"
+            ? ai.category
+            : src.defaultCategory;
+      if (ai.category === "quotes" && !quoteCheck.isQuote) {
+        console.log(
+          `↷ Quotes gate rejected unverified quote (${quoteCheck.requires.join(",")}); keeping category ${category}: ${ai.title || src.rawTitle}`,
+        );
+      }
       const importance = Math.max(1, Math.min(10, Math.round(Number(ai.importance) || 5)));
       const bodyWordCount = countWords(String(ai.bodyMarkdown || "").replace(/[#>*_-]/g, " "));
       const readTimeMinutes = Math.max(
@@ -2577,9 +2673,13 @@ async function main() {
 
       // Last-chance server duplicate guard after Hebrew translation (before reserving image identity)
       const dupAfterAi =
-        savedFps.some((fp) => isSameStory(preImgFp, fp, { matchImage: false })) ||
+        savedFps.some(
+          (fp) => isSameStory(preImgFp, fp, { matchImage: false }) || isPolicySameStory(preImgFp, fp),
+        ) ||
         cleanup.keptTitles.some((t) => isSameStory(preImgFp, buildStoryFingerprint({ title: t }), { matchImage: false })) ||
-        cleanup.recentFingerprints.some((fp) => isSameStory(preImgFp, fp, { matchImage: false }));
+        cleanup.recentFingerprints.some(
+          (fp) => isSameStory(preImgFp, fp, { matchImage: false }) || isPolicySameStory(preImgFp, fp),
+        );
       if (dupAfterAi) {
         health.duplicatesPrevented++;
         console.log(`↷ Post-AI same-story duplicate suppressed: ${aiTitle}`);
@@ -2598,7 +2698,20 @@ async function main() {
         category,
         sourceName: src.sourceName,
         sourceUrl: src.sourceUrl,
-        sourceCandidates: src.imageCandidates || (src.imageUrl ? [{ url: src.imageUrl, source: "og:image" }] : []),
+        // Tier order inside allocateArticleImages: source -> official ->
+        // licensed -> quality-gated generated -> labelled illustration.
+        // Official-feed article images go in the official tier; other
+        // outlets' images are the source tier. Generated candidates are
+        // intentionally empty: no image provider/key is connected
+        // (Cloudflare Workers AI token deferred by the owner's choice;
+        // never a Gemini key for images — not free-tier, can bill).
+        sourceCandidates: src.isOfficialFeed
+          ? []
+          : src.imageCandidates || (src.imageUrl ? [{ url: src.imageUrl, source: "og:image" }] : []),
+        officialCandidates: src.isOfficialFeed
+          ? src.imageCandidates || (src.imageUrl ? [{ url: src.imageUrl, source: "og:image" }] : [])
+          : [],
+        generatedCandidates: [],
         registry: imageRegistry,
         usedIdentitiesInRun: usedImageIdentitiesInRun,
         usedKeysInRun: usedImageKeysInRun,
@@ -2614,8 +2727,14 @@ async function main() {
       }
 
       const finalImageUrl = allocatedImgs.imageUrl;
-      const primarySlotOk = finalImageUrl?.startsWith("https://") || allocatedImgs.imageKind === "illustration";
-      const fallbackSlotOk = allocatedImgs.fallbackImageUrl?.startsWith("https://") || allocatedImgs.fallbackImageKind === "illustration";
+      const primarySlotOk =
+        finalImageUrl?.startsWith("https://") ||
+        allocatedImgs.imageKind === "illustration" ||
+        allocatedImgs.imageKind === "generated_illustration";
+      const fallbackSlotOk =
+        allocatedImgs.fallbackImageUrl?.startsWith("https://") ||
+        allocatedImgs.fallbackImageKind === "illustration" ||
+        allocatedImgs.fallbackImageKind === "generated_illustration";
       if (
         !primarySlotOk ||
         !fallbackSlotOk ||
@@ -2651,6 +2770,11 @@ async function main() {
         opinionSummary,
         opinionSentiment,
         opinionSources,
+        isQuote: quoteCheck.isQuote,
+        quoteText: quoteCheck.display?.quoteText || "",
+        quoteSpeaker: quoteCheck.display?.quoteSpeaker || "",
+        quoteSourceName: quoteCheck.display?.quoteSourceName || "",
+        quoteSourceUrl: quoteCheck.display?.quoteSourceUrl || "",
         videoId: src.video?.videoId || "",
         videoTitle: src.video?.videoTitle || "",
         videoChannel: src.video?.videoChannel || "",
@@ -2673,6 +2797,9 @@ async function main() {
         imageRelevanceScore: Number(allocatedImgs.imageRelevanceScore || 0),
         imageRelevanceReason: allocatedImgs.imageRelevanceReason || "",
         imageNeedsRepair: Boolean(allocatedImgs.imageNeedsRepair),
+        imageLabel: allocatedImgs.imageLabel || "",
+        imageIsGenerated: Boolean(allocatedImgs.imageIsGenerated),
+        imageQualityGate: allocatedImgs.imageQualityGate || null,
         fallbackImageUrl: allocatedImgs.fallbackImageUrl,
         fallbackImageThumbnailUrl:
           allocatedImgs.fallbackImageThumbnailUrl || allocatedImgs.fallbackImageUrl,
@@ -2687,6 +2814,8 @@ async function main() {
         fallbackImageRelevanceScore: Number(allocatedImgs.fallbackImageRelevanceScore || 0),
         fallbackImageRelevanceReason: allocatedImgs.fallbackImageRelevanceReason || "",
         fallbackImageNeedsRepair: Boolean(allocatedImgs.fallbackImageNeedsRepair),
+        fallbackImageLabel: allocatedImgs.fallbackImageLabel || "",
+        fallbackImageIsGenerated: Boolean(allocatedImgs.fallbackImageIsGenerated),
         readTimeMinutes,
         bodyVersion: 3,
         bodyWordCount,
@@ -2933,6 +3062,31 @@ async function main() {
     health.groqCallsThisCycle = aiState.groqCallsThisCycle;
     if (health.articlesSaved === 0 && !health.savedZeroReason) {
       health.savedZeroReason = health.recentErrors.length ? "degraded_see_errors" : "none_saved";
+    }
+    // Monitor verdict: a green cycle that repeatedly saves 0 for a failure
+    // reason is recorded as FAILED in meta/health (status=error), not as
+    // success. The watchdog and the workflow log line below surface it.
+    const verdict = evaluateHealthVerdict({
+      articlesSaved: health.articlesSaved,
+      savedZeroReason: health.savedZeroReason,
+      status: health.status,
+      prevConsecutiveSavedZero,
+      candidatesFetched: health.candidatesFetched,
+      freshUniqueCandidates: health.freshUniqueCandidates,
+    });
+    health.consecutiveSavedZeroCycles = verdict.consecutiveSavedZeroCycles;
+    health.monitorVerdict = verdict.verdict;
+    health.monitorReason = verdict.reason;
+    if (verdict.savedZeroReason) health.savedZeroReason = verdict.savedZeroReason;
+    if (verdict.verdict === "failed") {
+      health.status = "error";
+      console.error(
+        `MONITOR_VERDICT=failed reason=${verdict.reason} consecutiveSavedZero=${verdict.consecutiveSavedZeroCycles} saved=0`,
+      );
+    } else {
+      console.log(
+        `MONITOR_VERDICT=${verdict.verdict} reason=${verdict.reason} saved=${health.articlesSaved} consecutiveSavedZero=${verdict.consecutiveSavedZeroCycles}`,
+      );
     }
     // NOTE: no `return` in finally — it would swallow a fatal throw and
     // report the cycle as success to the workflow loop.

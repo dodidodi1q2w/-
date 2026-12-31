@@ -1,5 +1,11 @@
 package com.example.ui.screens
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -27,6 +33,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -144,6 +151,9 @@ fun NewsFeedScreen(
     longReadArticles: List<NewsArticle>,
     duplicateImageArticleIds: Set<String> = emptySet(),
     suppressedImageArticleIds: Set<String> = emptySet(),
+    followedArticles: List<NewsArticle> = emptyList(),
+    followedArticleIds: Set<String> = emptySet(),
+    hasFollowPreferences: Boolean = false,
     glossaryTerms: List<GlossaryEntry>,
     selectedCategory: NewsCategory,
     searchQuery: String,
@@ -181,7 +191,9 @@ fun NewsFeedScreen(
     onClearDeviceCache: () -> Unit,
     onOpenAdminUsers: () -> Unit,
     onSignOut: () -> Unit,
+    onSignIn: () -> Unit = {},
     listState: LazyListState = rememberLazyListState(),
+    readerSettings: com.example.data.ReaderSettings = com.example.data.ReaderSettings(),
 ) {
     val dateLine = remember { formatMastheadDateLine() }
     val weeklyCount = readingProgress.readArticleIdsThisWeek.size
@@ -192,6 +204,22 @@ fun NewsFeedScreen(
     var searchFiltersExpanded by remember { mutableStateOf(hasActiveSearch) }
     var searchFocused by remember { mutableStateOf(false) }
     var pendingHideArticle by remember { mutableStateOf<NewsArticle?>(null) }
+    // Smart masthead: full colorful header at the top of the feed; once the
+    // reader scrolls into the edition it collapses (animated, no jump) to a
+    // small sticky row with logo/name, a search button and the profile menu.
+    // An active/focused search always keeps it expanded.
+    var headerSearchExpanded by remember { mutableStateOf(false) }
+    val scrolledPastMasthead by remember {
+        derivedStateOf {
+            listState.firstVisibleItemIndex > 0 ||
+                listState.firstVisibleItemScrollOffset > 160
+        }
+    }
+    val mastheadCollapsed = scrolledPastMasthead && !searchFocused &&
+        !headerSearchExpanded && !hasActiveSearch
+    LaunchedEffect(scrolledPastMasthead) {
+        if (!scrolledPastMasthead) headerSearchExpanded = false
+    }
     var leadEvalNowMs by remember(filteredArticles) { mutableStateOf(System.currentTimeMillis()) }
 
     LaunchedEffect(Unit) {
@@ -204,11 +232,17 @@ fun NewsFeedScreen(
     val coroutineScope = rememberCoroutineScope()
 
     // Automatically trigger next 20-article Firestore page when nearing the bottom
-    val shouldLoadMore by remember(hasMoreArticles, isLoadingMore) {
+    // Auto-pagination only in the unfiltered feed. In a category/search the
+    // filtered list can stay short while older pages keep arriving, which
+    // used to auto-walk the whole archive (12 billed reads per page) until
+    // it ran out; there the manual "load more" button remains available.
+    val autoPaginate = selectedCategory == NewsCategory.ALL && !hasActiveSearch
+    val shouldLoadMore by remember(hasMoreArticles, isLoadingMore, autoPaginate) {
         derivedStateOf {
             val total = listState.layoutInfo.totalItemsCount
             val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
-            hasMoreArticles && !isLoadingMore && total > 4 && lastVisible >= total - 3
+            autoPaginate && hasMoreArticles && !isLoadingMore && total > 4 &&
+                lastVisible >= total - 3
         }
     }
     LaunchedEffect(shouldLoadMore) {
@@ -250,36 +284,55 @@ fun NewsFeedScreen(
                 .fillMaxWidth()
                 .background(mastheadGradient),
         ) {
-            Column {
+            Column(modifier = Modifier.animateContentSize()) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(start = 16.dp, end = 8.dp, top = 14.dp, bottom = 8.dp),
+                        .padding(
+                            start = 16.dp,
+                            end = 8.dp,
+                            top = if (mastheadCollapsed) 6.dp else 14.dp,
+                            bottom = if (mastheadCollapsed) 6.dp else 8.dp,
+                        ),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     Box(
                         modifier = Modifier
-                            .size(58.dp)
-                            .clip(RoundedCornerShape(18.dp))
+                            .size(if (mastheadCollapsed) 38.dp else 58.dp)
+                            .clip(RoundedCornerShape(if (mastheadCollapsed) 12.dp else 18.dp))
                             .background(Color.White.copy(alpha = 0.96f)),
                         contentAlignment = Alignment.Center,
                     ) {
                         Image(
-                            painter = painterResource(R.drawable.ic_launcher_foreground),
+                            painter = painterResource(R.drawable.img_ai_pulse_logo),
                             contentDescription = "אייקון AI Pulse",
-                            modifier = Modifier.size(50.dp),
+                            modifier = Modifier.size(if (mastheadCollapsed) 32.dp else 50.dp),
                         )
                     }
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
                             text = "AI Pulse",
-                            style = MaterialTheme.typography.displaySmall.copy(
-                                fontFamily = FrankRuhlLibreFontFamily,
-                                fontWeight = FontWeight.Black,
-                            ),
+                            style = if (mastheadCollapsed) {
+                                MaterialTheme.typography.titleLarge.copy(
+                                    fontFamily = FrankRuhlLibreFontFamily,
+                                    fontWeight = FontWeight.Black,
+                                )
+                            } else {
+                                MaterialTheme.typography.displaySmall.copy(
+                                    fontFamily = FrankRuhlLibreFontFamily,
+                                    fontWeight = FontWeight.Black,
+                                )
+                            },
                             color = Color.White,
+                            maxLines = 1,
                         )
+                        AnimatedVisibility(
+                            visible = !mastheadCollapsed,
+                            enter = expandVertically() + fadeIn(),
+                            exit = shrinkVertically() + fadeOut(),
+                        ) {
+                        Column {
                         Spacer(Modifier.height(2.dp))
                         Text(
                             text = buildString {
@@ -293,8 +346,25 @@ fun NewsFeedScreen(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
+                        }
+                        }
                     }
 
+                    if (mastheadCollapsed) {
+                        IconButton(
+                            onClick = { headerSearchExpanded = true },
+                            modifier = Modifier
+                                .size(48.dp)
+                                .testTag("masthead_search_expand_button"),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Search,
+                                contentDescription = "פתיחת חיפוש וקטגוריות",
+                                tint = Color.White,
+                                modifier = Modifier.size(22.dp),
+                            )
+                        }
+                    } else {
                     IconButton(
                         onClick = onRefresh,
                         modifier = Modifier.testTag("masthead_refresh_button"),
@@ -306,10 +376,12 @@ fun NewsFeedScreen(
                             modifier = Modifier.size(22.dp),
                         )
                     }
+                    }
 
                     // Gmail-style circular account menu (no prominent Settings button)
                     AccountAvatarMenu(
                         user = currentUser,
+                        onSignIn = onSignIn,
                         onOpenSettings = onOpenSettings,
                         onOpenNotifications = onOpenNotifications,
                         onClearDeviceCache = onClearDeviceCache,
@@ -318,7 +390,15 @@ fun NewsFeedScreen(
                     )
                 }
 
-                // Prominent, always-visible editorial pill search bar right below masthead
+                // Editorial pill search + category strip: full at the top,
+                // collapsed away while scrolling (search stays one tap away
+                // in the sticky row above; profile stays visible there too).
+                AnimatedVisibility(
+                    visible = !mastheadCollapsed,
+                    enter = expandVertically() + fadeIn(),
+                    exit = shrinkVertically() + fadeOut(),
+                ) {
+                Column {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -402,7 +482,13 @@ fun NewsFeedScreen(
                             .heightIn(min = 50.dp)
                             .onFocusChanged { state ->
                                 searchFocused = state.isFocused
-                                if (state.isFocused) searchFiltersExpanded = true
+                                if (state.isFocused) {
+                                    searchFiltersExpanded = true
+                                } else if (searchQuery.isBlank()) {
+                                    // Done searching while scrolled: collapse
+                                    // back to the small sticky row.
+                                    headerSearchExpanded = false
+                                }
                             }
                             .testTag("feed_search_input"),
                     )
@@ -553,14 +639,22 @@ fun NewsFeedScreen(
                         .height(4.dp)
                         .background(mastheadAccentGradient),
                 )
+                }
+                }
             }
         }
 
         // Minimal clean white "הכי חדש" row (zero red TV banner, zero live dot)
-        LatestHeadlineRow(
-            article = breakingHeadlines.firstOrNull(),
-            onHeadlineClick = onArticleClick,
-        )
+        AnimatedVisibility(
+            visible = !mastheadCollapsed,
+            enter = expandVertically() + fadeIn(),
+            exit = shrinkVertically() + fadeOut(),
+        ) {
+            LatestHeadlineRow(
+                article = breakingHeadlines.firstOrNull(),
+                onHeadlineClick = onArticleClick,
+            )
+        }
 
         if (isOffline && articlesState is DataState.Success && articlesState.data.isNotEmpty()) {
             OfflineCacheBanner(
@@ -657,9 +751,16 @@ fun NewsFeedScreen(
                             }
                             val lead = leadSelection.lead!!
                             val feedAfterLead = leadSelection.rest
-                            val sideHeadlines = feedAfterLead.take(4)
-                            val asymmetricTrio = feedAfterLead.drop(4).take(3)
-                            val remaining = feedAfterLead.drop(7)
+                            // "הכי חדש": the four newest after the lead, beside
+                            // it on wide/tablet-landscape and below it in
+                            // portrait (HeroWithHeadlinesSection layout).
+                            val sideHeadlines = feedAfterLead
+                                .sortedByDescending { it.publishedAtMs }
+                                .take(4)
+                            val sideIds = sideHeadlines.mapTo(mutableSetOf()) { it.id }
+                            val afterSide = feedAfterLead.filterNot { it.id in sideIds }
+                            val asymmetricTrio = afterSide.take(3)
+                            val remaining = afterSide.drop(3)
 
                             LazyColumn(
                                 state = listState,
@@ -667,7 +768,7 @@ fun NewsFeedScreen(
                                     .fillMaxWidth()
                                     .widthIn(max = 1120.dp),
                                 contentPadding = PaddingValues(horizontal = 16.dp, vertical = 18.dp),
-                                verticalArrangement = Arrangement.spacedBy(20.dp),
+                                verticalArrangement = Arrangement.spacedBy(readerSettings.cardDensity.spacingDp.dp),
                             ) {
                                 if (!onboardingDone && selectedCategory == NewsCategory.ALL && !hasActiveSearch) {
                                     item(key = "interest_picker") {
@@ -732,15 +833,36 @@ fun NewsFeedScreen(
                                     }
                                 }
 
+                                // Honest freshness note: when nothing genuinely new
+                                // arrived for hours (e.g. Shabbat quiet), say so
+                                // instead of letting the same lead look frozen.
+                                val newestArticleMs = filteredArticles.maxOfOrNull { it.publishedAtMs } ?: 0L
+                                val newestAgeHours = if (newestArticleMs > 0L) {
+                                    (leadEvalNowMs - newestArticleMs).coerceAtLeast(0L) / 3_600_000L
+                                } else {
+                                    0L
+                                }
+                                if (!hasActiveSearch && newestAgeHours >= 4L) {
+                                    item(key = "freshness_note") {
+                                        Text(
+                                            text = "אין כתבה חדשה מהשעות האחרונות · הכתבה האחרונה מלפני כ־$newestAgeHours שעות",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
+                                }
+
                                 // Hero: Opaque elevated lead card + independent side headlines card
                                 item(key = "hero_lead_${lead.id}") {
                                     HeroWithHeadlinesSection(
+                                        showImages = readerSettings.showImages && !readerSettings.dataSaver,
                                         lead = lead,
                                         sideHeadlines = sideHeadlines,
                                         readIds = readIds,
                                         isWide = isWide,
                                         darkMode = darkMode,
                                         leadSaved = isArticleSaved(lead),
+                                        followedArticleIds = followedArticleIds,
                                         duplicateImageIds = duplicateImageArticleIds,
                                         suppressedImageIds = suppressedImageArticleIds,
                                         onArticleClick = onArticleClick,
@@ -764,14 +886,33 @@ fun NewsFeedScreen(
                                     }
                                 }
 
+                                // "במעקב שלי": matching articles get their own
+                                // area; nothing else is hidden or reordered.
+                                if (hasFollowPreferences &&
+                                    selectedCategory == NewsCategory.ALL &&
+                                    !hasActiveSearch
+                                ) {
+                                    item(key = "followed_articles") {
+                                        FollowedArticlesBlock(
+                                            articles = followedArticles.take(4),
+                                            readIds = readIds,
+                                            darkMode = darkMode,
+                                            onArticleClick = onArticleClick,
+                                            onOpenSettings = onOpenSettings,
+                                        )
+                                    }
+                                }
+
                                 // Asymmetric grid of distinct opaque cards
                                 if (asymmetricTrio.isNotEmpty()) {
                                     item(key = "asymmetric_trio") {
                                         AsymmetricTrioSection(
+                                            showImages = readerSettings.showImages && !readerSettings.dataSaver,
                                             articles = asymmetricTrio,
                                             readIds = readIds,
                                             isWide = isWide,
                                             darkMode = darkMode,
+                                            followedArticleIds = followedArticleIds,
                                             duplicateImageIds = duplicateImageArticleIds,
                                             suppressedImageIds = suppressedImageArticleIds,
                                             onArticleClick = onArticleClick,
@@ -832,10 +973,16 @@ fun NewsFeedScreen(
                                         )
                                     }
 
-                                    items(remaining, key = { it.id }) { article ->
+                                    itemsIndexed(
+                                        remaining,
+                                        key = { _, article -> article.id },
+                                    ) { index, article ->
                                         SwipeableArticleRow(
+                                            showImages = readerSettings.showImages && !readerSettings.dataSaver,
                                             article = article,
+                                            patternIndex = index,
                                             isRead = article.id in readIds,
+                                            isFollowed = article.id in followedArticleIds,
                                             darkMode = darkMode,
                                             saved = isArticleSaved(article),
                                             forceFallback = article.id in duplicateImageArticleIds,
@@ -968,7 +1115,9 @@ fun NewsFeedScreen(
 @Composable
 private fun SwipeableArticleRow(
     article: NewsArticle,
+    patternIndex: Int = 0,
     isRead: Boolean,
+    isFollowed: Boolean = false,
     darkMode: Boolean,
     saved: Boolean,
     forceFallback: Boolean = false,
@@ -977,6 +1126,7 @@ private fun SwipeableArticleRow(
     onSave: () -> Unit,
     onDismissFromDevice: () -> Unit,
     onLongPress: () -> Unit,
+    showImages: Boolean = true,
 ) {
     val dismissState = rememberSwipeToDismissBoxState(
         confirmValueChange = { value ->
@@ -1038,12 +1188,22 @@ private fun SwipeableArticleRow(
             ) {
                 Box(modifier = Modifier.padding(vertical = 12.dp)) {
                     EditorialRowStory(
+                        showImages = showImages,
                         article = article,
                         isRead = isRead,
+                        isFollowed = isFollowed,
                         darkMode = darkMode,
                         saved = saved,
                         forceFallback = forceFallback,
                         suppressImage = suppressImage,
+                        // Planned magazine rhythm in the long tail:
+                        // standard, standard, compact, standard, wide
+                        // feature, compact — never an equal grid.
+                        layout = when (patternIndex % 6) {
+                            2, 5 -> RowStoryLayout.COMPACT
+                            4 -> RowStoryLayout.FEATURE
+                            else -> RowStoryLayout.STANDARD
+                        },
                         onClick = onClick,
                         onSave = onSave,
                         onLongPress = onLongPress,
@@ -1064,11 +1224,13 @@ private fun HeroWithHeadlinesSection(
     isWide: Boolean,
     darkMode: Boolean,
     leadSaved: Boolean,
+    followedArticleIds: Set<String> = emptySet(),
     duplicateImageIds: Set<String> = emptySet(),
     suppressedImageIds: Set<String> = emptySet(),
     onArticleClick: (NewsArticle) -> Unit,
     onSaveLead: () -> Unit,
     onLongPress: (NewsArticle) -> Unit,
+    showImages: Boolean = true,
 ) {
     val leadAccent = categoryAccentColor(lead.categoryEnum, darkMode)
     val leadIsRead = lead.id in readIds
@@ -1088,7 +1250,7 @@ private fun HeroWithHeadlinesSection(
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             ArticleImage(
-                imageUrl = lead.imageUrl,
+                imageUrl = if (showImages) lead.imageUrl else "",
                 contentDescription = lead.title,
                 credit = lead.imageCredit,
                 license = lead.imageLicense,
@@ -1105,12 +1267,15 @@ private fun HeroWithHeadlinesSection(
                 maxHeightPx = 675,
                 cacheKey = articleImageCacheKey(lead, reader = false),
                 sourceUrl = lead.sourceUrl,
+                category = lead.categoryEnum,
+                darkMode = darkMode,
             )
             KickerLabel(
                 text = buildString {
                     append(lead.headlineBadgeLabel.ifBlank { "כותרת ראשית" })
                     append("  ·  ")
                     append(lead.categoryEnum.labelHebrew)
+                    if (lead.id in followedArticleIds) append("  ·  במעקב")
                 },
                 accentColor = leadAccent,
             )
@@ -1126,7 +1291,7 @@ private fun HeroWithHeadlinesSection(
                     text = lead.summary,
                     style = EditorialDeckStyle,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 3,
+                    maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                 )
             }
@@ -1146,8 +1311,8 @@ private fun HeroWithHeadlinesSection(
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             SectionHeading(
-                title = "כותרות חשובות",
-                accentColor = categoryAccentColor(NewsCategory.MODELS, darkMode),
+                title = "הכי חדש",
+                accentColor = categoryAccentColor(NewsCategory.ALL, darkMode),
             )
             sideHeadlines.forEachIndexed { idx, article ->
                 val accent = categoryAccentColor(article.categoryEnum, darkMode)
@@ -1179,6 +1344,7 @@ private fun HeroWithHeadlinesSection(
                                     append(" · ")
                                 }
                                 append(article.categoryEnum.labelHebrew)
+                                if (article.id in followedArticleIds) append(" · במעקב")
                             },
                             accentColor = accent,
                         )
@@ -1188,12 +1354,12 @@ private fun HeroWithHeadlinesSection(
                                 fontWeight = if (isRead) FontWeight.Normal else FontWeight.Bold,
                             ),
                             color = if (isRead) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onBackground,
-                            maxLines = 2,
+                            maxLines = 3,
                             overflow = TextOverflow.Ellipsis,
                         )
                         Text(
                             text = buildString {
-                                if (article.sourceName.isNotBlank()) append(article.sourceName)
+                                append(article.displaySourceName)
                                 val time = article.publishedTimeLabel.ifBlank { article.publishedDateLabel }
                                 if (time.isNotBlank()) {
                                     if (isNotEmpty()) append("  ·  ")
@@ -1211,7 +1377,7 @@ private fun HeroWithHeadlinesSection(
                         )
                     }
                     ArticleImage(
-                        imageUrl = article.imageUrl,
+                        imageUrl = if (showImages) article.imageUrl else "",
                         contentDescription = article.title,
                         credit = article.imageCredit,
                         license = article.imageLicense,
@@ -1229,6 +1395,8 @@ private fun HeroWithHeadlinesSection(
                         maxHeightPx = 450,
                         cacheKey = articleImageCacheKey(article, reader = false),
                         sourceUrl = article.sourceUrl,
+                        category = article.categoryEnum,
+                        darkMode = darkMode,
                         modifier = Modifier.width(138.dp),
                     )
                 }
@@ -1299,9 +1467,10 @@ private fun CategoryTabStrip(
                 Box(
                     modifier = Modifier
                         .width(28.dp)
-                        .height(2.dp)
+                        .height(3.dp)
+                        .clip(RoundedCornerShape(2.dp))
                         .background(
-                            if (selected) MaterialTheme.colorScheme.onBackground
+                            if (selected) categoryAccentColor(category, darkMode)
                             else Color.Transparent
                         )
                 )
@@ -1440,12 +1609,14 @@ private fun AsymmetricTrioSection(
     readIds: Set<String>,
     isWide: Boolean,
     darkMode: Boolean,
+    followedArticleIds: Set<String> = emptySet(),
     duplicateImageIds: Set<String> = emptySet(),
     suppressedImageIds: Set<String> = emptySet(),
     onArticleClick: (NewsArticle) -> Unit,
     isArticleSaved: (NewsArticle) -> Boolean,
     onSaveClick: (NewsArticle) -> Unit,
     onLongPress: (NewsArticle) -> Unit,
+    showImages: Boolean = true,
 ) {
     val first = articles.getOrNull(0) ?: return
     val rest = articles.drop(1)
@@ -1473,7 +1644,7 @@ private fun AsymmetricTrioSection(
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     ArticleImage(
-                        imageUrl = first.imageUrl,
+                        imageUrl = if (showImages) first.imageUrl else "",
                         contentDescription = first.title,
                         credit = first.imageCredit,
                         license = first.imageLicense,
@@ -1490,11 +1661,14 @@ private fun AsymmetricTrioSection(
                         maxHeightPx = 810,
                         cacheKey = articleImageCacheKey(first, reader = false),
                         sourceUrl = first.sourceUrl,
+                        category = first.categoryEnum,
+                        darkMode = darkMode,
                     )
                     KickerLabel(
                         text = buildString {
                             first.headlineBadgeLabel.takeIf { it.isNotBlank() }?.let { append("$it  ·  ") }
                             append(first.categoryEnum.labelHebrew)
+                            if (first.id in followedArticleIds) append("  ·  במעקב")
                         },
                         accentColor = firstAccent,
                     )
@@ -1510,7 +1684,7 @@ private fun AsymmetricTrioSection(
                             text = first.summary,
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 3,
+                            maxLines = 2,
                             overflow = TextOverflow.Ellipsis,
                         )
                     }
@@ -1531,6 +1705,7 @@ private fun AsymmetricTrioSection(
                         EditorialRowStory(
                             article = article,
                             isRead = article.id in readIds,
+                            isFollowed = article.id in followedArticleIds,
                             darkMode = darkMode,
                             saved = isArticleSaved(article),
                             forceFallback = article.id in duplicateImageIds,
@@ -1564,7 +1739,7 @@ private fun AsymmetricTrioSection(
                         verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
                         ArticleImage(
-                            imageUrl = article.imageUrl,
+                            imageUrl = if (showImages) article.imageUrl else "",
                             contentDescription = article.title,
                             credit = article.imageCredit,
                             license = article.imageLicense,
@@ -1581,11 +1756,14 @@ private fun AsymmetricTrioSection(
                             maxHeightPx = 810,
                             cacheKey = articleImageCacheKey(article, reader = false),
                             sourceUrl = article.sourceUrl,
+                            category = article.categoryEnum,
+                            darkMode = darkMode,
                         )
                         KickerLabel(
                             text = buildString {
                                 article.headlineBadgeLabel.takeIf { it.isNotBlank() }?.let { append("$it  ·  ") }
                                 append(article.categoryEnum.labelHebrew)
+                                if (article.id in followedArticleIds) append("  ·  במעקב")
                             },
                             accentColor = categoryAccentColor(article.categoryEnum, darkMode),
                         )
@@ -1596,6 +1774,15 @@ private fun AsymmetricTrioSection(
                             ),
                             color = if (isRead) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onBackground,
                         )
+                        if (article.summary.isNotBlank()) {
+                            Text(
+                                text = article.summary,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
                         ArticleBylineRow(
                             article = article,
                             isRead = isRead,
@@ -1607,6 +1794,7 @@ private fun AsymmetricTrioSection(
                     EditorialRowStory(
                         article = article,
                         isRead = isRead,
+                        isFollowed = article.id in followedArticleIds,
                         darkMode = darkMode,
                         saved = isArticleSaved(article),
                         forceFallback = article.id in duplicateImageIds,
@@ -1622,18 +1810,23 @@ private fun AsymmetricTrioSection(
     }
 }
 
+private enum class RowStoryLayout { STANDARD, COMPACT, FEATURE }
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun EditorialRowStory(
     article: NewsArticle,
     isRead: Boolean,
+    isFollowed: Boolean = false,
     darkMode: Boolean,
     saved: Boolean,
     forceFallback: Boolean = false,
     suppressImage: Boolean = false,
+    layout: RowStoryLayout = RowStoryLayout.STANDARD,
     onClick: () -> Unit,
     onSave: () -> Unit,
     onLongPress: () -> Unit,
+    showImages: Boolean = true,
 ) {
     val accent = categoryAccentColor(article.categoryEnum, darkMode)
 
@@ -1646,12 +1839,17 @@ private fun EditorialRowStory(
                 text = buildString {
                     article.headlineBadgeLabel.takeIf { it.isNotBlank() }?.let { append("$it  ·  ") }
                     append(article.categoryEnum.labelHebrew)
+                    if (isFollowed) append("  ·  במעקב")
                 },
                 accentColor = accent,
             )
             Text(
                 text = article.title,
-                style = MaterialTheme.typography.titleLarge.copy(
+                style = when (layout) {
+                    RowStoryLayout.FEATURE -> MaterialTheme.typography.headlineMedium
+                    RowStoryLayout.COMPACT -> MaterialTheme.typography.titleMedium
+                    RowStoryLayout.STANDARD -> MaterialTheme.typography.titleLarge
+                }.copy(
                     fontWeight = if (isRead) FontWeight.Medium else FontWeight.Bold,
                 ),
                 color = if (isRead) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onBackground,
@@ -1663,7 +1861,7 @@ private fun EditorialRowStory(
                     text = article.summary,
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 3,
+                    maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                 )
             }
@@ -1673,7 +1871,7 @@ private fun EditorialRowStory(
 
     val image: @Composable (Modifier) -> Unit = { mod ->
         ArticleImage(
-            imageUrl = article.imageUrl,
+            imageUrl = if (showImages) article.imageUrl else "",
             contentDescription = article.title,
             credit = article.imageCredit,
             license = article.imageLicense,
@@ -1683,14 +1881,16 @@ private fun EditorialRowStory(
             fallbackThumbnailUrl = article.fallbackImageThumbnailUrl,
             fallbackImageCredit = article.fallbackImageCredit,
             fallbackImageLicense = article.fallbackImageLicense,
-            aspectRatio = 16f / 9f,
-            showCredit = false,
+            aspectRatio = if (layout == RowStoryLayout.FEATURE) 2.15f else 16f / 9f,
+            showCredit = layout == RowStoryLayout.FEATURE,
             forceFallback = forceFallback,
             suppressImage = suppressImage,
             maxWidthPx = 1080,
             maxHeightPx = 608,
             cacheKey = articleImageCacheKey(article, reader = false),
             sourceUrl = article.sourceUrl,
+            category = article.categoryEnum,
+            darkMode = darkMode,
             modifier = mod,
         )
     }
@@ -1707,24 +1907,49 @@ private fun EditorialRowStory(
             )
             .testTag("article_card_${article.id}"),
     ) {
-        if (maxWidth >= 700.dp) {
-            // Tablet: large 340dp image beside the text, still a clean white row.
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(20.dp),
-                verticalAlignment = Alignment.Top,
-            ) {
-                textColumn(Modifier.weight(1f))
-                image(Modifier.width(340.dp))
+        val rowMaxWidth = maxWidth
+        when {
+            layout == RowStoryLayout.FEATURE -> {
+                // Wide feature card: full-width image above a larger headline.
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    image(Modifier.fillMaxWidth())
+                    textColumn(Modifier.fillMaxWidth())
+                }
             }
-        } else {
-            // Narrow: full-width 16:9 image above the headline.
-            Column(
-                modifier = Modifier.fillMaxWidth(),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                image(Modifier.fillMaxWidth())
-                textColumn(Modifier.fillMaxWidth())
+            layout == RowStoryLayout.COMPACT -> {
+                // Compact card: small fixed-ratio thumb beside the text.
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(14.dp),
+                    verticalAlignment = Alignment.Top,
+                ) {
+                    textColumn(Modifier.weight(1f))
+                    image(Modifier.width(if (rowMaxWidth >= 700.dp) 240.dp else 132.dp))
+                }
+            }
+            rowMaxWidth >= 700.dp -> {
+                // Tablet: large 340dp image beside the text, still a clean white row.
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(20.dp),
+                    verticalAlignment = Alignment.Top,
+                ) {
+                    textColumn(Modifier.weight(1f))
+                    image(Modifier.width(340.dp))
+                }
+            }
+            else -> {
+                // Narrow: full-width 16:9 image above the headline.
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    image(Modifier.fillMaxWidth())
+                    textColumn(Modifier.fillMaxWidth())
+                }
             }
         }
     }
@@ -1778,12 +2003,12 @@ private fun MostReadBlock(
                             fontWeight = if (isRead) FontWeight.Normal else FontWeight.Bold,
                         ),
                         color = if (isRead) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onBackground,
-                        maxLines = 2,
+                        maxLines = 3,
                         overflow = TextOverflow.Ellipsis,
                     )
                     Text(
                         text = buildString {
-                            append("${article.sourceName}  ·  ${article.readTimeMinutes} דקות קריאה")
+                            append("${article.displaySourceName}  ·  ${article.readTimeMinutes} דקות קריאה")
                             if (isRead) append("  ·  נקרא")
                         },
                         style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Normal),
@@ -1927,10 +2152,12 @@ private fun ArticleBylineRow(
     ) {
         Text(
             text = buildString {
-                if (article.sourceName.isNotBlank()) append(article.sourceName)
-                if (article.publishedTimeLabel.isNotBlank()) {
+                append(article.displaySourceName)
+                val timeLabel = article.publishedTimeLabel
+                    .ifBlank { article.publishedDateLabel }
+                if (timeLabel.isNotBlank()) {
                     if (isNotEmpty()) append("  ·  ")
-                    append(article.publishedTimeLabel)
+                    append(timeLabel)
                 }
                 if (isNotEmpty()) append("  ·  ")
                 append("${article.readTimeMinutes} דק׳")
@@ -1964,7 +2191,9 @@ private fun ArticleBylineRow(
         }
         IconButton(
             onClick = onSave,
-            modifier = Modifier.testTag("save_article_btn_${article.id}"),
+            modifier = Modifier
+                .size(48.dp)
+                .testTag("save_article_btn_${article.id}"),
         ) {
             Icon(
                 imageVector = if (saved) Icons.Rounded.Bookmark else Icons.Rounded.BookmarkBorder,
@@ -2187,7 +2416,7 @@ private fun NewSinceLastVisitBlock(
                 )
                 Text(
                     text = buildString {
-                        if (article.sourceName.isNotBlank()) append(article.sourceName)
+                        append(article.displaySourceName)
                         val time = article.publishedTimeLabel.ifBlank { article.publishedDateLabel }
                         if (time.isNotBlank()) {
                             if (isNotEmpty()) append("  ·  ")
@@ -2271,7 +2500,7 @@ private fun DailyBriefingCard(
                                 append("  ·  ")
                             }
                             append(article.categoryEnum.labelHebrew)
-                            if (article.sourceName.isNotBlank()) append("  ·  ${article.sourceName}")
+                            append("  ·  ${article.displaySourceName}")
                             if (article.publishedTimeLabel.isNotBlank()) append("  ·  ${article.publishedTimeLabel}")
                             if (isRead) append("  ·  נקרא")
                         },
@@ -2287,3 +2516,117 @@ private fun DailyBriefingCard(
     }
 }
 
+
+@Composable
+private fun FollowedArticlesBlock(
+    articles: List<NewsArticle>,
+    readIds: Set<String>,
+    darkMode: Boolean,
+    onArticleClick: (NewsArticle) -> Unit,
+    onOpenSettings: () -> Unit,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        SectionHeading(
+            title = "במעקב שלי",
+            subtitle = "כתבות שמתאימות לחברות ולמילות המפתח שבחרתם",
+            accentColor = categoryAccentColor(NewsCategory.AI, darkMode),
+            modifier = Modifier.padding(top = 4.dp),
+        )
+        if (articles.isEmpty()) {
+            Text(
+                text = "אין כרגע כתבות מתאימות בגיליון שנטען. שאר הכתבות ממשיכות להופיע כרגיל.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            TextButton(
+                onClick = onOpenSettings,
+                modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .testTag("followed_open_settings_button"),
+            ) {
+                Text("עריכת המעקב שלי", style = MaterialTheme.typography.labelLarge)
+            }
+        } else {
+            articles.forEachIndexed { idx, article ->
+                if (idx > 0) HairlineRule()
+                val isRead = article.id in readIds
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { onArticleClick(article) }
+                        .padding(vertical = 4.dp)
+                        .testTag("followed_article_${article.id}"),
+                    verticalArrangement = Arrangement.spacedBy(5.dp),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Surface(
+                            color = MaterialTheme.colorScheme.onBackground,
+                            shape = EditorialPillCorner,
+                            tonalElevation = 0.dp,
+                        ) {
+                            Text(
+                                text = "במעקב",
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    fontWeight = FontWeight.Bold,
+                                ),
+                                color = MaterialTheme.colorScheme.background,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                            )
+                        }
+                        KickerLabel(
+                            text = article.categoryEnum.labelHebrew,
+                            accentColor = categoryAccentColor(article.categoryEnum, darkMode),
+                        )
+                    }
+                    Text(
+                        text = article.title,
+                        style = MaterialTheme.typography.titleMedium.copy(
+                            fontWeight = if (isRead) FontWeight.Normal else FontWeight.Bold,
+                        ),
+                        color = if (isRead) {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        } else {
+                            MaterialTheme.colorScheme.onBackground
+                        },
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (article.summary.isNotBlank()) {
+                        Text(
+                            text = article.summary,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    Text(
+                        text = buildString {
+                            append(article.displaySourceName)
+                            val time = article.publishedTimeLabel
+                                .ifBlank { article.publishedDateLabel }
+                            if (time.isNotBlank()) {
+                                if (isNotEmpty()) append("  ·  ")
+                                append(time)
+                            }
+                            if (isRead) {
+                                if (isNotEmpty()) append("  ·  ")
+                                append("נקרא")
+                            }
+                        },
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontWeight = FontWeight.Normal,
+                        ),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
+        HairlineRule()
+    }
+}

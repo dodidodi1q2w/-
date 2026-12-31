@@ -98,6 +98,8 @@ import com.example.ui.theme.AiPulseMastheadCyan
 import com.example.ui.theme.AiPulseMastheadPink
 import com.example.ui.theme.AiPulseMastheadViolet
 import com.example.ui.theme.EditorialRankStyle
+import com.example.viewmodel.AdminAiQueueOffer
+import com.example.viewmodel.AdminAiStreamUiState
 import com.example.viewmodel.DataState
 import java.text.SimpleDateFormat
 import java.util.Calendar
@@ -121,7 +123,13 @@ fun AdminUsersScreen(
     onSelectAdminAiChat: (String?) -> Unit,
     onNewAdminAiChat: () -> Unit,
     onDeleteAdminAiChat: (String) -> Unit,
-    onRetryAdminAiMessage: (String) -> Unit,
+    onRetryAdminAiMessage: (AdminAiChatMessage) -> Unit,
+    adminAiInstantConfigured: Boolean = false,
+    adminAiStreamState: AdminAiStreamUiState = AdminAiStreamUiState(),
+    adminAiQueueOffer: AdminAiQueueOffer? = null,
+    onConfirmAdminAiQueue: () -> Unit = {},
+    onDismissAdminAiQueue: () -> Unit = {},
+    onStopAdminAiStream: () -> Unit = {},
     onConfirmAdminAction: (String, String?, String?, String?) -> Unit,
     onUpdateReportStatus: (String, Boolean) -> Unit,
     onDeleteReport: (String) -> Unit,
@@ -137,6 +145,9 @@ fun AdminUsersScreen(
 
     LaunchedEffect(adminAiSubmissionError) {
         if (adminAiSubmissionError != null) pendingAdminAiPrompt = null
+    }
+    LaunchedEffect(adminAiQueueOffer) {
+        if (adminAiQueueOffer != null) pendingAdminAiPrompt = null
     }
 
     LaunchedEffect(Unit) {
@@ -193,7 +204,7 @@ fun AdminUsersScreen(
                 modifier = Modifier.size(40.dp),
             ) {
                 androidx.compose.foundation.Image(
-                    painter = painterResource(R.drawable.ic_launcher_foreground),
+                    painter = painterResource(R.drawable.img_ai_pulse_logo),
                     contentDescription = "אייקון AI Pulse",
                     modifier = Modifier.padding(3.dp),
                 )
@@ -315,6 +326,12 @@ fun AdminUsersScreen(
                                 onNewChat = onNewAdminAiChat,
                                 onDeleteChat = onDeleteAdminAiChat,
                                 onRetryMessage = onRetryAdminAiMessage,
+                                instantConfigured = adminAiInstantConfigured,
+                                streamState = adminAiStreamState,
+                                queueOffer = adminAiQueueOffer,
+                                onConfirmQueue = onConfirmAdminAiQueue,
+                                onDismissQueue = onDismissAdminAiQueue,
+                                onStopStream = onStopAdminAiStream,
                             )
                         }
 
@@ -507,7 +524,13 @@ private fun AdminAiAssistantCard(
     onSelectChat: (String?) -> Unit,
     onNewChat: () -> Unit,
     onDeleteChat: (String) -> Unit,
-    onRetryMessage: (String) -> Unit,
+    onRetryMessage: (AdminAiChatMessage) -> Unit,
+    instantConfigured: Boolean = false,
+    streamState: AdminAiStreamUiState = AdminAiStreamUiState(),
+    queueOffer: AdminAiQueueOffer? = null,
+    onConfirmQueue: () -> Unit = {},
+    onDismissQueue: () -> Unit = {},
+    onStopStream: () -> Unit = {},
 ) {
     val hasWaiting = remember(messages, requests) {
         messages.any { it.role == "user" && it.status in setOf("pending", "processing") } ||
@@ -534,10 +557,12 @@ private fun AdminAiAssistantCard(
         ) {
             SectionHeading(
                 title = "עוזר AI למנהל",
-                subtitle = if (hasWaiting) {
-                    "נשלח, ה-AI חושב וממתין לעדכון מהשרת"
-                } else {
-                    "שיחות שמורות בחשבון המנהל · ללא מפתחות באפליקציה"
+                subtitle = when {
+                    streamState.isStreaming -> "ה-AI כותב עכשיו… אפשר לשאול שוב באותה שיחה"
+                    hasWaiting -> "נשלח, ה-AI חושב וממתין לעדכון מהשרת"
+                    instantConfigured ->
+                        "תשובה מיידית · שיחות שמורות בחשבון המנהל · ללא מפתחות באפליקציה"
+                    else -> "שיחות שמורות בחשבון המנהל · ללא מפתחות באפליקציה"
                 },
             )
 
@@ -583,6 +608,161 @@ private fun AdminAiAssistantCard(
                         ChatTranscript(
                             messages, isSubmitting, optimisticPrompt, onRetryMessage, Modifier.fillMaxWidth(),
                         )
+                    }
+                }
+            }
+
+            if (!instantConfigured) {
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceVariant,
+                    shape = EditorialCorner,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                    modifier = Modifier.fillMaxWidth().testTag("admin_ai_not_connected"),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            "התשובה המיידית עוד לא חוברה",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = MaterialTheme.colorScheme.onBackground,
+                        )
+                        if (queueOffer == null) {
+                            Text(
+                                "כתבו שאלה למטה ולחצו שלח. אז תתבקשו לאשר שליחה דרך התור; התשובה עלולה לקחת כמה דקות, לא מיידית.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        } else {
+                            Text(
+                                "לשלוח את השאלה ״${queueOffer.question}״ דרך התור הקיים? " +
+                                    "התשובה עלולה לקחת כמה דקות.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurface,
+                            )
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Button(
+                                    onClick = onConfirmQueue,
+                                    shape = EditorialPillCorner,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(min = 48.dp)
+                                        .testTag("admin_ai_queue_confirm_button"),
+                                ) {
+                                    Text("שלח דרך התור")
+                                }
+                                OutlinedButton(
+                                    onClick = onDismissQueue,
+                                    shape = EditorialPillCorner,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(min = 48.dp),
+                                ) { Text("ביטול") }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (streamState.isStreaming || streamState.partialText.isNotBlank() ||
+                streamState.errorMessage != null || streamState.stopped ||
+                streamState.suggestion != null
+            ) {
+                Surface(
+                    color = MaterialTheme.colorScheme.surface,
+                    shape = EditorialCorner,
+                    border = BorderStroke(1.dp, AiPulseIconViolet.copy(alpha = 0.55f)),
+                    modifier = Modifier.fillMaxWidth().testTag("admin_ai_stream_surface"),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            "AI Pulse · עוזר מנהל",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                        if (streamState.pendingQuestion.isNotBlank()) {
+                            Text(
+                                "אתה: ${streamState.pendingQuestion}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        if (streamState.partialText.isNotBlank()) {
+                            Text(
+                                streamState.partialText,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurface,
+                            )
+                        }
+                        when {
+                            streamState.isStreaming -> Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp),
+                                    strokeWidth = 2.dp,
+                                )
+                                Text(
+                                    if (streamState.partialText.isBlank()) {
+                                        "ה-AI מקליד…"
+                                    } else {
+                                        "ה-AI ממשיך לכתוב…"
+                                    },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                Spacer(Modifier.weight(1f))
+                                OutlinedButton(
+                                    onClick = onStopStream,
+                                    shape = EditorialPillCorner,
+                                    modifier = Modifier
+                                        .heightIn(min = 48.dp)
+                                        .testTag("admin_ai_stop_button"),
+                                ) { Text("עצור") }
+                            }
+                            streamState.stopped -> Text(
+                                if (streamState.partialText.isBlank()) "התשובה נעצרה. החלק שהתקבל נשמר בשיחה." else "התשובה נעצרה, אך לא נשמרה בהיסטוריה.",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            streamState.errorMessage != null -> Text(
+                                streamState.errorMessage,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.error,
+                            )
+                        }
+                        if (!streamState.isStreaming &&
+                            streamState.retryUserMessage != null
+                        ) {
+                            OutlinedButton(
+                                onClick = { onRetryMessage(streamState.retryUserMessage) },
+                                enabled = !isSubmitting,
+                                shape = EditorialPillCorner,
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .testTag("admin_ai_stream_retry_button"),
+                            ) { Text("נסה שוב (בלי לשכפל את השאלה)") }
+                        }
+                        val suggestion = streamState.suggestion
+                        if (suggestion != null && !streamState.isStreaming) {
+                            OutlinedButton(
+                                onClick = { onRequestAction(suggestion) },
+                                shape = EditorialPillCorner,
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .testTag("admin_ai_suggestion_button"),
+                            ) {
+                                Text(
+                                    "פעולה מוצעת: ${suggestion.label} (דורש אישור)",
+                                    style = MaterialTheme.typography.labelMedium,
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -772,6 +952,13 @@ private fun AdminAiAssistantCard(
                 }
             }
 
+            if (queueOffer != null) {
+                Text(
+                    "אשרו או בטלו את שליחת התור למעלה כדי לכתוב שאלה חדשה.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            } else {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
@@ -782,7 +969,9 @@ private fun AdminAiAssistantCard(
                     onValueChange = onPromptChange,
                     placeholder = { Text("שאל את עוזר המנהל…") },
                     singleLine = true,
-                    enabled = !isSubmitting,
+                    // Typing the next question is allowed while an answer
+                    // streams; sending is blocked until it finishes/stops.
+                    enabled = true,
                     shape = EditorialPillCorner,
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
                     keyboardActions = KeyboardActions(
@@ -855,6 +1044,8 @@ private fun AdminAiAssistantCard(
                     shape = EditorialPillCorner,
                     modifier = Modifier.weight(1f).heightIn(min = 48.dp),
                 ) { Text("אבחון מקורות", style = MaterialTheme.typography.labelSmall) }
+            }
+
             }
 
             val deleteTarget = pendingDeleteChat
@@ -932,7 +1123,14 @@ private fun ChatHistoryList(
                                 overflow = TextOverflow.Ellipsis,
                             )
                             Text(
-                                text = "${chat.updatedAt?.toDate()?.let(dateFmt::format) ?: "עכשיו"} · ${chat.lastMessagePreview}",
+                                text = buildString {
+                                    if (chat.articleTitle.isNotBlank()) {
+                                        append("על כתבה: ${chat.articleTitle} · ")
+                                    }
+                                    append(chat.updatedAt?.toDate()?.let(dateFmt::format) ?: "עכשיו")
+                                    append(" · ")
+                                    append(chat.lastMessagePreview)
+                                },
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 maxLines = 1,
@@ -957,7 +1155,7 @@ private fun ChatTranscript(
     messages: List<AdminAiChatMessage>,
     isSubmitting: Boolean,
     optimisticPrompt: String?,
-    onRetryMessage: (String) -> Unit,
+    onRetryMessage: (AdminAiChatMessage) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val scrollState = rememberScrollState()
@@ -979,8 +1177,11 @@ private fun ChatTranscript(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         } else {
-            messages.forEach { message ->
+            messages.forEachIndexed { messageIndex, message ->
                 val isUser = message.role == "user"
+                val previousUserMessage = messages
+                    .take(messageIndex)
+                    .lastOrNull { it.role == "user" }
                 Surface(
                     color = if (isUser) AiPulseIconViolet.copy(alpha = 0.13f) else MaterialTheme.colorScheme.surface,
                     shape = EditorialCorner,
@@ -996,7 +1197,9 @@ private fun ChatTranscript(
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.primary,
                         )
-                        Text(message.content, style = MaterialTheme.typography.bodySmall)
+                        if (message.content.isNotBlank()) {
+                            Text(message.content, style = MaterialTheme.typography.bodySmall)
+                        }
                         val isStuck = message.status in setOf("pending", "processing") &&
                             message.createdAt?.toDate()?.time?.let {
                                 System.currentTimeMillis() - it > 10L * 60L * 1000L
@@ -1012,15 +1215,31 @@ private fun ChatTranscript(
                                 style = MaterialTheme.typography.labelSmall,
                                 color = if (isStuck) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
                             )
+                            "stopped" -> {
+                                Text(
+                                    "התשובה נעצרה.",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                if (!isUser && previousUserMessage != null) {
+                                    OutlinedButton(
+                                        onClick = { onRetryMessage(previousUserMessage) },
+                                        enabled = !isSubmitting,
+                                        shape = EditorialPillCorner,
+                                        modifier = Modifier.heightIn(min = 48.dp),
+                                    ) { Text("נסה שוב") }
+                                }
+                            }
                             "error" -> {
                                 Text(
                                     adminAiErrorMessage(message.errorMessage),
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.error,
                                 )
-                                if (isUser) {
+                                val retryTarget = if (isUser) message else previousUserMessage
+                                if (retryTarget != null) {
                                     OutlinedButton(
-                                        onClick = { onRetryMessage(message.content) },
+                                        onClick = { onRetryMessage(retryTarget) },
                                         enabled = !isSubmitting,
                                         shape = EditorialPillCorner,
                                         modifier = Modifier.heightIn(min = 48.dp),
@@ -1048,7 +1267,7 @@ private fun ChatTranscript(
                         }
                         if (isStuck && isUser) {
                             OutlinedButton(
-                                onClick = { onRetryMessage(message.content) },
+                                onClick = { onRetryMessage(message) },
                                 enabled = !isSubmitting,
                                 shape = EditorialPillCorner,
                                 modifier = Modifier.heightIn(min = 48.dp),
@@ -1511,7 +1730,13 @@ fun AdminAiChatScreen(
     onSelectAdminAiChat: (String?) -> Unit,
     onNewAdminAiChat: () -> Unit,
     onDeleteAdminAiChat: (String) -> Unit,
-    onRetryAdminAiMessage: (String) -> Unit,
+    onRetryAdminAiMessage: (AdminAiChatMessage) -> Unit,
+    adminAiInstantConfigured: Boolean = false,
+    adminAiStreamState: AdminAiStreamUiState = AdminAiStreamUiState(),
+    adminAiQueueOffer: AdminAiQueueOffer? = null,
+    onConfirmAdminAiQueue: () -> Unit = {},
+    onDismissAdminAiQueue: () -> Unit = {},
+    onStopAdminAiStream: () -> Unit = {},
     onConfirmAdminAction: (String, String?, String?, String?) -> Unit,
     onDeleteAdminAiMemory: () -> Unit,
 ) {
@@ -1526,6 +1751,9 @@ fun AdminAiChatScreen(
     }
     LaunchedEffect(adminAiSubmissionError) {
         if (adminAiSubmissionError != null) pendingAdminAiPrompt = null
+    }
+    LaunchedEffect(adminAiQueueOffer) {
+        if (adminAiQueueOffer != null) pendingAdminAiPrompt = null
     }
 
     Column(
@@ -1674,6 +1902,12 @@ fun AdminAiChatScreen(
                     onNewChat = onNewAdminAiChat,
                     onDeleteChat = onDeleteAdminAiChat,
                     onRetryMessage = onRetryAdminAiMessage,
+                    instantConfigured = adminAiInstantConfigured,
+                    streamState = adminAiStreamState,
+                    queueOffer = adminAiQueueOffer,
+                    onConfirmQueue = onConfirmAdminAiQueue,
+                    onDismissQueue = onDismissAdminAiQueue,
+                    onStopStream = onStopAdminAiStream,
                 )
             }
         }
