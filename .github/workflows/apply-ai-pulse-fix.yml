@@ -1,0 +1,45 @@
+name: Apply AI Pulse fix (temporary)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/apply-ai-pulse-fix.yml"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: apply-ai-pulse-fix
+  cancel-in-progress: false
+
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+      - name: Verify and apply patch
+        run: |
+          set -euo pipefail
+          test "$(stat -c%s ai-pulse-fix-everything.patch)" = "1447621"
+          echo "93f2607690e6714b1419c591c453a9bcf5767a08644d87b9a66d7efd594e5674  ai-pulse-fix-everything.patch" | sha256sum -c -
+          git merge-base --is-ancestor 0d635d5a61feb3eac9bba51ca6f048de1559b04a HEAD
+          changed="$(git diff --name-only 0d635d5a61feb3eac9bba51ca6f048de1559b04a HEAD | sort)"
+          echo "Changed since base:"
+          echo "$changed"
+          expected="$(printf '.github/workflows/apply-ai-pulse-fix.yml\nai-pulse-fix-everything.patch')"
+          test "$changed" = "$expected"
+          git apply --stat ai-pulse-fix-everything.patch
+          git apply --check --binary ai-pulse-fix-everything.patch
+          git config user.name "dodidodi1q2w"
+          git config user.email "dodidodi1q2w@users.noreply.github.com"
+          git apply --binary ai-pulse-fix-everything.patch
+          rm ai-pulse-fix-everything.patch .github/workflows/apply-ai-pulse-fix.yml
+          git add -A
+          git status --short
+          git commit -m "fix: AI Pulse dedup, quotes, health monitor, app and comments"
+          git push origin HEAD:main
