@@ -34,11 +34,21 @@ jobs:
           expected="$(printf '.github/workflows/apply-ai-pulse-fix.yml\nai-pulse-fix-everything.patch')"
           test "$changed" = "$expected"
           git apply --stat ai-pulse-fix-everything.patch
+          wf="$(git apply --numstat ai-pulse-fix-everything.patch | cut -f3- | grep '^\.github/workflows/' | sort)"
+          echo "Workflow files in patch:"
+          echo "$wf"
+          expected_wf="$(printf '.github/workflows/news-watchdog.yml\n.github/workflows/news.yml')"
+          test "$wf" = "$expected_wf"
           git apply --check --binary ai-pulse-fix-everything.patch
           git config user.name "dodidodi1q2w"
           git config user.email "dodidodi1q2w@users.noreply.github.com"
-          git apply --binary ai-pulse-fix-everything.patch
-          rm ai-pulse-fix-everything.patch .github/workflows/apply-ai-pulse-fix.yml
+          mkdir -p tmp-apply-workflows
+          git apply --binary --include='.github/workflows/*' ai-pulse-fix-everything.patch
+          cp .github/workflows/news.yml tmp-apply-workflows/news.yml
+          cp .github/workflows/news-watchdog.yml tmp-apply-workflows/news-watchdog.yml
+          git checkout -- .github/workflows/news.yml .github/workflows/news-watchdog.yml
+          git apply --binary --exclude='.github/workflows/*' ai-pulse-fix-everything.patch
+          rm ai-pulse-fix-everything.patch
           git add -A
           git status --short
           git commit -m "fix: AI Pulse dedup, quotes, health monitor, app and comments"
