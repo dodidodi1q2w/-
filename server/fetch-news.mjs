@@ -26,6 +26,7 @@ import {
   isLegacyGenericImage,
   normalizeImageUrlKey,
   probeImageMetadata,
+  rankImageCandidatesForArticle,
   remediateExistingArticlesImages,
   unwrapProxyOrRedirectUrl,
 } from "./image-utils.mjs";
@@ -53,6 +54,7 @@ import {
   parseJsonWithControlCharFallback,
   settleWorkers,
 } from "./json-utils.mjs";
+import { extractAdditionalSourceImageCandidates, rejectionReason } from "./source-image-extractor.mjs";
 
 // ---------------------------------------------------------------------------
 // Configuration (ALL secrets come strictly from GitHub Actions Secrets / env)
@@ -482,6 +484,20 @@ function extractRssYouTubeVideo(item) {
   return { videoId, durationSec };
 }
 
+
+function mergeDeepImageCandidates(html, baseUrl, context) {
+  const ranked = extractRankedImageCandidatesFromHtml(html, baseUrl, context);
+  const deep = extractAdditionalSourceImageCandidates(html, baseUrl)
+    .filter((c) => !rejectionReason(c));
+  const seen = new Set(ranked.map((c) => String(c.url || "").split("#")[0]));
+  const extra = deep.filter((c) => !seen.has(String(c.url).split("#")[0]));
+  if (!extra.length) return ranked;
+  const extraRanked = context ? rankImageCandidatesForArticle(extra, context) : extra;
+  return [...ranked, ...extraRanked].sort((a,b)=>
+    Number(b.relevanceAccepted||false)-Number(a.relevanceAccepted||false) ||
+    Number(b.relevanceScore||b.baseScore||0)-Number(a.relevanceScore||a.baseScore||0));
+}
+
 async function fetchImageCandidatesFromPage(pageUrl, timeoutMs = 6000, context = null) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -499,7 +515,7 @@ async function fetchImageCandidatesFromPage(pageUrl, timeoutMs = 6000, context =
     const ct = res.headers.get("content-type") || "";
     if (!ct.includes("text/html")) return [];
     const html = (await readTextCapped(res, 1024 * 1024)).slice(0, 350000);
-    return extractRankedImageCandidatesFromHtml(html, res.url || pageUrl, context);
+    return mergeDeepImageCandidates(html, res.url || pageUrl, context);
   } catch {
     return [];
   } finally {
@@ -563,7 +579,7 @@ async function fetchArticlePageMetadata(articleUrl, context = null) {
     // Read bounded chunk to stay fast & light while capturing JSON-LD and body <img>/srcset
     const html = (await readTextCapped(res, 1024 * 1024)).slice(0, 350000);
     const effectiveBase = finalUrl || articleUrl;
-    const imageCandidates = extractRankedImageCandidatesFromHtml(html, effectiveBase, context);
+    const imageCandidates = mergeDeepImageCandidates(html, effectiveBase, context);
     const sameSiteLinks = []; // Other-article images are never used for this story.
     const imageUrl = imageCandidates.find((c) => c.relevanceAccepted)?.url || "";
 
@@ -2805,6 +2821,7 @@ async function main() {
         imageRelevanceScore: Number(allocatedImgs.imageRelevanceScore || 0),
         imageRelevanceReason: allocatedImgs.imageRelevanceReason || "",
         imageNeedsRepair: Boolean(allocatedImgs.imageNeedsRepair),
+        imageDecisionReason: allocatedImgs.imageDecisionReason || "",
         imageLabel: allocatedImgs.imageLabel || "",
         imageIsGenerated: Boolean(allocatedImgs.imageIsGenerated),
         imageQualityGate: allocatedImgs.imageQualityGate || null,

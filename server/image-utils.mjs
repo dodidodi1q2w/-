@@ -2120,20 +2120,22 @@ export async function allocateArticleImages({
     sourceUrl,
   });
 
+  const decisionStats = { sourceCandidates: (sourceCandidates||[]).length, officialCandidates: (officialCandidates||[]).length, relevanceRejected: 0, blocked: 0, duplicateOrReserved: 0, probeFailed: 0 };
   const tryReserveSourceCandidates = async (candidates, origin = "source") => {
-    const ranked = rankImageCandidatesForArticle(candidates, context)
-      .filter((candidate) => candidate.relevanceAccepted);
+    const allRanked = rankImageCandidatesForArticle(candidates, context);
+    decisionStats.relevanceRejected += allRanked.filter((c) => !c.relevanceAccepted).length;
+    const ranked = allRanked.filter((candidate) => candidate.relevanceAccepted);
     for (const cand of ranked) {
       const url = unwrapProxyOrRedirectUrl(cand?.url || cand);
-      if (!url || isBlockedImageCandidate(url, cand)) continue;
+      if (!url || isBlockedImageCandidate(url, cand)) { decisionStats.blocked++; continue; }
       const key = normalizeImageUrlKey(url);
       if (!key) continue;
       const identity = imageIdentityForKey(key);
-      if (usedIdentitiesInRun.has(identity) || usedKeysInRun.has(key)) continue;
-      if (registry && await registry.isReserved(identity)) continue;
+      if (usedIdentitiesInRun.has(identity) || usedKeysInRun.has(key)) { decisionStats.duplicateOrReserved++; continue; }
+      if (registry && await registry.isReserved(identity)) { decisionStats.duplicateOrReserved++; continue; }
 
       const probe = await probeFn(url, { timeoutMs, fetchFn });
-      if (!probe?.ok) continue;
+      if (!probe?.ok) { decisionStats.probeFailed++; continue; }
 
       const finalUrl = probe.finalUrl || url;
       const finalKey = normalizeImageUrlKey(finalUrl) || key;
@@ -2372,7 +2374,12 @@ export async function allocateArticleImages({
     [`${prefix}QualityGate`]: image?.qualityGate || null,
   });
 
+  const imageDecisionReason = primary?.kind === "photo"
+    ? `selected_${primary.origin || "source"}:${primary.sourceKind || ""};score=${Number(primary.relevanceScore||0)}`
+    : primary?.kind === "generated_illustration" ? "generated_illustration_quality_gate_accepted"
+    : `placeholder_no_safe_image;src=${decisionStats.sourceCandidates};official=${decisionStats.officialCandidates};relevanceRejected=${decisionStats.relevanceRejected};blocked=${decisionStats.blocked};duplicateOrReserved=${decisionStats.duplicateOrReserved};probeFailed=${decisionStats.probeFailed};generatedRejected=${generatedRejections.length}`;
   return {
+    imageDecisionReason,
     ...describe(primary, "image"),
     ...describe(fallback, "fallbackImage"),
     // Compatibility aliases used by older callers/tests.
