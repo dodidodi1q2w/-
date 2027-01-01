@@ -45,7 +45,7 @@ const BLOCKED_ALT_OR_CLASS_RE =
   /\b(?:logo|favicon|avatar|icon|sprite|tracking|pixel|spacer|placeholder|advertisement|sponsored|promo|newsletter|subscribe|author[-_ ]photo|author portrait|headshot|profile picture|site[-_ ]brand|brand[-_ ]logo|wordmark|masthead)\b/i;
 
 const BLOCKED_COMMONS_TITLE_RE =
-  /\b(?:logo|icon|flag|coat of arms|emblem|seal|map|diagram|chart|graph|signature|autograph|screenshot|text|stamp|coin|badge|symbol|locator|svg)\b/i;
+  /\b(?:logo|icon|flag|coat of arms|emblem|seal|map|diagram|chart|graph|signature|autograph|screenshot|text|stamp|coin|badge|symbol|locator|svg|book|archive|manuscript|poster|infographic|leaderboard|newspaper|magazine|street scene|login|error)\b/i;
 
 const STRIP_IMAGE_QUERY_PARAMS = new Set([
   "w", "width", "h", "height", "q", "quality", "auto", "fit", "crop", "dpr",
@@ -681,6 +681,29 @@ const MISMATCH_TOPIC_LEXICON = {
   realestate: ["apartment", "real estate", "house for sale", "דירה", "נדלן", "נדל\"ן"],
 };
 
+
+// Entity names that are also ordinary words, places or people's names.
+// A single match on one of these is NOT evidence the photo is about the
+// company/product: "Xai-Xai street scene" is a town in Mozambique, not xAI;
+// "St Claude, Guadeloupe" is a place, not Anthropic's Claude.
+const AMBIGUOUS_IMAGE_ENTITIES = new Set([
+  "claude", "meta", "apple", "amazon", "llama", "sora", "veo", "runway",
+  "grok", "xai", "amd", "intel", "gemini", "copilot", "samsung",
+]);
+
+// Scripts that must never appear as baked-in text/metadata on an article
+// image for a Hebrew news app (Arabic, CJK, kana, Hangul, Cyrillic, Thai).
+// Hebrew and Latin are fine. Detection is on alt/title/caption/URL text;
+// there is no OCR, so a photo whose only foreign text is inside the pixels
+// with clean metadata can still slip through — see report.
+const FOREIGN_SCRIPT_RE =
+  /[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\u4E00-\u9FFF\u3400-\u4DBF\u3040-\u30FF\uAC00-\uD7AF\u0400-\u04FF\u0E00-\u0E7F]/;
+
+// Archival / text-heavy material that Commons/Openverse search returns for
+// keyword collisions (1917 book scans, leaderboard photos, login errors).
+const ARCHIVAL_OR_TEXT_IMAGE_RE =
+  /\b(?:book|archive|manuscript|poster|infographic|leaderboard|newspaper|magazine|street scene|screenshot|login error|error message|transit errors|coat of arms|benchmark\s*[-–]?\s*geograph|ordnance survey)\b|\(\s*(?:1[5-9]\d\d|20[0-2]\d)\s*\)/i;
+
 export function normalizeImageSearchText(raw) {
   let text = decodeHtmlEntities(String(raw || ""));
   try { text = decodeURIComponent(text); } catch { /* keep raw text */ }
@@ -734,7 +757,14 @@ export function extractArticleImageContext(input = {}) {
   const keywordTokens = imageTextTokens(`${title} ${translatedTitle}`)
     .filter((w) => w.length >= 3 && !IMAGE_CONTEXT_STOP_WORDS.has(w) && !GENERIC_IMAGE_TOKENS.has(w) && !/^\d+$/.test(w));
   const keywords = [...new Set(keywordTokens)].slice(0, 14);
+  // Capitalized name tokens from the original title (Elon, Musk, Riemann):
+  // two of these in a provider photo title is real corroboration, unlike
+  // two generic words (benchmark, science).
+  const properKeywords = [...new Set(
+    (title.match(/\b[A-Z][a-z]{2,}\b/g) || []).map((w) => w.toLowerCase())
+  )].filter((w) => keywords.includes(w));
   return {
+    properKeywords,
     title,
     translatedTitle,
     summary,
@@ -745,6 +775,10 @@ export function extractArticleImageContext(input = {}) {
     keywords,
     contextText: allText,
   };
+}
+
+function decodeURIComponentSafe(raw) {
+  try { return decodeURIComponent(String(raw || "")); } catch { return String(raw || ""); }
 }
 
 function candidateUrlText(url) {
@@ -762,7 +796,7 @@ function relevanceThresholdForSource(source) {
   if (["rss_media_content", "rss_enclosure", "rss_thumbnail"].includes(s)) return 42;
   if (["figure_img", "article_img"].includes(s)) return 48;
   if (["rss_body_img", "body_img"].includes(s)) return 52;
-  if (["wikimedia", "openverse", "fallback", "provider"].includes(s)) return 50;
+  if (["wikimedia", "openverse", "fallback", "provider"].includes(s)) return 58;
   return 55;
 }
 
@@ -872,6 +906,26 @@ export function scoreImageRelevance(candidate = {}, contextInput = {}) {
     }
   }
 
+  const titleAltText = [
+    candidate.alt, candidate.caption, candidate.title, candidate.providerTitle,
+  ].filter(Boolean).join(" ");
+  let foreignScriptText = false;
+  let archivalOrTextImage = false;
+  if (FOREIGN_SCRIPT_RE.test(titleAltText) || FOREIGN_SCRIPT_RE.test(decodeURIComponentSafe(candidate.url || ""))) {
+    foreignScriptText = true;
+    score = Math.min(score, 10);
+    reasons.push("foreign_script_text");
+  }
+  if (ARCHIVAL_OR_TEXT_IMAGE_RE.test(`${titleAltText} ${urlText}`)) {
+    archivalOrTextImage = true;
+    if (["wikimedia", "openverse", "fallback", "provider"].includes(source)) {
+      score = Math.min(score, 10);
+    } else {
+      score -= 25;
+    }
+    reasons.push("archival_or_text_image");
+  }
+
   if (isBlockedImageCandidate(candidate.url || "", candidate)) {
     score = Math.min(score, 5);
     reasons.push("blocked_logo_avatar_ad_or_tiny");
@@ -879,16 +933,53 @@ export function scoreImageRelevance(candidate = {}, contextInput = {}) {
 
   score = Math.max(0, Math.min(100, Math.round(score)));
   const threshold = relevanceThresholdForSource(source);
-  const providerNeedsEvidence = ["wikimedia", "openverse", "fallback", "provider"].includes(source) &&
-    matchedEntities.length === 0 && matchedKeywords.length < 2;
+  const isProvider = ["wikimedia", "openverse", "fallback", "provider"].includes(source);
+  // A provider (Commons/Openverse) photo needs corroboration, not one
+  // colliding word: entity + keyword, two entities, three keywords, or
+  // two proper-name keywords. An ambiguous entity (Claude/xAI/Meta...)
+  // alone never suffices.
+  const properMatchedAll = matchedKeywords.filter((w) => (context.properKeywords || []).includes(w));
+  // Corroboration keywords exclude the entity's own name and weak generic
+  // words: "St Claude ... Code Noir" matches claude+code and is still a
+  // place in Guadeloupe, not Anthropic.
+  const entityTokens = new Set(
+    (context.entities || []).flatMap((e) => e.aliases.flatMap((a) => imageTextTokens(a)))
+  );
+  const WEAK_KEYWORDS = new Set(["code", "data", "science", "benchmark", "research", "study", "report", "online", "digital", "future", "world", "people", "work"]);
+  const corroborationKeywords = matchedKeywords.filter(
+    (w) => !entityTokens.has(w) && !WEAK_KEYWORDS.has(w)
+  );
+  const onlyAmbiguousEntity =
+    matchedEntities.length > 0 &&
+    matchedEntities.every((e) => AMBIGUOUS_IMAGE_ENTITIES.has(e));
+  const corroborated =
+    (matchedEntities.length >= 1 && corroborationKeywords.length >= (onlyAmbiguousEntity ? 2 : 1)) ||
+    (!onlyAmbiguousEntity && matchedEntities.length >= 1 && matchedKeywords.length >= 2) ||
+    matchedEntities.length >= 2 ||
+    matchedKeywords.length >= 3 ||
+    (matchedKeywords.length >= 2 && matchedKeywords.length >= (context.keywords || []).length) ||
+    properMatchedAll.filter((w) => !entityTokens.has(w) && !WEAK_KEYWORDS.has(w)).length >= 2;
+  if (properMatchedAll.filter((w) => !entityTokens.has(w) && !WEAK_KEYWORDS.has(w)).length >= 2) {
+    score = Math.min(100, score + 8);
+    reasons.push("proper_name_corroboration");
+  }
+  if (matchedKeywords.length >= 2 && matchedKeywords.length >= (context.keywords || []).length) {
+    score = Math.min(100, score + 8);
+    reasons.push("full_title_keyword_coverage");
+  }
+  const providerNeedsEvidence = isProvider && !corroborated;
+  if (providerNeedsEvidence) reasons.push("provider_needs_corroboration");
   return {
     score,
     threshold,
-    accepted: score >= threshold && !providerNeedsEvidence && mismatchTerms.length === 0,
+    accepted: score >= threshold && !providerNeedsEvidence && mismatchTerms.length === 0 &&
+      !foreignScriptText && !(archivalOrTextImage && isProvider),
     reasons,
     matchedEntities,
     matchedKeywords,
     mismatchTerms,
+    foreignScriptText,
+    archivalOrTextImage,
   };
 }
 
@@ -967,7 +1058,13 @@ export function assessExistingArticleImage(data = {}) {
       matchedKeywords: assessed.matchedKeywords,
     };
   }
-  if (!assessed.accepted && assessed.mismatchTerms.length) {
+  if (
+    !assessed.accepted &&
+    (assessed.mismatchTerms.length || assessed.foreignScriptText ||
+      (assessed.archivalOrTextImage && (origin === "fallback" || origin === "wikimedia" || origin === "openverse")) ||
+      ((origin === "fallback" || origin === "wikimedia" || origin === "openverse") &&
+        assessed.reasons.includes("provider_needs_corroboration")))
+  ) {
     return {
       suspect: true,
       needsRepair: true,
@@ -1708,7 +1805,9 @@ export function extractTopicSearchQueries({ title = "", translatedTitle = "", su
   );
   for (const entity of entityNames.slice(0, 3)) {
     if (specificKeywords.length) queries.push(`${entity} ${specificKeywords.slice(0, 2).join(" ")}`);
-    queries.push(entity);
+    // Bare "claude"/"xai"/"meta" searches return places and people with
+    // that name; only unambiguous entities may be searched alone.
+    if (!AMBIGUOUS_IMAGE_ENTITIES.has(entity)) queries.push(entity);
   }
   if (specificKeywords.length >= 3) queries.push(specificKeywords.slice(0, 3).join(" "));
   else if (specificKeywords.length === 2) queries.push(specificKeywords.join(" "));

@@ -681,3 +681,71 @@ test("(יב) allocation tier order: official photo beats licensed/generated; gen
   assert.equal(acceptedAlloc.imageNeedsRepair, true);
   assert.equal(acceptedAlloc.imageQualityGate.accepted, true);
 });
+
+test("(יב) provider homonym/archival/foreign-text photos are rejected; corroborated provider photo accepted", () => {
+  const grokCtx = { title: "xAI Grok 5 launch expected in late 2026", translatedTitle: "Grok 5 של xAI יושק בסוף 2026" };
+  const xaiStreet = scoreImageRelevance({
+    url: "https://upload.wikimedia.org/wikipedia/commons/thumb/0/05/Xai-Xai_street_scene.jpg/1280px-Xai-Xai_street_scene.jpg",
+    alt: "Xai Xai street scene", source: "wikimedia", width: 1280, height: 720,
+  }, grokCtx);
+  assert.equal(xaiStreet.accepted, false);
+
+  const claudeCtx = { title: "Claude Code helps write a Minecraft mod without Java", translatedTitle: "Claude Code עוזר לכתוב מוד" };
+  const stClaude = scoreImageRelevance({
+    url: "https://upload.wikimedia.org/wikipedia/commons/thumb/5/59/MICF_-_Travail_sur_le_Code_Noir_par_les_Etudiants_de_St_Claude%2C_Guadeloupe_.png/1280px-MICF.png",
+    alt: "MICF Travail sur le Code Noir par les Etudiants de St Claude, Guadeloupe",
+    source: "wikimedia", width: 1280, height: 720,
+  }, claudeCtx);
+  assert.equal(stClaude.accepted, false);
+
+  const book = scoreImageRelevance({
+    url: "https://thumb.wikimedia.org/wikipedia/commons/thumb/6/62/The_Indians_secrets_of_health_%281917%29.jpg/1280px-book.jpg",
+    alt: "The Indians' secrets of health (1917)", source: "wikimedia", width: 1280, height: 720,
+  }, { title: "California bans AI emotion reading at work", translatedTitle: "קליפורניה תאסור AI לקריאת רגשות" });
+  assert.equal(book.accepted, false);
+
+  const leaderboard = scoreImageRelevance({
+    url: "https://thumb.wikimedia.org/wikipedia/commons/thumb/e/e2/2010_Womens_British_Open_leaderboard.jpg/1280px-x.jpg",
+    alt: "2010 Women's British Open leaderboard", source: "wikimedia", width: 1280, height: 720,
+  }, { title: "Vals AI publishes Terminal-Bench-Science benchmark methods", translatedTitle: "מדד Terminal-Bench-Science" });
+  assert.equal(leaderboard.accepted, false);
+
+  const arabicOg = scoreImageRelevance({
+    url: "https://example.com/images/story.jpg",
+    alt: "الذكاء الاصطناعي يغير العالم", source: "og:image", width: 1200, height: 675,
+  }, { title: "OpenAI releases a new model", translatedTitle: "OpenAI משחררת מודל חדש" });
+  assert.equal(arabicOg.accepted, false);
+  assert.equal(arabicOg.foreignScriptText, true);
+
+  const chineseOg = scoreImageRelevance({
+    url: "https://example.com/images/story2.jpg",
+    alt: "人工智能最新进展", source: "og:image", width: 1200, height: 675,
+  }, { title: "OpenAI releases a new model", translatedTitle: "OpenAI משחררת מודל חדש" });
+  assert.equal(chineseOg.accepted, false);
+
+  const legit = scoreImageRelevance({
+    url: "https://upload.wikimedia.org/wikipedia/commons/thumb/a/a1/NVIDIA_liquid_cooled_server.jpg/1280px-NVIDIA_liquid_cooled_server.jpg",
+    alt: "NVIDIA liquid cooled server rack", source: "wikimedia", width: 1280, height: 720,
+  }, { title: "NVIDIA expands liquid cooled server chips", translatedTitle: "אנבידיה מרחיבה שבבי שרתים" });
+  assert.equal(legit.accepted, true);
+
+  const musk = scoreImageRelevance({
+    url: "https://live.staticflickr.com/4172/33486317334_185fc13b3c_b.jpg",
+    alt: "Elon Musk at TED 2017", source: "openverse", width: 1024, height: 576,
+  }, { title: "Elon Musk closely linked to Anthropic, report says", translatedTitle: "אילון מאסק קשור לאנתרופיק" });
+  assert.equal(musk.accepted, true);
+});
+
+test("(יג) existing-image audit re-gates a stored high-score homonym fallback", () => {
+  const assessed = assessExistingArticleImage({
+    title: "Grok 5 של xAI יושק בסוף 2026",
+    sourceTitle: "xAI Grok 5 launch expected in late 2026",
+    imageUrl: "https://upload.wikimedia.org/wikipedia/commons/thumb/0/05/Xai-Xai_street_scene.jpg/1280px-Xai-Xai_street_scene.jpg",
+    imageAlt: "Xai Xai street scene",
+    imageOrigin: "fallback",
+    imageRelevanceScore: 74,
+    imageNeedsRepair: false,
+  });
+  assert.equal(assessed.suspect, true);
+  assert.equal(assessed.needsRepair, true);
+});
