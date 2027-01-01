@@ -49,6 +49,10 @@ import {
   classify429,
   parseRetryDelayMs,
 } from "./quota-budget.mjs";
+import {
+  parseJsonWithControlCharFallback,
+  settleWorkers,
+} from "./json-utils.mjs";
 
 // ---------------------------------------------------------------------------
 // Configuration (ALL secrets come strictly from GitHub Actions Secrets / env)
@@ -1490,7 +1494,7 @@ function extractJsonArray(text) {
   if (start === -1 || end === -1 || end <= start) {
     throw new Error("Gemini response did not contain a JSON array");
   }
-  return JSON.parse(trimmed.slice(start, end + 1));
+  return parseJsonWithControlCharFallback(trimmed.slice(start, end + 1));
 }
 
 function classifyArticleFlagsHeuristic({ title = "", summary = "", category = "ai" }) {
@@ -1830,7 +1834,7 @@ async function callGroqBatch(items, prompt) {
       .replace(/^```\s*/i, "")
       .replace(/```\s*$/i, "")
       .trim();
-    const parsedObj = JSON.parse(trimmed);
+    const parsedObj = parseJsonWithControlCharFallback(trimmed);
     const articlesArray = Array.isArray(parsedObj)
       ? parsedObj
       : Array.isArray(parsedObj?.articles)
@@ -1994,7 +1998,11 @@ async function callGeminiBatch(items, { allowGroq = true } = {}) {
       }
     }
   }
-  await Promise.all([worker(), worker()]);
+  const workerErrors = await settleWorkers([worker(), worker()]);
+  for (const err of workerErrors) {
+    chunkErrors.push(err);
+    console.warn(`AI worker failed, keeping completed chunks: ${sanitizeErrorMessage(err)}`);
+  }
   if (results.length === 0 && chunkErrors.length > 0) throw chunkErrors[0];
   return { results, modelUsed, providerUsed };
 }
