@@ -34,7 +34,7 @@ jobs:
         run: |
           set -eux
           cd server
-          npm ci --ignore-scripts --no-audit --no-fund
+          npm install --ignore-scripts --no-audit --no-fund --no-package-lock
           node --test *.test.mjs
       - name: Commit and push
         run: |
