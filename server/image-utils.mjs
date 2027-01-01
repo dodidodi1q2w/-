@@ -2109,8 +2109,12 @@ export async function allocateArticleImages({
   fetchFallbackFn = fetchLicensedFallbackImage,
   fetchFn = fetch,
   timeoutMs = 5000,
+  // Soft cycle deadline: past it, provider search/probes are skipped and
+  // the labelled illustration is used so the article still saves in time.
+  deadlineMs = 0,
 } = {}) {
   void fetchSameSiteCandidatesFn;
+  const pastDeadline = () => deadlineMs > 0 && Date.now() >= deadlineMs;
   const context = extractArticleImageContext({
     title,
     translatedTitle,
@@ -2126,6 +2130,7 @@ export async function allocateArticleImages({
     decisionStats.relevanceRejected += allRanked.filter((c) => !c.relevanceAccepted).length;
     const ranked = allRanked.filter((candidate) => candidate.relevanceAccepted);
     for (const cand of ranked) {
+      if (pastDeadline()) break;
       const url = unwrapProxyOrRedirectUrl(cand?.url || cand);
       if (!url || isBlockedImageCandidate(url, cand)) { decisionStats.blocked++; continue; }
       const key = normalizeImageUrlKey(url);
@@ -2219,6 +2224,7 @@ export async function allocateArticleImages({
     usedIdentitiesInRun,
   });
   const relevantProviderImage = async (preferProvider) => {
+    if (pastDeadline()) return null;
     const found = await fetchFallbackFn({
       title,
       translatedTitle,

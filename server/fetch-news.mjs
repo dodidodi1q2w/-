@@ -37,12 +37,14 @@ import {
   mergeSourceTexts,
 } from "./article-depth.mjs";
 import { selectDiverseCandidates } from "./candidate-selection.mjs";
+import { planBackfillBatch } from "./candidate-backfill.mjs";
 import {
   classifyQuote,
   evaluateHealthVerdict,
   generatedIllustrationsEnabled,
   isPolicySameStory,
 } from "./policy-utils.mjs";
+import { createCycleBudget, DEFAULT_CYCLE_BUDGET_MS } from "./cycle-budget.mjs";
 import {
   pacificDayKey,
   nextPacificMidnightMs,
@@ -98,6 +100,24 @@ const GEMINI_TIMEOUT_MS = numEnv("GEMINI_TIMEOUT_MS", 45000, { min: 1000, max: 1
 const MAX_ARTICLE_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 const MAX_FUTURE_SKEW_MS = 15 * 60 * 1000;
 const IMAGE_CHECK_TIMEOUT_MS = numEnv("IMAGE_CHECK_TIMEOUT_MS", 5000, { min: 500, max: 30000 });
+// Soft per-cycle deadline (see cycle-budget.mjs): optional work defers to
+// the next cycle instead of drifting the 11-cycle job into GitHub's
+// 65-minute cancellation (runs 412/413). The workflow passes an absolute
+// NEWS_CYCLE_DEADLINE_MS so late cycles get a shorter budget.
+const CYCLE_BUDGET_MS = numEnv("NEWS_CYCLE_BUDGET_MS", DEFAULT_CYCLE_BUDGET_MS, { min: 60000, max: 290000 });
+let activeCycleBudget = null;
+const cycleRemainingMs = () =>
+  activeCycleBudget ? activeCycleBudget.remainingMs() : Number.POSITIVE_INFINITY;
+const deferOptional = (label, reserveMs) => {
+  if (activeCycleBudget?.shouldDefer(reserveMs)) {
+    console.warn(
+      `Cycle budget: deferring ${label} to next cycle ` +
+        `(remaining=${Math.max(0, Math.round(cycleRemainingMs() / 1000))}s, reserve=${Math.round(reserveMs / 1000)}s).`,
+    );
+    return true;
+  }
+  return false;
+};
 const MAINTENANCE_INTERVAL_MS = 24 * 60 * 60 * 1000; // Daily (Spark read quota exhausted 2026-12-30)
 const MAINTENANCE_BATCH_LIMIT = 30;
 const MAINTENANCE_IMAGE_CHECKS_MAX = 12;
@@ -1241,6 +1261,7 @@ async function runPeriodicMaintenance(db, cleanup, statsRef, nowMs, youtubeCatal
       .sort((a, b) => Number(b.data.publishedAtMs || 0) - Number(a.data.publishedAtMs || 0))
       .slice(0, 2);
     for (const doc of shortDocs) {
+      if (deferOptional("maintenance enrichment", 180_000)) break;
       try {
         const meta = await fetchArticlePageMetadata(doc.data.sourceUrl, {
           title: doc.data.sourceTitle || doc.data.title || "",
@@ -1793,8 +1814,14 @@ async function callGroqBatch(items, prompt) {
   // burns the tiny free tokens/day budget and delays the cycle. The prompt
   // passed in is already trimmed for Groq's per-minute token limit, and
   // max_tokens is capped so input+output stays under it.
+  const groqTimeoutMs = activeCycleBudget
+    ? activeCycleBudget.callTimeoutMs(GROQ_TIMEOUT_MS, 45_000)
+    : GROQ_TIMEOUT_MS;
+  if (!groqTimeoutMs) {
+    throw new Error("Cycle budget: no safe room for Groq call; deferring to next cycle.");
+  }
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), GROQ_TIMEOUT_MS);
+  const timer = setTimeout(() => controller.abort(), groqTimeoutMs);
   aiState.groqCallsToday++;
   aiState.groqCallsThisCycle++;
   aiState.dirty = true;
@@ -1884,8 +1911,17 @@ async function callAiBatchOnce(items, prompt, groqPrompt = null, { allowGroq = t
     for (let attempt = 1; attempt <= 2; attempt++) {
       try {
         const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(GEMINI_API_KEY)}`;
+        const geminiTimeoutMs = activeCycleBudget
+          ? activeCycleBudget.callTimeoutMs(GEMINI_TIMEOUT_MS, 45_000)
+          : GEMINI_TIMEOUT_MS;
+        if (!geminiTimeoutMs) {
+          lastGeminiError = new Error(
+            "Cycle budget: no safe room for another Gemini attempt; deferring to next cycle.",
+          );
+          break;
+        }
         const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), GEMINI_TIMEOUT_MS);
+        const timer = setTimeout(() => controller.abort(), geminiTimeoutMs);
         let res;
         aiState.geminiCallsToday++;
         aiState.geminiCallsThisCycle++;
@@ -1924,7 +1960,7 @@ async function callAiBatchOnce(items, prompt, groqPrompt = null, { allowGroq = t
           lastGeminiError = new Error(`Gemini ${model} HTTP 429 (${kind} quota/rate limit)`);
           break;
         }
-        if (res.status === 503 && attempt === 1) {
+        if (res.status === 503 && attempt === 1 && !deferOptional("Gemini 503 retry", 105_000)) {
           console.warn(`Gemini ${model} returned 503, one retry in 4s...`);
           await new Promise((r) => setTimeout(r, 4000));
           continue;
@@ -1982,6 +2018,12 @@ async function callGeminiBatch(items, { allowGroq = true } = {}) {
   let cursor = 0;
   async function worker() {
     while (cursor < chunks.length) {
+      if (results.length > 0 && deferOptional("next AI chunk", 105_000)) {
+        // Articles in unstarted chunks are not marked seen; the next
+        // cycle retries them. No AI quota was spent on them.
+        cursor = chunks.length;
+        break;
+      }
       const chunk = chunks[cursor++];
       try {
         const out = await callAiBatchOnce(
@@ -2050,6 +2092,7 @@ async function improveArticleQuality(items, aiResults, { allowGroq = true } = {}
     REWRITE_MAX_CHUNKS_PER_CYCLE,
   );
   for (let c = 0; c < rewriteChunks; c++) {
+    if (deferOptional("completeness rewrite", 90_000)) break;
     const chunk = weak.slice(c * 2, c * 2 + 2);
     try {
       const rewritten = await callAiBatchOnce(
@@ -2093,6 +2136,15 @@ async function improveArticleQuality(items, aiResults, { allowGroq = true } = {}
 async function main() {
   console.log(`Starting AI Pulse RSS run (DB: ${DATABASE_ID})`);
   const runStartMs = Date.now();
+  activeCycleBudget = createCycleBudget({
+    startMs: runStartMs,
+    budgetMs: CYCLE_BUDGET_MS,
+    deadlineMs: numEnv("NEWS_CYCLE_DEADLINE_MS", 0, { min: 0 }),
+  });
+  console.log(
+    `Cycle budget: soft deadline in ${Math.round(activeCycleBudget.budgetMs / 1000)}s ` +
+      `(optional work defers instead of overrunning the job).`,
+  );
   const { dateKey: runDateKey, dateLabel: runDateLabel, timeLabel: runTimeLabel } =
     getIsraelDateParts(new Date(runStartMs));
   const healthRef = db.collection("meta").doc("health");
@@ -2165,6 +2217,9 @@ async function main() {
     geminiCallsThisCycle: 0,
     groqCallsThisCycle: 0,
     lastMaintenanceAtMs: prevMaintenanceAtMs,
+    cycleBudgetMs: activeCycleBudget.budgetMs,
+    cycleElapsedMs: 0,
+    cycleBudgetExceeded: false,
     recentErrors: [],
   };
 
@@ -2215,7 +2270,9 @@ async function main() {
       health.lastMaintenanceAtMs = runStartMs;
       for (const mErr of maint.errors) pushError(mErr);
     }
-    await runImageRegistryAndAudit(db, imageRegistry, health, { forceAudit: shouldRunPeriodicMaint });
+    await runImageRegistryAndAudit(db, imageRegistry, health, {
+      forceAudit: shouldRunPeriodicMaint && !deferOptional("image audit", 210_000),
+    });
 
     const fetched = [];
     const nowMs = Date.now();
@@ -2455,11 +2512,17 @@ async function main() {
         (a, b) => priorityScore(b) - priorityScore(a) || b.publishedAtMs - a.publishedAtMs,
       );
       console.log(
-        `Quota pacing (${quotaCap.mode}): processing top ${quotaCap.cap}/${newItems.length} ` +
+        `Quota pacing (${quotaCap.mode}): saving up to ${quotaCap.cap}/${newItems.length} ` +
           `items this cycle (geminiCallsToday=${aiState.geminiCallsToday}` +
-          `${quotaCap.allowed ? `, allowedByNow=${quotaCap.allowed}` : ""}).`,
+          `${quotaCap.allowed ? `, allowedByNow=${quotaCap.allowed}` : ""}); ` +
+          `rejected candidates backfill from the same pool (run 420 fix).`,
       );
-      newItems.length = quotaCap.cap;
+      // Do NOT truncate the pool: the cap is the save target. If the top
+      // candidates are rejected (completeness/image/dup gates), the next
+      // candidates in this pool are attempted in the same cycle, bounded
+      // by MAX_NEW_PER_RUN attempts so AI spend never exceeds an unpaced
+      // cycle. Truncating here made the same 2 rejected items return
+      // every cycle while 4 fresh candidates were never tried.
     }
 
     if (newItems.length === 0) {
@@ -2481,10 +2544,51 @@ async function main() {
     health.sentToday = sentToday;
 
 
+    const saveTarget = Math.min(quotaCap.cap, newItems.length);
+    const savedForPush = [];
+    const savedFps = [];
+    const usedImageKeysInRun = new Set(cleanup.knownImageKeys || []);
+    const usedImageIdentitiesInRun = new Set(
+      [...usedImageKeysInRun].map((k) => imageIdentityForKey(k)).filter(Boolean)
+    );
+    health.candidateAttempts = 0;
+    health.backfillBatches = 0;
+
     // Fetch page metadata (og:image + canonical redirect URL + embedded YouTube), consensus, and YouTube catalog in parallel
     const youtubeCatalog = await youtubeCatalogPromise;
+    let candidateCursor = 0;
+    let aiProviderFailed = false;
+    while (!aiProviderFailed) {
+      const plan = planBackfillBatch({
+        pool: newItems,
+        cursor: candidateCursor,
+        savedCount: savedForPush.length,
+        saveTarget,
+        attemptedCount: health.candidateAttempts,
+        maxAttempts: MAX_NEW_PER_RUN,
+      });
+      if (plan.done) {
+        if (plan.reason !== "save_target_met") {
+          console.log(
+            `Candidate backfill done: ${plan.reason} ` +
+              `(saved=${savedForPush.length}/${saveTarget}, attempted=${health.candidateAttempts}/${MAX_NEW_PER_RUN}).`,
+          );
+        }
+        break;
+      }
+      if (health.candidateAttempts > 0 && deferOptional("candidate backfill batch", 60_000)) break;
+      candidateCursor = plan.nextCursor;
+      health.candidateAttempts += plan.batch.length;
+      if (plan.reason === "backfill_after_rejection") {
+        health.backfillBatches++;
+        console.log(
+          `Candidate backfill: trying next ${plan.batch.length} candidate(s) ` +
+            `(saved=${savedForPush.length}/${saveTarget}, attempted=${health.candidateAttempts}/${MAX_NEW_PER_RUN}).`,
+        );
+      }
+      const batchItems = plan.batch;
     await Promise.all(
-      newItems.map(async (item) => {
+      batchItems.map(async (item) => {
         const [pageMeta, consensus] = await Promise.all([
           fetchArticlePageMetadata(item.sourceUrl, {
             title: item.rawTitle,
@@ -2534,7 +2638,7 @@ async function main() {
     // Filter out ONLY same-story/URL collisions before spending AI tokens.
     // Unique stories sharing a publisher's default og:image are kept and given unique images at save time!
     const filteredForAi = [];
-    for (const item of newItems) {
+    for (const item of batchItems) {
       const collidesPostMeta =
         cleanup.knownIds.has(item.id) ||
         cleanup.recentFingerprints.some(
@@ -2545,6 +2649,9 @@ async function main() {
             kept.id === item.id ||
             isSameStory(item.fp, kept.fp, { matchImage: false }) ||
             isPolicySameStory(item.fp, kept.fp)
+        ) ||
+        savedFps.some(
+          (fp) => isSameStory(item.fp, fp, { matchImage: false }) || isPolicySameStory(item.fp, fp),
         );
       if (collidesPostMeta) {
         health.duplicatesPrevented++;
@@ -2553,11 +2660,9 @@ async function main() {
       filteredForAi.push(item);
     }
 
-    health.freshUniqueCandidates = filteredForAi.length;
     if (filteredForAi.length === 0) {
-      health.savedZeroReason = "no_fresh_unique";
-      console.log("saved=0 reason=no_fresh_unique (all shortlisted collapsed into duplicates after canonical URL/image resolution). Done.");
-      return;
+      console.log("Candidate batch collapsed into duplicates after canonical URL resolution; backfilling next candidates.");
+      continue;
     }
 
     // ONE batched AI request (Gemini primary -> optional Groq backup if GROQ_API_KEY is set)
@@ -2574,9 +2679,11 @@ async function main() {
         : "ai_provider_error";
       pushError(`ai: ${sanitizeErrorMessage(err)}`);
       console.warn(
-        `saved=0 reason=${health.savedZeroReason} AI batch failed, skipping this cycle: ${sanitizeErrorMessage(err)}`,
+        `saved=${savedForPush.length} reason=${health.savedZeroReason} AI batch failed, ` +
+          `stopping candidate backfill this cycle: ${sanitizeErrorMessage(err)}`,
       );
-      return;
+      aiProviderFailed = true;
+      break;
     }
     const aiResults = await improveArticleQuality(filteredForAi, aiBatch.results);
     const { modelUsed, providerUsed } = aiBatch;
@@ -2589,14 +2696,9 @@ async function main() {
       }
     }
 
-    // Validate & save verified articles to Firestore (with post-translation dedup check)
-    const savedForPush = [];
-    const savedFps = [];
-    // BUG FIX: cleanup returns `knownImageKeys` (Set), NOT `cleanup.imageKeys`!
-    const usedImageKeysInRun = new Set(cleanup.knownImageKeys || []);
-    const usedImageIdentitiesInRun = new Set(
-      [...usedImageKeysInRun].map((k) => imageIdentityForKey(k)).filter(Boolean)
-    );
+    // Validate & save verified articles to Firestore (with post-translation dedup check).
+    // savedForPush/savedFps/image registries live outside the backfill loop
+    // so later batches dedupe against earlier saves in the same cycle.
     const saveNowMs = Date.now();
     for (let i = 0; i < filteredForAi.length; i++) {
       const src = filteredForAi[i];
@@ -2741,7 +2843,13 @@ async function main() {
         usedKeysInRun: usedImageKeysInRun,
         // Deliberately no same-site related-page images: a photo from a
         // different article is not evidence for this story.
-          timeoutMs: IMAGE_CHECK_TIMEOUT_MS,
+          timeoutMs: Math.max(
+            1500,
+            Math.min(IMAGE_CHECK_TIMEOUT_MS, cycleRemainingMs() - 30_000),
+          ),
+          // Past the soft deadline allocation skips provider search and
+          // uses the labelled illustration, so the article still saves.
+          deadlineMs: activeCycleBudget ? activeCycleBudget.deadlineMs - 30_000 : 0,
         });
       } catch (err) {
         health.status = "degraded";
@@ -2884,6 +2992,12 @@ async function main() {
         console.warn(`⚠ Saving article failed, skipping: ${docData.title} (${sanitizeErrorMessage(err)})`);
         continue;
       }
+    }
+
+    } // end candidate backfill loop
+    health.freshUniqueCandidates = eligibleItems.length;
+    if (savedForPush.length === 0 && !health.savedZeroReason) {
+      health.savedZeroReason = aiProviderFailed ? health.savedZeroReason : "candidates_rejected";
     }
 
     // ALWAYS update meta/titleIndex BEFORE Shabbat check so articles are never re-processed during Shabbat!
@@ -3081,6 +3195,14 @@ async function main() {
     pushError(`fatal: ${sanitizeErrorMessage(err)}`);
     throw err;
   } finally {
+    health.cycleElapsedMs = activeCycleBudget ? activeCycleBudget.elapsedMs() : 0;
+    health.cycleBudgetExceeded = activeCycleBudget ? activeCycleBudget.exceeded() : false;
+    if (health.cycleBudgetExceeded) {
+      console.warn(
+        `Cycle budget exceeded by ${Math.round((health.cycleElapsedMs - health.cycleBudgetMs) / 1000)}s ` +
+          `(saved=${health.articlesSaved}); optional work was deferred, health/FCM still completed.`,
+      );
+    }
     health.geminiCallsToday = aiState.geminiCallsToday;
     health.groqCallsToday = aiState.groqCallsToday;
     health.geminiCallsThisCycle = aiState.geminiCallsThisCycle;
