@@ -1,0 +1,187 @@
+From 97d54281debcccc31892564ae1857f7b578d2859 Mon Sep 17 00:00:00 2001
+From: dodidodi1q2w <d0527102665@gmail.com>
+Date: Fri, 1 Jan 2027 00:10:45 +0000
+Subject: [PATCH] fix(server): tolerate control characters in AI JSON output
+
+---
+ server/fetch-news.mjs      | 14 +++++++--
+ server/json-utils.mjs      | 61 ++++++++++++++++++++++++++++++++++++++
+ server/json-utils.test.mjs | 52 ++++++++++++++++++++++++++++++++
+ 3 files changed, 124 insertions(+), 3 deletions(-)
+ create mode 100644 server/json-utils.mjs
+ create mode 100644 server/json-utils.test.mjs
+
+diff --git a/server/fetch-news.mjs b/server/fetch-news.mjs
+index c44a156..9d2dc38 100644
+--- a/server/fetch-news.mjs
++++ b/server/fetch-news.mjs
+@@ -49,6 +49,10 @@ import {
+   classify429,
+   parseRetryDelayMs,
+ } from "./quota-budget.mjs";
++import {
++  parseJsonWithControlCharFallback,
++  settleWorkers,
++} from "./json-utils.mjs";
+ 
+ // ---------------------------------------------------------------------------
+ // Configuration (ALL secrets come strictly from GitHub Actions Secrets / env)
+@@ -1490,7 +1494,7 @@ function extractJsonArray(text) {
+   if (start === -1 || end === -1 || end <= start) {
+     throw new Error("Gemini response did not contain a JSON array");
+   }
+-  return JSON.parse(trimmed.slice(start, end + 1));
++  return parseJsonWithControlCharFallback(trimmed.slice(start, end + 1));
+ }
+ 
+ function classifyArticleFlagsHeuristic({ title = "", summary = "", category = "ai" }) {
+@@ -1830,7 +1834,7 @@ async function callGroqBatch(items, prompt) {
+       .replace(/^```\s*/i, "")
+       .replace(/```\s*$/i, "")
+       .trim();
+-    const parsedObj = JSON.parse(trimmed);
++    const parsedObj = parseJsonWithControlCharFallback(trimmed);
+     const articlesArray = Array.isArray(parsedObj)
+       ? parsedObj
+       : Array.isArray(parsedObj?.articles)
+@@ -1994,7 +1998,11 @@ async function callGeminiBatch(items, { allowGroq = true } = {}) {
+       }
+     }
+   }
+-  await Promise.all([worker(), worker()]);
++  const workerErrors = await settleWorkers([worker(), worker()]);
++  for (const err of workerErrors) {
++    chunkErrors.push(err);
++    console.warn(`AI worker failed, keeping completed chunks: ${sanitizeErrorMessage(err)}`);
++  }
+   if (results.length === 0 && chunkErrors.length > 0) throw chunkErrors[0];
+   return { results, modelUsed, providerUsed };
+ }
+diff --git a/server/json-utils.mjs b/server/json-utils.mjs
+new file mode 100644
+index 0000000..cab77f0
+--- /dev/null
++++ b/server/json-utils.mjs
+@@ -0,0 +1,61 @@
++// AI models sometimes emit raw control characters (newline/tab) inside JSON
++// string values, which JSON.parse rejects ("Bad control character in string
++// literal"). Escape those characters inside strings only; valid JSON and
++// existing escape sequences are left untouched.
++export function escapeControlCharsInJsonStrings(text) {
++  const input = String(text ?? "");
++  let out = "";
++  let inString = false;
++  let escaped = false;
++  for (const ch of input) {
++    if (!inString) {
++      out += ch;
++      if (ch === '"') inString = true;
++      continue;
++    }
++    if (escaped) {
++      out += ch;
++      escaped = false;
++      continue;
++    }
++    if (ch === "\\") {
++      out += ch;
++      escaped = true;
++      continue;
++    }
++    if (ch === '"') {
++      out += ch;
++      inString = false;
++      continue;
++    }
++    const code = ch.codePointAt(0);
++    if (code <= 0x1f) {
++      if (ch === "\n") out += "\\n";
++      else if (ch === "\r") out += "\\r";
++      else if (ch === "\t") out += "\\t";
++      else out += `\\u${code.toString(16).padStart(4, "0")}`;
++      continue;
++    }
++    out += ch;
++  }
++  return out;
++}
++
++export function parseJsonWithControlCharFallback(text) {
++  try {
++    return JSON.parse(text);
++  } catch (err) {
++    const repaired = escapeControlCharsInJsonStrings(text);
++    if (repaired === text) throw err;
++    return JSON.parse(repaired);
++  }
++}
++
++// Run worker promises to completion; one rejection must not discard the
++// results the other workers already collected.
++export async function settleWorkers(workers) {
++  const settled = await Promise.allSettled(workers);
++  return settled
++    .filter((s) => s.status === "rejected")
++    .map((s) => s.reason);
++}
+diff --git a/server/json-utils.test.mjs b/server/json-utils.test.mjs
+new file mode 100644
+index 0000000..9aba2d9
+--- /dev/null
++++ b/server/json-utils.test.mjs
+@@ -0,0 +1,52 @@
++import test from "node:test";
++import assert from "node:assert/strict";
++import {
++  escapeControlCharsInJsonStrings,
++  parseJsonWithControlCharFallback,
++  settleWorkers,
++} from "./json-utils.mjs";
++
++test("raw newline/tab inside Hebrew string parses via fallback", () => {
++  const raw = '[{"title":"שלום\nעולם\tחדש","index":0}]';
++  assert.throws(() => JSON.parse(raw), /Bad control character/);
++  const parsed = parseJsonWithControlCharFallback(raw);
++  assert.equal(parsed[0].title, "שלום\nעולם\tחדש");
++});
++
++test("valid JSON is unchanged by escape", () => {
++  const valid = '[{"title":"שלום עולם","index":0}]';
++  assert.equal(escapeControlCharsInJsonStrings(valid), valid);
++  assert.deepEqual(parseJsonWithControlCharFallback(valid), [
++    { title: "שלום עולם", index: 0 },
++  ]);
++});
++
++test("existing escape sequences are not broken", () => {
++  const valid = '[{"title":"שורה\\nשנייה \\"מצוטטת\\"","index":0}]';
++  assert.equal(escapeControlCharsInJsonStrings(valid), valid);
++  assert.equal(
++    parseJsonWithControlCharFallback(valid)[0].title,
++    'שורה\nשנייה "מצוטטת"',
++  );
++});
++
++test("control chars outside strings are left alone", () => {
++  const raw = '[\n\t{"index":0}\n]';
++  assert.equal(escapeControlCharsInJsonStrings(raw), raw);
++});
++
++test("one failed chunk keeps the successful chunk results", async () => {
++  const results = [];
++  const errors = await settleWorkers([
++    (async () => {
++      results.push({ index: 0, title: "נשמר" });
++    })(),
++    (async () => {
++      throw new Error("chunk failed");
++    })(),
++  ]);
++  assert.equal(results.length, 1);
++  assert.equal(results[0].title, "נשמר");
++  assert.equal(errors.length, 1);
++  assert.match(String(errors[0].message), /chunk failed/);
++});
+-- 
+2.43.0
+
