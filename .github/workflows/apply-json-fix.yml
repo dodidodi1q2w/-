@@ -1,0 +1,46 @@
+name: Apply JSON fix (temporary)
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+      - name: Verify and apply patch
+        env:
+          BASE: ab5b923cd6ff48b50c39d47e9d3718204b7e5d5b
+          PATCH: ai-pulse-json-control-char.patch
+          EXPECTED_SIZE: "6257"
+          EXPECTED_SHA256: 978fb5cc24acd4d15314716131a6c3da8bb14c5485e29c690a105c62b36a3bda
+        run: |
+          set -euo pipefail
+          test "$(stat -c%s "$PATCH")" = "$EXPECTED_SIZE"
+          echo "$EXPECTED_SHA256  $PATCH" | sha256sum -c -
+          git merge-base --is-ancestor "$BASE" HEAD
+          changed="$(git diff --name-only "$BASE" HEAD | sort)"
+          expected="$(printf '%s\n' .github/workflows/apply-json-fix.yml ai-pulse-json-control-char.patch | sort)"
+          echo "Changed since base:"
+          echo "$changed"
+          test "$changed" = "$expected"
+          git apply --check --binary "$PATCH"
+          git apply --binary "$PATCH"
+          rm "$PATCH"
+          git add -- ai-pulse-json-control-char.patch server/fetch-news.mjs server/json-utils.mjs server/json-utils.test.mjs
+          changed2="$(git diff --cached --name-only | sort)"
+          expected2="$(printf '%s\n' ai-pulse-json-control-char.patch server/fetch-news.mjs server/json-utils.mjs server/json-utils.test.mjs | sort)"
+          echo "Changed by patch:"
+          echo "$changed2"
+          test "$changed2" = "$expected2"
+          test -z "$(git status --porcelain --untracked-files=all | grep -Ev '^[MAD]  ' || true)"
+          before="$(git rev-parse HEAD)"
+          git fetch origin main
+          test "$(git rev-parse origin/main)" = "$before"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "fix(server): tolerate control characters in AI JSON output"
+          git push origin HEAD:main
