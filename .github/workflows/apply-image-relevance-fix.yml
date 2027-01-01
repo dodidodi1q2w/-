@@ -26,7 +26,11 @@ jobs:
       - name: Validate and apply patch
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD^^)" = "df751bb40d3d60eeb7f3e0d6ab9b5a97f3a07ed4"
+          git log --oneline -5
+          git merge-base --is-ancestor df751bb15ed0eeb7f3e0d6ab9b5a97f3a07ed4 HEAD
+          echo "Changed since base:"
+          git diff --name-only df751bb15ed0eeb7f3e0d6ab9b5a97f3a07ed4 HEAD
+          test "$(git diff --name-only df751bb15ed0eeb7f3e0d6ab9b5a97f3a07ed4 HEAD | sort | tr '\n' ' ')" = ".github/workflows/apply-image-relevance-fix.yml image-relevance-foreign-text-fix.patch "
           test "$(wc -c < image-relevance-foreign-text-fix.patch | tr -d ' ')" = "14254"
           echo "625504108abb266b64bca2d3aba8ff5b910df37c3560d013f9fe9aab22e047f5  image-relevance-foreign-text-fix.patch" | sha256sum -c -
           git apply --stat image-relevance-foreign-text-fix.patch
@@ -40,13 +44,13 @@ jobs:
           cd server
           npm ci --ignore-scripts --no-audit --no-fund
           node --test *.test.mjs
-      - name: Commit fix and remove temporary files
+      - name: Commit fix and remove patch file
         run: |
           set -euo pipefail
-          rm image-relevance-foreign-text-fix.patch .github/workflows/apply-image-relevance-fix.yml
+          rm image-relevance-foreign-text-fix.patch
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git add -A
+          git add -A -- . ':!.github/workflows/apply-image-relevance-fix.yml'
           git status --short
           git diff --cached --stat
           git commit -m 'fix: image relevance and foreign-text handling'
