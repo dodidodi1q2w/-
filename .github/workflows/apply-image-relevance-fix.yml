@@ -1,0 +1,53 @@
+name: Temporary image relevance fix
+
+on:
+  push:
+    paths:
+      - '.github/workflows/apply-image-relevance-fix.yml'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: temporary-image-relevance-fix
+  cancel-in-progress: false
+
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: Validate and apply patch
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^^)" = "df751bb40d3d60eeb7f3e0d6ab9b5a97f3a07ed4"
+          test "$(wc -c < image-relevance-foreign-text-fix.patch | tr -d ' ')" = "14254"
+          echo "625504108abb266b64bca2d3aba8ff5b910df37c3560d013f9fe9aab22e047f5  image-relevance-foreign-text-fix.patch" | sha256sum -c -
+          git apply --stat image-relevance-foreign-text-fix.patch
+          git apply --check image-relevance-foreign-text-fix.patch
+          git apply image-relevance-foreign-text-fix.patch
+          git status --short
+          git diff --stat
+      - name: Run server tests
+        run: |
+          set -euo pipefail
+          cd server
+          npm ci --ignore-scripts --no-audit --no-fund
+          node --test *.test.mjs
+      - name: Commit fix and remove temporary files
+        run: |
+          set -euo pipefail
+          rm image-relevance-foreign-text-fix.patch .github/workflows/apply-image-relevance-fix.yml
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -A
+          git status --short
+          git diff --cached --stat
+          git commit -m 'fix: image relevance and foreign-text handling'
+          git push origin HEAD:main
