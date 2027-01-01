@@ -42,7 +42,7 @@ jobs:
         run: |
           set -euo pipefail
           cd server
-          npm ci --ignore-scripts
+          npm install --ignore-scripts --no-audit --no-fund --package-lock=false
           node --test *.test.mjs
       - name: Commit fix and remove patch file
         run: |
