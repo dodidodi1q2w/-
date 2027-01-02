@@ -1,0 +1,243 @@
+diff --git a/server/fetch-news.mjs b/server/fetch-news.mjs
+index f474fda..b2774ab 100644
+--- a/server/fetch-news.mjs
++++ b/server/fetch-news.mjs
+@@ -81,12 +81,17 @@ const DEFAULT_DAILY_PUSH_LIMIT = numEnv("DAILY_PUSH_LIMIT", 300, { min: 0, max:
+ const MAX_NEW_PER_RUN = Math.floor(numEnv("MAX_NEW_PER_RUN", 6, { min: 1, max: 12 }));
+ // Self-imposed daily AI budgets (Pacific quota day). Gemini free tier is
+ // roughly 500 requests/day on flash-lite (varies per project, not
+-// guaranteed); 420 leaves headroom for the admin-AI workflow sharing the
+-// same project. Groq free tokens/day (~100K) fits only ~15-20 of our
+-// prompts, so Groq is an emergency lane for major stories only.
+-const AI_DAILY_GEMINI_BUDGET = numEnv("AI_DAILY_GEMINI_BUDGET", 420, { min: 0, max: 100000 });
+-const AI_DAILY_GROQ_BUDGET = numEnv("AI_DAILY_GROQ_BUDGET", 18, { min: 0, max: 10000 });
+-const REWRITE_MAX_CHUNKS_PER_CYCLE = 2;
++// guaranteed). News gets 320: the admin-AI workflow and Cloudflare admin
++// chat share the same project quota but are NOT counted here, and on
++// 2027-01-02 the counter hit 507 and the feed died for the day. 320 news
++// + ~80 admin/reserve stays safely under the free cap. Pacing in
++// quota-budget.mjs spreads the 320 across the whole Pacific day.
++// Groq free tokens/day (~100K) fits only ~15-20 of our prompts, so Groq
++// (12/day) is an emergency lane for major stories only.
++const AI_DAILY_GEMINI_BUDGET = numEnv("AI_DAILY_GEMINI_BUDGET", 320, { min: 0, max: 100000 });
++const AI_DAILY_GROQ_BUDGET = numEnv("AI_DAILY_GROQ_BUDGET", 12, { min: 0, max: 10000 });
++// One rewrite chunk per cycle max: rewrites were a large share of burn.
++const REWRITE_MAX_CHUNKS_PER_CYCLE = 1;
+ const FEED_TIMEOUT_MS = numEnv("FEED_TIMEOUT_MS", 10000, { min: 1000, max: 60000 });
+ const GEMINI_TIMEOUT_MS = numEnv("GEMINI_TIMEOUT_MS", 45000, { min: 1000, max: 120000 });
+ const MAX_ARTICLE_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+diff --git a/server/policy-utils.mjs b/server/policy-utils.mjs
+index 3fd8ba0..a8d49c1 100644
+--- a/server/policy-utils.mjs
++++ b/server/policy-utils.mjs
+@@ -207,7 +207,13 @@ export function classifyQuote(article = {}) {
+ // while feeds return candidates is also marked failed.
+ // ---------------------------------------------------------------------------
+ 
+-export const BENIGN_SAVED_ZERO_REASONS = new Set(["no_fresh_unique"]);
++// quota_pacing_wait is deliberate pacing (allowance grows within the
++// hour), not a failure; repeated idle still escalates via the idle
++// threshold below if it ever lasts ~6h.
++export const BENIGN_SAVED_ZERO_REASONS = new Set([
++  "no_fresh_unique",
++  "quota_pacing_wait",
++]);
+ export const SAVED_ZERO_FAILURE_THRESHOLD = 3; // consecutive cycles
+ export const SAVED_ZERO_IDLE_THRESHOLD = 72; // ~6h of 5-minute cycles
+ 
+diff --git a/server/policy-utils.test.mjs b/server/policy-utils.test.mjs
+index e6966b9..933212d 100644
+--- a/server/policy-utils.test.mjs
++++ b/server/policy-utils.test.mjs
+@@ -106,6 +106,11 @@ test("repeated saved=0 with failure reason is failed, single is degraded, benign
+     "failed",
+   );
+   assert.equal(evaluateHealthVerdict({ articlesSaved: 2 }).verdict, "healthy");
++  // Deliberate quota pacing wait is idle, not a failure, even repeated.
++  assert.equal(
++    evaluateHealthVerdict({ articlesSaved: 0, savedZeroReason: "quota_pacing_wait", prevConsecutiveSavedZero: 5, freshUniqueCandidates: 4 }).verdict,
++    "idle",
++  );
+   assert.equal(evaluateHealthVerdict({ articlesSaved: 2 }).consecutiveSavedZeroCycles, 0);
+ });
+ 
+diff --git a/server/quota-budget.mjs b/server/quota-budget.mjs
+index 3ff7815..1b9d817 100644
+--- a/server/quota-budget.mjs
++++ b/server/quota-budget.mjs
+@@ -68,8 +68,15 @@ export function pacificDayElapsedFraction(nowMs = Date.now()) {
+  * A morning burst allowance keeps the feed lively after reset, then the
+  * allowance grows linearly so the evening still has quota left.
+  */
+-export function allowedGeminiCallsByNow(nowMs, { dailyBudget = 420, burst = 40 } = {}) {
+-  return Math.floor(burst + dailyBudget * pacificDayElapsedFraction(nowMs));
++export function allowedGeminiCallsByNow(nowMs, { dailyBudget = 320, burst = 24 } = {}) {
++  // Burst is part of the budget, not on top of it (the old formula allowed
++  // burst+dailyBudget by day end). Allowance then grows linearly, so quota
++  // is still available in the Israel evening instead of dying at midday.
++  const paced = Math.max(0, dailyBudget - burst);
++  return Math.min(
++    dailyBudget,
++    Math.floor(burst + paced * pacificDayElapsedFraction(nowMs)),
++  );
+ }
+ 
+ /**
+@@ -78,19 +85,24 @@ export function allowedGeminiCallsByNow(nowMs, { dailyBudget = 420, burst = 40 }
+  * - Gemini daily-exhausted but Groq available: top items only (Groq free
+  *   tokens/day is tiny next to our prompt size, so it is an emergency
+  *   lane for major stories, not a full replacement).
+- * - Pacing allowance exceeded: major stories only, small cap.
++ * - Pacing allowance spent: cap 0 this cycle (wait), never a fixed small
++ *   cap that keeps burning faster than the allowance grows.
+  * - Otherwise: the normal per-cycle cap.
+  */
+ export function cycleItemCap({
+   nowMs = Date.now(),
+   baseCap = 6,
+   geminiCallsToday = 0,
+-  dailyBudget = 420,
+-  burst = 40,
++  dailyBudget = 320,
++  burst = 24,
+   geminiExhausted = false,
+   groqAvailable = false,
+   groqCallsToday = 0,
+-  groqDailyBudget = 18,
++  groqDailyBudget = 12,
++  // Budget in CALLS, not items: one item costs ~0.5 chunk call plus an
++  // amortised rewrite/fallback reserve, so charge 1 call per item. The old
++  // item cap ignored rewrites and model fallback, which burned the day.
++  callsPerItem = 1,
+ } = {}) {
+   const groqUsable = groqAvailable && groqCallsToday < groqDailyBudget;
+   if (geminiExhausted) {
+@@ -98,16 +110,41 @@ export function cycleItemCap({
+       ? { cap: 2, mode: "groq_emergency", reason: "gemini_daily_quota" }
+       : { cap: 0, mode: "exhausted", reason: "ai_daily_quota_exhausted" };
+   }
+-  const allowed = allowedGeminiCallsByNow(nowMs, { dailyBudget, burst });
+   if (geminiCallsToday >= dailyBudget) {
+     return groqUsable
+       ? { cap: 2, mode: "groq_emergency", reason: "gemini_budget_spent" }
+       : { cap: 0, mode: "exhausted", reason: "ai_daily_budget_spent" };
+   }
+-  if (geminiCallsToday >= allowed) {
+-    return { cap: 2, mode: "paced_major_only", reason: "quota_pacing", allowed };
++  const allowed = allowedGeminiCallsByNow(nowMs, { dailyBudget, burst });
++  const allowanceLeft = allowed - geminiCallsToday;
++  if (allowanceLeft < callsPerItem) {
++    // WAIT for allowance to grow instead of the old "paced cap 2", which
++    // still burned ~24 calls/hour against a ~13/hour allowance and never
++    // caught up. Candidates stay fresh; the next cycle retries them.
++    const pacedPerDay = Math.max(1, dailyBudget - burst);
++    const msPerCall = (24 * 60 * 60 * 1000) / pacedPerDay;
++    const retryAfterMs = Math.ceil(
++      Math.max(1, geminiCallsToday + callsPerItem - allowed) * msPerCall,
++    );
++    return {
++      cap: 0,
++      mode: "paced_wait",
++      reason: "quota_pacing_wait",
++      allowed,
++      retryAfterMs,
++    };
+   }
+-  return { cap: baseCap, mode: "normal", reason: null, allowed };
++  const cap = Math.max(
++    1,
++    Math.min(
++      baseCap,
++      Math.floor(allowanceLeft / callsPerItem),
++      Math.floor((dailyBudget - geminiCallsToday) / callsPerItem),
++    ),
++  );
++  return cap < baseCap
++    ? { cap, mode: "paced", reason: "quota_pacing", allowed }
++    : { cap, mode: "normal", reason: null, allowed };
+ }
+ 
+ /**
+diff --git a/server/quota-budget.test.mjs b/server/quota-budget.test.mjs
+index b5baede..a9a6c5f 100644
+--- a/server/quota-budget.test.mjs
++++ b/server/quota-budget.test.mjs
+@@ -29,18 +29,32 @@ test("pacing allowance grows across the day and reserves evening quota", () => {
+   const afternoon = allowedGeminiCallsByNow(LAST_SAVE_MS); // 15:30 Israel
+   const evening = allowedGeminiCallsByNow(Date.UTC(2026, 11, 29, 18, 0)); // 20:00 Israel
+   assert.ok(morning < afternoon && afternoon < evening);
+-  // By 15:30 Israel only ~140 of the 420 budget may be spent, so the old
+-  // burn rate (hundreds of calls by then) is paced down instead of
+-  // exhausting the whole day.
+-  assert.ok(afternoon >= 120 && afternoon <= 160, `afternoon ${afternoon}`);
+-  assert.ok(evening >= 200 && evening <= 260, `evening ${evening}`);
++  // By 15:30 Israel only ~90 of the 320 news budget may be spent, so the
++  // old burn rate (hundreds of calls by then) is paced down instead of
++  // exhausting the whole day; evening still has most of the budget left.
++  assert.ok(afternoon >= 70 && afternoon <= 110, `afternoon ${afternoon}`);
++  assert.ok(evening >= 130 && evening <= 180, `evening ${evening}`);
++  // Burst is inside the budget: allowance never exceeds the daily budget.
++  assert.ok(allowedGeminiCallsByNow(RESET_MS + 24 * 3600_000) <= 320);
+ });
+ 
+ test("cycle cap: normal, paced, groq emergency, exhausted", () => {
+   assert.equal(cycleItemCap({ nowMs: LAST_SAVE_MS, geminiCallsToday: 10 }).cap, 6);
++  // Over allowance: WAIT (cap 0), not the old fixed cap 2 that burned
++  // ~24 calls/hour against a ~13/hour allowance and never caught up.
+   const paced = cycleItemCap({ nowMs: LAST_SAVE_MS, geminiCallsToday: 300 });
+-  assert.equal(paced.cap, 2);
+-  assert.equal(paced.mode, "paced_major_only");
++  assert.equal(paced.cap, 0);
++  assert.equal(paced.mode, "paced_wait");
++  assert.equal(paced.reason, "quota_pacing_wait");
++  assert.ok(paced.retryAfterMs > 0);
++  // Near allowance: cap is sized by remaining CALLS, not a fixed item cap.
++  const allowed = allowedGeminiCallsByNow(LAST_SAVE_MS);
++  const nearCap = cycleItemCap({
++    nowMs: LAST_SAVE_MS,
++    geminiCallsToday: allowed - 2,
++  });
++  assert.equal(nearCap.cap, 2);
++  assert.equal(nearCap.mode, "paced");
+   const emergency = cycleItemCap({
+     nowMs: LAST_SAVE_MS,
+     geminiExhausted: true,
+@@ -53,13 +67,13 @@ test("cycle cap: normal, paced, groq emergency, exhausted", () => {
+     nowMs: LAST_SAVE_MS,
+     geminiExhausted: true,
+     groqAvailable: true,
+-    groqCallsToday: 18,
++    groqCallsToday: 12,
+   });
+   assert.equal(dead.cap, 0);
+   assert.equal(dead.mode, "exhausted");
+   const budgetSpent = cycleItemCap({
+     nowMs: LAST_SAVE_MS,
+-    geminiCallsToday: 420,
++    geminiCallsToday: 320,
+     groqAvailable: false,
+   });
+   assert.equal(budgetSpent.cap, 0);
+@@ -75,3 +89,22 @@ test("429 classification: daily vs minute", () => {
+   assert.equal(parseRetryDelayMs('{"retryDelay": "57s"}'), 57_000);
+   assert.equal(parseRetryDelayMs("", { "retry-after": "12" }), 12_000);
+ });
++
++test("simulated day: pacing never exhausts budget before evening", () => {
++  // 5-minute cycles all Pacific day, worst case: every cycle has fresh
++  // candidates and spends cap calls (1 charged call per item).
++  let calls = 0;
++  let items = 0;
++  let eveningCalls = null;
++  for (let min = 0; min < 24 * 60; min += 5) {
++    const nowMs = RESET_MS + min * 60_000;
++    if (min === 12 * 60) eveningCalls = calls; // 20:00 Israel
++    const { cap } = cycleItemCap({ nowMs, geminiCallsToday: calls });
++    calls += cap;
++    items += cap;
++    assert.ok(calls <= 320, `calls ${calls} at minute ${min}`);
++  }
++  assert.ok(items >= 200, `items ${items}`);
++  // At 20:00 Israel at most ~half the budget is spent: evening publishes.
++  assert.ok(eveningCalls <= 180, `eveningCalls ${eveningCalls}`);
++});
