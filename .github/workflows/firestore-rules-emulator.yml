@@ -16,4 +16,5 @@ jobs:
         with:
           distribution: temurin
           java-version: 21
+      - run: npm install --no-save @firebase/rules-unit-testing firebase
       - run: npx -y firebase-tools@13 emulators:exec --only firestore --project demo-ai-pulse "node --test firestore.rules.test.mjs"
