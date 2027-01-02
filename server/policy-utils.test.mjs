@@ -264,3 +264,17 @@ test("generated illustrations are off by default until flag + future token", () 
     true,
   );
 });
+
+test("watchdog: very stale health triggers again even with old quota reason", () => {
+  const old = evaluateWatchdogHealth(
+    { lastRunAtMs: NOW - 7 * 60 * 60_000, status: "error", savedZeroReason: "firestore_read_quota_exhausted" },
+    { nowMs: NOW },
+  );
+  assert.equal(old.verdict, "failed");
+  assert.equal(old.shouldTrigger, true);
+  const recentQuota = evaluateWatchdogHealth(
+    { lastRunAtMs: NOW - 60 * 60_000, status: "error", savedZeroReason: "firestore_read_quota_exhausted" },
+    { nowMs: NOW },
+  );
+  assert.equal(recentQuota.shouldTrigger, false);
+});

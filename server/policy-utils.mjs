@@ -285,12 +285,16 @@ export function evaluateWatchdogHealth(
   const savedZeroReason = String(data.savedZeroReason || "");
   const quotaBlocked = QUOTA_SAVED_ZERO_RE.test(savedZeroReason);
   if (!Number.isFinite(lastRunAtMs) || lastRunAtMs <= 0 || ageMs > staleThresholdMs) {
+    // Dispatching another run cannot fix an exhausted daily quota — but a
+    // quota reason recorded >6h ago is stale evidence: the free quota
+    // resets daily (Pacific midnight), so health that old means the loop
+    // itself is dead and a recovery dispatch is warranted again.
+    const quotaReasonStale = ageMs > 6 * 60 * 60 * 1000;
     return {
       verdict: "failed",
       reason: "health_stale",
       ageMinutes: Number.isFinite(ageMs) ? Math.round(ageMs / 60000) : null,
-      // Dispatching another run cannot fix an exhausted daily quota.
-      shouldTrigger: !quotaBlocked,
+      shouldTrigger: !quotaBlocked || quotaReasonStale,
       savedZeroReason,
     };
   }

@@ -57,6 +57,12 @@ import {
   settleWorkers,
 } from "./json-utils.mjs";
 import { extractAdditionalSourceImageCandidates, rejectionReason } from "./source-image-extractor.mjs";
+import {
+  attachAdditionalSource,
+  mergeAdditionalSources,
+  planDbSourceMerges,
+} from "./story-sources.mjs";
+import { computeTrends } from "./trends.mjs";
 
 // ---------------------------------------------------------------------------
 // Configuration (ALL secrets come strictly from GitHub Actions Secrets / env)
@@ -260,6 +266,8 @@ const FEEDS = [
   { name: "Product Hunt", url: "https://www.producthunt.com/feed", defaultCategory: "tools" },
   { name: "MarkTechPost", url: "https://www.marktechpost.com/feed/", defaultCategory: "ai" },
   { name: "Google News Benchmarks", url: "https://news.google.com/rss/search?q=Anthropic%20OR%20DeepMind%20OR%20OpenAI%20release%20OR%20benchmark%20when%3A12h&hl=en-US&gl=US&ceid=US%3Aen", defaultCategory: "models" },
+  { name: "Mistral AI", url: "https://mistral.ai/news/rss", defaultCategory: "models" },
+  { name: "Google News Labs", url: "https://news.google.com/rss/search?q=site%3Aanthropic.com%20OR%20site%3Aai.meta.com%20OR%20site%3Ax.ai%20when%3A12h&hl=en-US&gl=US&ceid=US%3Aen", defaultCategory: "models" },
 ];
 
 const ALLOWED_CATEGORIES = new Set([
@@ -288,6 +296,7 @@ const OFFICIAL_FEED_NAMES = new Set([
   "Amazon Science",
   "Microsoft AI",
   "AWS Machine Learning",
+  "Mistral AI",
 ]);
 
 if (!GEMINI_API_KEY) {
@@ -2160,6 +2169,7 @@ async function main() {
   let prevMaintenanceAtMs = 0;
   let prevHealthReadOk = false;
   let prevConsecutiveSavedZero = 0;
+  let prevTrendsSignature = "";
   try {
     const prevHealthSnap = await healthRef.get();
     prevHealthReadOk = true;
@@ -2168,6 +2178,7 @@ async function main() {
       prevConsecutiveSavedZero = Number(
         prevHealthSnap.data()?.consecutiveSavedZeroCycles || 0,
       );
+      prevTrendsSignature = String(prevHealthSnap.data()?.trendsSignature || "");
     }
   } catch (err) {
     if (isFirestoreQuotaError(err)) firestoreQuotaExhausted = true;
@@ -2195,6 +2206,12 @@ async function main() {
     imageAuditRemaining: 0,
     fieldsRepaired: 0,
     duplicatesPrevented: 0,
+    additionalSourcesAttached: 0,
+    additionalSourcesMergedDb: 0,
+    imagesSourceThisCycle: 0,
+    imagesPlaceholderThisCycle: 0,
+    trendsSignature: prevTrendsSignature,
+    topTrends: [],
     duplicatesDeleted: 0,
     geminiModelUsed: "",
     aiProviderUsed: "",
@@ -2391,31 +2408,63 @@ async function main() {
       return b.publishedAtMs - a.publishedAtMs;
     });
 
+    const keptTitleFps = cleanup.keptTitles.map((t) => buildStoryFingerprint({ title: t }));
+    const dbSourceMergeMatches = [];
+
     // Multi-signal same-story clustering BEFORE Gemini (do NOT drop unique stories just because a publisher reused a default og:image)
     const runUnique = [];
     for (const item of sortedCandidates) {
-      const dupInRun = runUnique.some(
+      const dupKept = runUnique.find(
         (existing) =>
           isSameStory(item.fp, existing.fp, { matchImage: false }) ||
           isPolicySameStory(item.fp, existing.fp),
       );
-      if (dupInRun) {
+      if (dupKept) {
         health.duplicatesPrevented++;
+        // The duplicate outlet is evidence, not trash: record it on the
+        // kept story so readers see every source for the same event.
+        if (attachAdditionalSource(dupKept, item)) health.additionalSourcesAttached++;
         continue;
       }
+      const dupDbFp = cleanup.recentFingerprints.find(
+        (knownFp) =>
+          isSameStory(item.fp, knownFp, { matchImage: false }) ||
+          isPolicySameStory(item.fp, knownFp),
+      );
       const dupInDb =
         cleanup.knownIds.has(item.id) ||
-        cleanup.keptTitles.some((t) => isSameStory(item.fp, buildStoryFingerprint({ title: t }), { matchImage: false })) ||
-        cleanup.recentFingerprints.some(
-          (knownFp) =>
-            isSameStory(item.fp, knownFp, { matchImage: false }) ||
-            isPolicySameStory(item.fp, knownFp),
-        );
+        Boolean(dupDbFp) ||
+        keptTitleFps.some((tFp) => isSameStory(item.fp, tFp, { matchImage: false }));
       if (dupInDb) {
         health.duplicatesPrevented++;
+        if (dupDbFp?.id) dbSourceMergeMatches.push({ articleId: dupDbFp.id, item });
         continue;
       }
       runUnique.push(item);
+    }
+
+    // A fresh direct outlet joining an already-published story is merged
+    // into that article (bounded + fresh-only in planDbSourceMerges, so
+    // re-fetched feed items cannot burn Firestore quota every cycle).
+    if (!deferOptional("additional-sources merge", 150_000)) {
+      for (const merge of planDbSourceMerges(dbSourceMergeMatches, { nowMs: Date.now() })) {
+        try {
+          const ref = db.collection("articles").doc(merge.articleId);
+          const snap = await ref.get();
+          if (!snap.exists) continue;
+          const data = snap.data() || {};
+          const merged = mergeAdditionalSources(data.additionalSources, [merge.entry], {
+            selfUrl: data.sourceUrl,
+          });
+          const before = Array.isArray(data.additionalSources) ? data.additionalSources.length : 0;
+          if (merged.length > before) {
+            await ref.update({ additionalSources: merged });
+            health.additionalSourcesMergedDb++;
+          }
+        } catch (err) {
+          console.warn(`⚠ additionalSources merge skipped: ${sanitizeErrorMessage(err)}`);
+        }
+      }
     }
 
     // Re-sort genuinely unique candidates newest-first and resolve any remaining Google News wrapper URLs
@@ -2428,9 +2477,12 @@ async function main() {
       MAX_NEW_PER_RUN * 3,
       6,
     );
-    await Promise.all(
-      candidateShortlist.map(async (item) => {
-        if (item.sourceUrl.includes("news.google.com")) {
+    {
+      let redirectCursor = 0;
+      const redirectWorker = async () => {
+        while (redirectCursor < candidateShortlist.length) {
+          const item = candidateShortlist[redirectCursor++];
+          if (!item.sourceUrl.includes("news.google.com")) continue;
           const resolved = await resolveGoogleNewsRedirectIfNeeded(item.sourceUrl);
           if (resolved && resolved !== item.sourceUrl) {
             item.sourceUrl = resolved;
@@ -2438,8 +2490,11 @@ async function main() {
             item.fp = buildStoryFingerprint(item);
           }
         }
-      })
-    );
+      };
+      await Promise.all(
+        Array.from({ length: Math.min(6, candidateShortlist.length) }, () => redirectWorker()),
+      );
+    }
 
     // Re-verify uniqueness after resolving Google News redirects;
     // MAX_NEW_PER_RUN is a CEILING, never a target! Selection is diverse
@@ -2447,16 +2502,20 @@ async function main() {
     // change instead of repeating one outlet's cluster.
     const eligibleItems = [];
     for (const item of candidateShortlist) {
+      const dupPicked = eligibleItems.find(
+        (picked) => isSameStory(item.fp, picked.fp) || isPolicySameStory(item.fp, picked.fp),
+      );
       const dupKnown =
         cleanup.knownIds.has(item.id) ||
         cleanup.recentFingerprints.some(
           (knownFp) => isSameStory(item.fp, knownFp) || isPolicySameStory(item.fp, knownFp),
         ) ||
-        eligibleItems.some(
-          (picked) => isSameStory(item.fp, picked.fp) || isPolicySameStory(item.fp, picked.fp),
-        );
+        Boolean(dupPicked);
       if (dupKnown) {
         health.duplicatesPrevented++;
+        if (dupPicked && attachAdditionalSource(dupPicked, item)) {
+          health.additionalSourcesAttached++;
+        }
         continue;
       }
       eligibleItems.push(item);
@@ -2728,6 +2787,9 @@ async function main() {
         quoteText: ai.quoteText,
         quoteSpeaker: ai.quoteSpeaker,
         sourceName: src.sourceName,
+        additionalSources: mergeAdditionalSources(src.additionalSources, [], {
+          selfUrl: src.sourceUrl,
+        }),
         sourceUrl: src.sourceUrl,
         sourceText: `${src.rawTitle || ""}\n${src.rawSnippet || ""}\n${mergeSourceTexts(src.articleText, src.rawContentText)}`,
         category: src.defaultCategory,
@@ -2802,7 +2864,7 @@ async function main() {
         savedFps.some(
           (fp) => isSameStory(preImgFp, fp, { matchImage: false }) || isPolicySameStory(preImgFp, fp),
         ) ||
-        cleanup.keptTitles.some((t) => isSameStory(preImgFp, buildStoryFingerprint({ title: t }), { matchImage: false })) ||
+        keptTitleFps.some((tFp) => isSameStory(preImgFp, tFp, { matchImage: false })) ||
         cleanup.recentFingerprints.some(
           (fp) => isSameStory(preImgFp, fp, { matchImage: false }) || isPolicySameStory(preImgFp, fp),
         );
@@ -2978,6 +3040,11 @@ async function main() {
         // Atomic create prevents overlapping runs from overwriting `notified` or double-pushing
         await db.collection("articles").doc(src.id).create(docData);
         health.articlesSaved++;
+        if (docData.imageKind === "illustration" || docData.imageOrigin === "illustration") {
+          health.imagesPlaceholderThisCycle++;
+        } else {
+          health.imagesSourceThisCycle++;
+        }
         console.log(`✓ Saved article [${importance}/10][${category}]: ${docData.title}`);
         savedForPush.push({ id: src.id, ...docData });
         savedFps.push(postAiFp);
@@ -3038,6 +3105,30 @@ async function main() {
         pushError(`titleIndex: ${sanitizeErrorMessage(err)}`);
         console.warn(`⚠ titleIndex update failed, continuing to push: ${sanitizeErrorMessage(err)}`);
       }
+    }
+
+    // Trends from published stories only (titleIndex fingerprints already
+    // read this cycle + what was just saved): zero extra reads, one write
+    // to meta/trends only when the hot-topic set actually changes.
+    try {
+      const trendFps = [
+        ...savedForPush.map((a) => buildStoryFingerprint(a)),
+        ...(cleanup.recentFingerprints || []),
+      ];
+      const trends = computeTrends(trendFps, { nowMs: Date.now() });
+      health.topTrends = trends.trends;
+      if (trends.signature !== prevTrendsSignature) {
+        await db.collection("meta").doc("trends").set(
+          { ...trends, updatedAtMs: Date.now(), updatedAt: FieldValue.serverTimestamp() },
+          { merge: true },
+        );
+        health.trendsSignature = trends.signature;
+        console.log(
+          `Trends updated: ${trends.trends.map((t) => `${t.labelHe} (${t.articleCount})`).join(", ") || "none with 3+ stories"}.`,
+        );
+      }
+    } catch (err) {
+      console.warn(`⚠ Trends update skipped: ${sanitizeErrorMessage(err)}`);
     }
 
     // Push via FCM Topics (`news` and `wonder`) respecting Shabbat (Fri 16:00 -> Sat 20:30), admin pause, & daily cap (300)
