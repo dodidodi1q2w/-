@@ -1,0 +1,31 @@
+name: Temporary Apply AI Pulse Patch
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - name: Verify and apply patch
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(wc -c < ai-pulse-newsletter-rules-expression-budget.patch)" -eq 13376
+          echo "e122515f3bb180a4c45bb7ec08f2c2bbfecff4e02fccda475e1eb80ad11cca6f  ai-pulse-newsletter-rules-expression-budget.patch" | sha256sum -c -
+          git apply --check ai-pulse-newsletter-rules-expression-budget.patch
+          git apply ai-pulse-newsletter-rules-expression-budget.patch
+          rm ai-pulse-newsletter-rules-expression-budget.patch
+          rm .github/workflows/tmp-apply-ai-pulse-patch.yml
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git diff --cached --stat
+          git commit -m "fix(ai-pulse): newsletter rules expression budget"
+          git push origin HEAD:main
