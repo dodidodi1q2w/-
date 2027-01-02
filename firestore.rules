@@ -135,14 +135,34 @@ service cloud.firestore {
              isValidTimestamp(data.createdAt);
     }
 
-    function isValidArticleReportShape(data) {
+    // Create-only shape: reporterUid/status/createdAt are checked once in
+    // the create rule below, so do not re-evaluate them here. Set-membership
+    // checks are expensive under Firestore's 1000-expression cap.
+    function isValidArticleReportCreateShape(data) {
       return data.articleId is string && isValidId(data.articleId) &&
              data.articleTitle is string && data.articleTitle.size() >= 1 && data.articleTitle.size() <= 200 &&
              data.reason is string && data.reason in ['translation', 'factual', 'broken_media', 'category', 'other'] &&
-             (!('details' in data) || (data.details is string && data.details.size() <= 500)) &&
-             data.reporterUid is string && isValidId(data.reporterUid) &&
-             data.status is string && data.status in ['open', 'resolved'] &&
-             isValidTimestamp(data.createdAt);
+             (!('details' in data) || (data.details is string && data.details.size() <= 500));
+    }
+
+    function canCreateArticleReport(data, reportId, database) {
+      let keys = data.keys();
+      return isSignedIn() &&
+             isValidId(reportId) &&
+             (keys.size() == 6 || keys.size() == 7) &&
+             keys.hasOnly(['articleId', 'articleTitle', 'reason', 'details', 'reporterUid', 'status', 'createdAt']) &&
+             data.reporterUid == request.auth.uid &&
+             data.status == 'open' &&
+             data.createdAt == request.time &&
+             isValidArticleReportCreateShape(data) &&
+             exists(/databases/$(database)/documents/articles/$(data.articleId));
+    }
+
+    function canUpdateArticleReport(data, prev, reportId) {
+      return isAdmin() &&
+             isValidId(reportId) &&
+             data.status in ['open', 'resolved'] &&
+             data.diff(prev).affectedKeys().hasOnly(['status']);
     }
 
     // Website legal/content reports (adminReports): anyone may file a
@@ -494,24 +514,14 @@ service cloud.firestore {
     match /article_reports/{reportId} {
       allow get: if isAdmin() && isValidId(reportId);
       allow list: if isAdmin();
-      allow create: if isSignedIn() &&
-                       isValidId(reportId) &&
-                       incoming().keys().hasAll(['articleId', 'articleTitle', 'reason', 'reporterUid', 'status', 'createdAt']) &&
-                       incoming().keys().hasOnly(['articleId', 'articleTitle', 'reason', 'details', 'reporterUid', 'status', 'createdAt']) &&
-                       incoming().reporterUid == request.auth.uid &&
-                       incoming().status == 'open' &&
-                       incoming().createdAt == request.time &&
-                       isValidArticleReportShape(incoming()) &&
-                       exists(/databases/$(database)/documents/articles/$(incoming().articleId));
-      allow update: if isAdmin() &&
-                       isValidId(reportId) &&
-                       isValidArticleReportShape(incoming()) &&
-                       incoming().articleId == existing().articleId &&
-                       incoming().articleTitle == existing().articleTitle &&
-                       incoming().reason == existing().reason &&
-                       incoming().reporterUid == existing().reporterUid &&
-                       incoming().createdAt == existing().createdAt &&
-                       incoming().diff(existing()).affectedKeys().hasOnly(['status']);
+      // Exact keys with one set check instead of hasAll()+hasOnly():
+      // 6 required keys, or 7 with optional details. A 6-key document
+      // that swaps a required key for details fails the field checks
+      // below (missing-field access denies), so this is not weaker.
+      allow create: if canCreateArticleReport(incoming(), reportId, database);
+      // Admin resolve/reopen only: diff proves nothing but status can
+      // change, so revalidating every immutable field is redundant.
+      allow update: if canUpdateArticleReport(incoming(), existing(), reportId);
       allow delete: if isAdmin() && isValidId(reportId);
     }
 
