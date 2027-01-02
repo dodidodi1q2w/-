@@ -63,6 +63,7 @@ import {
   planDbSourceMerges,
 } from "./story-sources.mjs";
 import { computeTrends } from "./trends.mjs";
+import { resolveGoogleNewsUrl } from "./google-news-resolver.mjs";
 
 // ---------------------------------------------------------------------------
 // Configuration (ALL secrets come strictly from GitHub Actions Secrets / env)
@@ -268,6 +269,19 @@ const FEEDS = [
   { name: "Google News Benchmarks", url: "https://news.google.com/rss/search?q=Anthropic%20OR%20DeepMind%20OR%20OpenAI%20release%20OR%20benchmark%20when%3A12h&hl=en-US&gl=US&ceid=US%3Aen", defaultCategory: "models" },
   { name: "Mistral AI", url: "https://mistral.ai/news/rss", defaultCategory: "models" },
   { name: "Google News Labs", url: "https://news.google.com/rss/search?q=site%3Aanthropic.com%20OR%20site%3Aai.meta.com%20OR%20site%3Ax.ai%20when%3A12h&hl=en-US&gl=US&ceid=US%3Aen", defaultCategory: "models" },
+  // Direct publisher feeds (2027-01-02): Google News wrappers do not embed
+  // the publisher URL, so deep og:image extraction cannot reach the article.
+  // Direct feeds give source images and are preferred in story clustering.
+  { name: "VentureBeat AI", url: "https://venturebeat.com/category/ai/feed/", defaultCategory: "ai" },
+  { name: "Engadget", url: "https://www.engadget.com/rss.xml", defaultCategory: "ai" },
+  { name: "9to5Google", url: "https://9to5google.com/feed/", defaultCategory: "ai" },
+  { name: "Android Authority", url: "https://www.androidauthority.com/feed/", defaultCategory: "ai" },
+  { name: "ZDNet", url: "https://www.zdnet.com/news/rss.xml", defaultCategory: "ai" },
+  { name: "The Register", url: "https://www.theregister.com/headlines.atom", defaultCategory: "hardware" },
+  { name: "InfoQ", url: "https://feed.infoq.com/", defaultCategory: "tools" },
+  { name: "Tom's Hardware", url: "https://www.tomshardware.com/feeds/all", defaultCategory: "hardware" },
+  { name: "Axios", url: "https://api.axios.com/feed/", defaultCategory: "ai" },
+  { name: "TGspot", url: "https://www.tgspot.co.il/feed/", defaultCategory: "ai" },
 ];
 
 const ALLOWED_CATEGORIES = new Set([
@@ -362,38 +376,19 @@ async function readTextCapped(res, maxBytes) {
   );
 }
 
-async function resolveGoogleNewsRedirectIfNeeded(candidateUrl) {
-  try {
-    const parsed = new URL(candidateUrl);
-    if (!parsed.hostname.toLowerCase().endsWith("news.google.com")) {
-      return candidateUrl;
+async function resolveGoogleNewsRedirectIfNeeded(candidateUrl, health = null) {
+  const result = await resolveGoogleNewsUrl(candidateUrl, {
+    readText: (res) => readTextCapped(res, 512 * 1024),
+  });
+  if (health) {
+    if (result.resolved) health.googleNewsResolved = (health.googleNewsResolved || 0) + 1;
+    else if (result.reason !== "not_google_news") {
+      health.googleNewsUnresolved = (health.googleNewsUnresolved || 0) + 1;
+      health.googleNewsUnresolvedReason = result.reason;
     }
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 4500);
-    try {
-      const res = await fetch(candidateUrl, {
-        method: "GET",
-        redirect: "follow",
-        signal: controller.signal,
-        headers: {
-          "User-Agent": "Mozilla/5.0 (compatible; AI-Pulse-Reader/1.0)",
-          Accept: "text/html,application/xhtml+xml",
-        },
-      });
-      if (res.body && typeof res.body.cancel === "function") {
-        res.body.cancel().catch(() => {});
-      }
-      const resolved = normalizeUrl(res.url || "");
-      if (resolved && !resolved.includes("news.google.com")) {
-        return resolved;
-      }
-    } finally {
-      clearTimeout(timer);
-    }
-  } catch {
-    // Keep current canonical URL if redirect probe fails
   }
-  return candidateUrl;
+  const resolved = normalizeUrl(result.url || "");
+  return resolved || candidateUrl;
 }
 
 function cleanXmlPayload(rawText) {
@@ -2210,6 +2205,9 @@ async function main() {
     additionalSourcesMergedDb: 0,
     imagesSourceThisCycle: 0,
     imagesPlaceholderThisCycle: 0,
+    googleNewsResolved: 0,
+    googleNewsUnresolved: 0,
+    googleNewsUnresolvedReason: "",
     trendsSignature: prevTrendsSignature,
     topTrends: [],
     duplicatesDeleted: 0,
@@ -2483,7 +2481,7 @@ async function main() {
         while (redirectCursor < candidateShortlist.length) {
           const item = candidateShortlist[redirectCursor++];
           if (!item.sourceUrl.includes("news.google.com")) continue;
-          const resolved = await resolveGoogleNewsRedirectIfNeeded(item.sourceUrl);
+          const resolved = await resolveGoogleNewsRedirectIfNeeded(item.sourceUrl, health);
           if (resolved && resolved !== item.sourceUrl) {
             item.sourceUrl = resolved;
             item.id = docIdForUrl(resolved);
