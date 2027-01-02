@@ -194,18 +194,20 @@ service cloud.firestore {
     function isValidFollowKeywords(keywords) {
       // Rules cannot iterate; check every allowed slot (2..40 chars each).
       // Without this, the public newsletter create could store 10 huge
-      // strings/maps in one document.
-      return keywords is list && keywords.size() <= 10 &&
-             (keywords.size() <= 0 || (keywords[0] is string && keywords[0].size() >= 2 && keywords[0].size() <= 40)) &&
-             (keywords.size() <= 1 || (keywords[1] is string && keywords[1].size() >= 2 && keywords[1].size() <= 40)) &&
-             (keywords.size() <= 2 || (keywords[2] is string && keywords[2].size() >= 2 && keywords[2].size() <= 40)) &&
-             (keywords.size() <= 3 || (keywords[3] is string && keywords[3].size() >= 2 && keywords[3].size() <= 40)) &&
-             (keywords.size() <= 4 || (keywords[4] is string && keywords[4].size() >= 2 && keywords[4].size() <= 40)) &&
-             (keywords.size() <= 5 || (keywords[5] is string && keywords[5].size() >= 2 && keywords[5].size() <= 40)) &&
-             (keywords.size() <= 6 || (keywords[6] is string && keywords[6].size() >= 2 && keywords[6].size() <= 40)) &&
-             (keywords.size() <= 7 || (keywords[7] is string && keywords[7].size() >= 2 && keywords[7].size() <= 40)) &&
-             (keywords.size() <= 8 || (keywords[8] is string && keywords[8].size() >= 2 && keywords[8].size() <= 40)) &&
-             (keywords.size() <= 9 || (keywords[9] is string && keywords[9].size() >= 2 && keywords[9].size() <= 40));
+      // strings/maps in one document. Cache the size in a let: every
+      // evaluated expression counts toward Firestore's 1000/request cap.
+      let count = keywords is list ? keywords.size() : 11;
+      return keywords is list && count <= 10 &&
+             (count <= 0 || (keywords[0] is string && keywords[0].size() >= 2 && keywords[0].size() <= 40)) &&
+             (count <= 1 || (keywords[1] is string && keywords[1].size() >= 2 && keywords[1].size() <= 40)) &&
+             (count <= 2 || (keywords[2] is string && keywords[2].size() >= 2 && keywords[2].size() <= 40)) &&
+             (count <= 3 || (keywords[3] is string && keywords[3].size() >= 2 && keywords[3].size() <= 40)) &&
+             (count <= 4 || (keywords[4] is string && keywords[4].size() >= 2 && keywords[4].size() <= 40)) &&
+             (count <= 5 || (keywords[5] is string && keywords[5].size() >= 2 && keywords[5].size() <= 40)) &&
+             (count <= 6 || (keywords[6] is string && keywords[6].size() >= 2 && keywords[6].size() <= 40)) &&
+             (count <= 7 || (keywords[7] is string && keywords[7].size() >= 2 && keywords[7].size() <= 40)) &&
+             (count <= 8 || (keywords[8] is string && keywords[8].size() >= 2 && keywords[8].size() <= 40)) &&
+             (count <= 9 || (keywords[9] is string && keywords[9].size() >= 2 && keywords[9].size() <= 40));
     }
 
     function isValidNewsletterPrefs(data) {
@@ -225,14 +227,13 @@ service cloud.firestore {
     }
 
     function isValidNewsletterSubscriberCreate(data, subscriberId) {
+      // Exact key set without paying for hasAll()+hasOnly() over 19 keys
+      // (set membership checks are the expensive part of this rule and
+      // pushed valid creates over the 1000-expression cap): a document
+      // with exactly 19 keys, all drawn from this 19-key allowlist, must
+      // contain every allowlisted key. Equivalent to hasAll && hasOnly.
       return subscriberId.matches('^[0-9a-f]{64}$') &&
-             data.keys().hasAll([
-               'email', 'status', 'consent', 'consentAt', 'createdAt',
-               'updatedAt', 'source', 'locale', 'frequency',
-               'unsubscribeToken', 'confirmationToken', 'confirmationSentAt',
-               'confirmedAt', 'welcomeSentAt', 'confirmationRequestedAt',
-               'topics', 'digestLength', 'followCompanies', 'followKeywords'
-             ]) &&
+             data.keys().size() == 19 &&
              data.keys().hasOnly([
                'email', 'status', 'consent', 'consentAt', 'createdAt',
                'updatedAt', 'source', 'locale', 'frequency',
@@ -292,58 +293,58 @@ service cloud.firestore {
     // closes that stale-attempt hole while the token prefix still proves
     // possession of the token itself.
     function hasNewsletterProof(data, prev) {
+      let token = prev.get('unsubscribeToken', '');
+      let attempt = data.get('unsubscribeTokenAttempt', '');
       return isNewsletterEmailOwner(prev) ||
-             (prev.get('unsubscribeToken', '') is string &&
-              prev.get('unsubscribeToken', '').size() == 36 &&
-              data.get('unsubscribeTokenAttempt', '') is string &&
-              data.get('unsubscribeTokenAttempt', '').size() > 37 &&
-              data.get('unsubscribeTokenAttempt', '').split(':')[0] ==
-                prev.get('unsubscribeToken', '') &&
-              data.get('unsubscribeTokenAttempt', '') !=
-                prev.get('unsubscribeTokenAttempt', ''));
+             (token is string &&
+              token.size() == 36 &&
+              attempt is string &&
+              attempt.size() > 37 &&
+              attempt.split(':')[0] == token &&
+              attempt != prev.get('unsubscribeTokenAttempt', ''));
     }
 
     // Double opt-in confirmation from the emailed link:
     // pending -> subscribed only with the correct confirmation token
     // attempt, changing nothing except status/confirmedAt/updatedAt/
     // confirmationTokenAttempt.
-    function isValidNewsletterConfirm(data, prev) {
+    function isValidNewsletterConfirm(data, prev, affected) {
+      let token = prev.get('confirmationToken', '');
+      let attempt = data.get('confirmationTokenAttempt', '');
       return prev.status == 'pending' &&
              data.status == 'subscribed' &&
-             prev.get('confirmationToken', '') is string &&
-             prev.get('confirmationToken', '').size() == 36 &&
-             data.get('confirmationTokenAttempt', '') is string &&
-             data.get('confirmationTokenAttempt', '').size() > 37 &&
-             data.get('confirmationTokenAttempt', '').split(':')[0] ==
-               prev.get('confirmationToken', '') &&
-             data.get('confirmationTokenAttempt', '') !=
-               prev.get('confirmationTokenAttempt', '') &&
+             token is string &&
+             token.size() == 36 &&
+             attempt is string &&
+             attempt.size() > 37 &&
+             attempt.split(':')[0] == token &&
+             attempt != prev.get('confirmationTokenAttempt', '') &&
              data.get('confirmationToken', null) ==
                prev.get('confirmationToken', null) &&
              data.confirmedAt is timestamp && data.confirmedAt == request.time &&
              data.updatedAt is timestamp && data.updatedAt == request.time &&
-             data.diff(prev).affectedKeys().hasOnly(
+             affected.hasOnly(
                ['status', 'confirmedAt', 'updatedAt', 'confirmationTokenAttempt']);
     }
 
     // Unsubscribe from profile or email link: subscribed|pending ->
     // unsubscribed with proof, changing only status/updatedAt/
     // unsubscribeTokenAttempt (diff also blocks changing email/tokens).
-    function isValidNewsletterUnsubscribe(data, prev) {
+    function isValidNewsletterUnsubscribe(data, prev, affected) {
       return prev.status in ['subscribed', 'pending'] &&
              data.status == 'unsubscribed' &&
              hasNewsletterProof(data, prev) &&
              data.get('unsubscribeToken', null) ==
                prev.get('unsubscribeToken', null) &&
              data.updatedAt is timestamp && data.updatedAt == request.time &&
-             data.diff(prev).affectedKeys().hasOnly(
+             affected.hasOnly(
                ['status', 'updatedAt', 'unsubscribeTokenAttempt']);
     }
 
     // Re-subscribe from the profile: identity is already proven (verified
     // Google email or device/email token), so unsubscribed -> subscribed
     // directly with renewed consent. Manual NEW signups still go pending.
-    function isValidNewsletterResubscribe(data, prev) {
+    function isValidNewsletterResubscribe(data, prev, affected) {
       return prev.status == 'unsubscribed' &&
              data.status == 'subscribed' &&
              hasNewsletterProof(data, prev) &&
@@ -351,29 +352,29 @@ service cloud.firestore {
              data.consentAt is timestamp && data.consentAt == request.time &&
              data.confirmedAt is timestamp && data.confirmedAt == request.time &&
              data.updatedAt is timestamp && data.updatedAt == request.time &&
-             data.diff(prev).affectedKeys().hasOnly(
+             affected.hasOnly(
                ['status', 'consent', 'consentAt', 'confirmedAt', 'updatedAt',
                 'unsubscribeTokenAttempt']);
     }
 
     // Preference update from the profile (topics/digest length/follows)
     // without changing status, with proof.
-    function isValidNewsletterPrefsUpdate(data, prev) {
+    function isValidNewsletterPrefsUpdate(data, prev, affected) {
       return data.status == prev.status &&
              hasNewsletterProof(data, prev) &&
              isValidNewsletterPrefs(data) &&
              data.updatedAt is timestamp && data.updatedAt == request.time &&
-             data.diff(prev).affectedKeys().hasOnly(
+             affected.hasOnly(
                ['topics', 'digestLength', 'followCompanies', 'followKeywords',
                 'updatedAt', 'unsubscribeTokenAttempt']) &&
-             data.diff(prev).affectedKeys().hasAny(
+             affected.hasAny(
                ['topics', 'digestLength', 'followCompanies', 'followKeywords']);
     }
 
     // Ask the server to resend the confirmation email. Anti-spam: at most
     // one resend per 15 minutes since the last confirmation send (the
     // server enforces the same window before actually sending).
-    function isValidNewsletterResendRequest(data, prev) {
+    function isValidNewsletterResendRequest(data, prev, affected) {
       return prev.status == 'pending' &&
              data.status == 'pending' &&
              hasNewsletterProof(data, prev) &&
@@ -382,7 +383,7 @@ service cloud.firestore {
              data.updatedAt is timestamp && data.updatedAt == request.time &&
              (prev.get('confirmationSentAt', null) == null ||
               request.time >= prev.confirmationSentAt + duration.value(15, 'm')) &&
-             data.diff(prev).affectedKeys().hasOnly(
+             affected.hasOnly(
                ['confirmationRequestedAt', 'updatedAt',
                 'unsubscribeTokenAttempt']);
     }
@@ -550,6 +551,34 @@ service cloud.firestore {
       allow delete: if isAdmin() && isValidId(blockedUid);
     }
 
+    // Update dispatcher. The five transitions are mutually exclusive by
+    // (prev.status, data.status, affected keys): confirm is
+    // pending->subscribed, resubscribe is unsubscribed->subscribed,
+    // unsubscribe ends unsubscribed, prefs keeps status and touches a
+    // preference field, resend is pending->pending touching no preference
+    // field. Cheap status/affected guards therefore select at most one
+    // expensive transition function instead of evaluating all five (each
+    // with its own diff()/proof/prefs validation), which pushed valid
+    // updates over Firestore's 1000-expression cap. The diff is computed
+    // once here and passed in. Same allow/deny outcome as the plain OR
+    // of the five transition functions.
+    function isValidNewsletterUpdate(data, prev) {
+      let affected = data.diff(prev).affectedKeys();
+      return (prev.status == 'pending' && data.status == 'subscribed' &&
+              isValidNewsletterConfirm(data, prev, affected)) ||
+             (prev.status in ['subscribed', 'pending'] &&
+              data.status == 'unsubscribed' &&
+              isValidNewsletterUnsubscribe(data, prev, affected)) ||
+             (prev.status == 'unsubscribed' && data.status == 'subscribed' &&
+              isValidNewsletterResubscribe(data, prev, affected)) ||
+             (data.status == prev.status &&
+              affected.hasAny(['topics', 'digestLength', 'followCompanies',
+                               'followKeywords']) &&
+              isValidNewsletterPrefsUpdate(data, prev, affected)) ||
+             (prev.status == 'pending' && data.status == 'pending' &&
+              isValidNewsletterResendRequest(data, prev, affected));
+    }
+
     // Newsletter subscribers: NO public list and no public read of other
     // people's records (emails + tokens are private). A verified Google
     // user can get ONLY the record whose email equals their verified
@@ -562,11 +591,7 @@ service cloud.firestore {
       allow list: if isAdmin();
       allow create: if isValidNewsletterSubscriberCreate(incoming(), subscriberId);
       allow update: if isAdmin() ||
-                       isValidNewsletterConfirm(incoming(), existing()) ||
-                       isValidNewsletterUnsubscribe(incoming(), existing()) ||
-                       isValidNewsletterResubscribe(incoming(), existing()) ||
-                       isValidNewsletterPrefsUpdate(incoming(), existing()) ||
-                       isValidNewsletterResendRequest(incoming(), existing());
+                       isValidNewsletterUpdate(incoming(), existing());
       allow delete: if isAdmin();
     }
 
