@@ -68,8 +68,15 @@ export function pacificDayElapsedFraction(nowMs = Date.now()) {
  * A morning burst allowance keeps the feed lively after reset, then the
  * allowance grows linearly so the evening still has quota left.
  */
-export function allowedGeminiCallsByNow(nowMs, { dailyBudget = 420, burst = 40 } = {}) {
-  return Math.floor(burst + dailyBudget * pacificDayElapsedFraction(nowMs));
+export function allowedGeminiCallsByNow(nowMs, { dailyBudget = 320, burst = 24 } = {}) {
+  // Burst is part of the budget, not on top of it (the old formula allowed
+  // burst+dailyBudget by day end). Allowance then grows linearly, so quota
+  // is still available in the Israel evening instead of dying at midday.
+  const paced = Math.max(0, dailyBudget - burst);
+  return Math.min(
+    dailyBudget,
+    Math.floor(burst + paced * pacificDayElapsedFraction(nowMs)),
+  );
 }
 
 /**
@@ -78,19 +85,24 @@ export function allowedGeminiCallsByNow(nowMs, { dailyBudget = 420, burst = 40 }
  * - Gemini daily-exhausted but Groq available: top items only (Groq free
  *   tokens/day is tiny next to our prompt size, so it is an emergency
  *   lane for major stories, not a full replacement).
- * - Pacing allowance exceeded: major stories only, small cap.
+ * - Pacing allowance spent: cap 0 this cycle (wait), never a fixed small
+ *   cap that keeps burning faster than the allowance grows.
  * - Otherwise: the normal per-cycle cap.
  */
 export function cycleItemCap({
   nowMs = Date.now(),
   baseCap = 6,
   geminiCallsToday = 0,
-  dailyBudget = 420,
-  burst = 40,
+  dailyBudget = 320,
+  burst = 24,
   geminiExhausted = false,
   groqAvailable = false,
   groqCallsToday = 0,
-  groqDailyBudget = 18,
+  groqDailyBudget = 12,
+  // Budget in CALLS, not items: one item costs ~0.5 chunk call plus an
+  // amortised rewrite/fallback reserve, so charge 1 call per item. The old
+  // item cap ignored rewrites and model fallback, which burned the day.
+  callsPerItem = 1,
 } = {}) {
   const groqUsable = groqAvailable && groqCallsToday < groqDailyBudget;
   if (geminiExhausted) {
@@ -98,16 +110,41 @@ export function cycleItemCap({
       ? { cap: 2, mode: "groq_emergency", reason: "gemini_daily_quota" }
       : { cap: 0, mode: "exhausted", reason: "ai_daily_quota_exhausted" };
   }
-  const allowed = allowedGeminiCallsByNow(nowMs, { dailyBudget, burst });
   if (geminiCallsToday >= dailyBudget) {
     return groqUsable
       ? { cap: 2, mode: "groq_emergency", reason: "gemini_budget_spent" }
       : { cap: 0, mode: "exhausted", reason: "ai_daily_budget_spent" };
   }
-  if (geminiCallsToday >= allowed) {
-    return { cap: 2, mode: "paced_major_only", reason: "quota_pacing", allowed };
+  const allowed = allowedGeminiCallsByNow(nowMs, { dailyBudget, burst });
+  const allowanceLeft = allowed - geminiCallsToday;
+  if (allowanceLeft < callsPerItem) {
+    // WAIT for allowance to grow instead of the old "paced cap 2", which
+    // still burned ~24 calls/hour against a ~13/hour allowance and never
+    // caught up. Candidates stay fresh; the next cycle retries them.
+    const pacedPerDay = Math.max(1, dailyBudget - burst);
+    const msPerCall = (24 * 60 * 60 * 1000) / pacedPerDay;
+    const retryAfterMs = Math.ceil(
+      Math.max(1, geminiCallsToday + callsPerItem - allowed) * msPerCall,
+    );
+    return {
+      cap: 0,
+      mode: "paced_wait",
+      reason: "quota_pacing_wait",
+      allowed,
+      retryAfterMs,
+    };
   }
-  return { cap: baseCap, mode: "normal", reason: null, allowed };
+  const cap = Math.max(
+    1,
+    Math.min(
+      baseCap,
+      Math.floor(allowanceLeft / callsPerItem),
+      Math.floor((dailyBudget - geminiCallsToday) / callsPerItem),
+    ),
+  );
+  return cap < baseCap
+    ? { cap, mode: "paced", reason: "quota_pacing", allowed }
+    : { cap, mode: "normal", reason: null, allowed };
 }
 
 /**

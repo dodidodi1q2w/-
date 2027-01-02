@@ -96,12 +96,17 @@ const DEFAULT_DAILY_PUSH_LIMIT = numEnv("DAILY_PUSH_LIMIT", 300, { min: 0, max: 
 const MAX_NEW_PER_RUN = Math.floor(numEnv("MAX_NEW_PER_RUN", 6, { min: 1, max: 12 }));
 // Self-imposed daily AI budgets (Pacific quota day). Gemini free tier is
 // roughly 500 requests/day on flash-lite (varies per project, not
-// guaranteed); 420 leaves headroom for the admin-AI workflow sharing the
-// same project. Groq free tokens/day (~100K) fits only ~15-20 of our
-// prompts, so Groq is an emergency lane for major stories only.
-const AI_DAILY_GEMINI_BUDGET = numEnv("AI_DAILY_GEMINI_BUDGET", 420, { min: 0, max: 100000 });
-const AI_DAILY_GROQ_BUDGET = numEnv("AI_DAILY_GROQ_BUDGET", 18, { min: 0, max: 10000 });
-const REWRITE_MAX_CHUNKS_PER_CYCLE = 2;
+// guaranteed). News gets 320: the admin-AI workflow and Cloudflare admin
+// chat share the same project quota but are NOT counted here, and on
+// 2027-01-02 the counter hit 507 and the feed died for the day. 320 news
+// + ~80 admin/reserve stays safely under the free cap. Pacing in
+// quota-budget.mjs spreads the 320 across the whole Pacific day.
+// Groq free tokens/day (~100K) fits only ~15-20 of our prompts, so Groq
+// (12/day) is an emergency lane for major stories only.
+const AI_DAILY_GEMINI_BUDGET = numEnv("AI_DAILY_GEMINI_BUDGET", 320, { min: 0, max: 100000 });
+const AI_DAILY_GROQ_BUDGET = numEnv("AI_DAILY_GROQ_BUDGET", 12, { min: 0, max: 10000 });
+// One rewrite chunk per cycle max: rewrites were a large share of burn.
+const REWRITE_MAX_CHUNKS_PER_CYCLE = 1;
 const FEED_TIMEOUT_MS = numEnv("FEED_TIMEOUT_MS", 10000, { min: 1000, max: 60000 });
 const GEMINI_TIMEOUT_MS = numEnv("GEMINI_TIMEOUT_MS", 45000, { min: 1000, max: 120000 });
 const MAX_ARTICLE_AGE_MS = 7 * 24 * 60 * 60 * 1000;

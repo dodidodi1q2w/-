@@ -106,6 +106,11 @@ test("repeated saved=0 with failure reason is failed, single is degraded, benign
     "failed",
   );
   assert.equal(evaluateHealthVerdict({ articlesSaved: 2 }).verdict, "healthy");
+  // Deliberate quota pacing wait is idle, not a failure, even repeated.
+  assert.equal(
+    evaluateHealthVerdict({ articlesSaved: 0, savedZeroReason: "quota_pacing_wait", prevConsecutiveSavedZero: 5, freshUniqueCandidates: 4 }).verdict,
+    "idle",
+  );
   assert.equal(evaluateHealthVerdict({ articlesSaved: 2 }).consecutiveSavedZeroCycles, 0);
 });
 

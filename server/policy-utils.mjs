@@ -207,7 +207,13 @@ export function classifyQuote(article = {}) {
 // while feeds return candidates is also marked failed.
 // ---------------------------------------------------------------------------
 
-export const BENIGN_SAVED_ZERO_REASONS = new Set(["no_fresh_unique"]);
+// quota_pacing_wait is deliberate pacing (allowance grows within the
+// hour), not a failure; repeated idle still escalates via the idle
+// threshold below if it ever lasts ~6h.
+export const BENIGN_SAVED_ZERO_REASONS = new Set([
+  "no_fresh_unique",
+  "quota_pacing_wait",
+]);
 export const SAVED_ZERO_FAILURE_THRESHOLD = 3; // consecutive cycles
 export const SAVED_ZERO_IDLE_THRESHOLD = 72; // ~6h of 5-minute cycles
 
