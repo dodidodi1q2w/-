@@ -1,0 +1,106 @@
+diff --git a/firestore.rules b/firestore.rules
+index f02064f..9809b5d 100644
+--- a/firestore.rules
++++ b/firestore.rules
+@@ -124,15 +124,35 @@ service cloud.firestore {
+              isValidTimestamp(data.updatedAt);
+     }
+ 
+-    function isValidComment(data, articleId) {
+-      return data.articleId is string &&
++    // Create-only comment validation. articleId/authorUid equality with
++    // already-validated string values makes separate `is string` checks
++    // redundant, and createdAt == request.time is checked once in
++    // canCreateComment below instead of also via isValidTimestamp here.
++    // Set-membership checks are the expensive part under Firestore's
++    // 1000-expression cap (valid creates were denied with an evaluation
++    // error), so the key set is checked once: 5 required keys plus the
++    // 2 optional ones (authorPhotoUrl, status) means size 5..7 with a
++    // single hasOnly over the 7-key allowlist. A document that swaps a
++    // required key for an optional one fails the field checks below
++    // (missing-field access denies), so this is not weaker than the
++    // previous hasAll()+hasOnly() pair.
++    function canCreateComment(data, articleId, commentId, database) {
++      let keys = data.keys();
++      return isSignedIn() &&
++             isValidId(articleId) &&
++             isValidId(commentId) &&
++             keys.size() >= 5 && keys.size() <= 7 &&
++             keys.hasOnly(['articleId', 'authorUid', 'authorName',
++                           'authorPhotoUrl', 'text', 'createdAt', 'status']) &&
+              data.articleId == articleId &&
+-             data.authorUid is string &&
+              data.authorUid == request.auth.uid &&
+              data.authorName is string && data.authorName.size() >= 1 && data.authorName.size() <= 120 &&
+              (!('authorPhotoUrl' in data) || (data.authorPhotoUrl is string && data.authorPhotoUrl.size() <= 1000)) &&
+              data.text is string && data.text.size() >= 1 && data.text.size() <= 2000 &&
+-             isValidTimestamp(data.createdAt);
++             (!('status' in data) || data.status == 'visible') &&
++             data.createdAt == request.time &&
++             exists(/databases/$(database)/documents/articles/$(articleId)) &&
++             !exists(/databases/$(database)/documents/blockedUsers/$(request.auth.uid));
+     }
+ 
+     // Create-only shape: reporterUid/status/createdAt are checked once in
+@@ -483,16 +503,7 @@ service cloud.firestore {
+         allow list: if isValidId(articleId) &&
+                        request.query.limit != null && request.query.limit <= 100;
+         allow get: if isValidId(articleId) && isValidId(commentId);
+-        allow create: if isSignedIn() &&
+-                         isValidId(articleId) &&
+-                         exists(/databases/$(database)/documents/articles/$(articleId)) &&
+-                         isValidId(commentId) &&
+-                         incoming().keys().hasAll(['articleId', 'authorUid', 'authorName', 'text', 'createdAt']) &&
+-                         incoming().keys().hasOnly(['articleId', 'authorUid', 'authorName', 'authorPhotoUrl', 'text', 'createdAt', 'status']) &&
+-                         (!('status' in incoming()) || incoming().status == 'visible') &&
+-                         incoming().createdAt == request.time &&
+-                         !exists(/databases/$(database)/documents/blockedUsers/$(request.auth.uid)) &&
+-                         isValidComment(incoming(), articleId);
++        allow create: if canCreateComment(incoming(), articleId, commentId, database);
+         // Admin moderation only: hide/restore via status (+ moderatedAt).
+         // Existing comments without status are treated as visible by clients.
+         allow update: if isAdmin() &&
+diff --git a/firestore.rules.test.mjs b/firestore.rules.test.mjs
+index 0a24752..8623b17 100644
+--- a/firestore.rules.test.mjs
++++ b/firestore.rules.test.mjs
+@@ -679,7 +679,7 @@ test("Article mistake reports allow signed-in creation without PII and restrict
+       reason: "translation",
+       reporterUid: DUDI_UID,
+       status: "open",
+-      createdAt: past,
++      createdAt: serverTimestamp(),
+     })
+   );
+ 
+@@ -692,7 +692,7 @@ test("Article mistake reports allow signed-in creation without PII and restrict
+       details: "התמונה לא נטענת בכתבה",
+       reporterUid: OTHER_UID,
+       status: "open",
+-      createdAt: past,
++      createdAt: serverTimestamp(),
+     })
+   );
+ 
+diff --git a/firestore.test.js b/firestore.test.js
+index a7d3454..1dbb611 100644
+--- a/firestore.test.js
++++ b/firestore.test.js
+@@ -675,7 +675,7 @@ test("Article mistake reports allow signed-in creation without PII and restrict
+       reason: "translation",
+       reporterUid: DUDI_UID,
+       status: "open",
+-      createdAt: past,
++      createdAt: serverTimestamp(),
+     })
+   );
+ 
+@@ -688,7 +688,7 @@ test("Article mistake reports allow signed-in creation without PII and restrict
+       details: "התמונה לא נטענת בכתבה",
+       reporterUid: OTHER_UID,
+       status: "open",
+-      createdAt: past,
++      createdAt: serverTimestamp(),
+     })
+   );
+ 
